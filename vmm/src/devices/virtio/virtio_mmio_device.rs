@@ -1,4 +1,6 @@
 use std::borrow::{Borrow, BorrowMut};
+use std::sync::atomic::Ordering;
+use virtio_bindings::virtio_mmio::VIRTIO_MMIO_INTERRUPT_ACK;
 use virtio_device::{VirtioConfig, VirtioMmioDevice};
 use virtio_queue::Queue;
 use vm_device::MutDeviceMmio;
@@ -35,5 +37,21 @@ where
     fn mmio_write(&mut self, _base: MmioAddress, offset: u64, data: &[u8]) {
         log::trace!("MMIO write: offset = {offset:#x}, data = {data:?}");
         self.0.write(offset, data);
+
+        if offset == u64::from(VIRTIO_MMIO_INTERRUPT_ACK) {
+            // VIRTIO_MMIO_INTERRUPT_ACK = 0x64
+            // Writing a value with bits set clears the corresponding bits in the InterruptStatus register.
+            let ack = if data.len() == 4 {
+                u32::from_le_bytes(data.try_into().unwrap_or([0; 4]))
+            } else {
+                u32::from(data[0])
+            };
+
+            // Clear bits in interrupt status
+            let config: &mut VirtioConfig<Queue> = self.0.borrow_mut();
+            config
+                .interrupt_status
+                .fetch_and(!(ack as u8), Ordering::SeqCst);
+        }
     }
 }

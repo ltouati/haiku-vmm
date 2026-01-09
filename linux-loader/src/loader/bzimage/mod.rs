@@ -303,7 +303,7 @@ mod tests {
         );
 
         let gm = create_guest_mem();
-        let mut image = File::open(path).unwrap();
+        let mut image = File::open(path).expect(&format!("Failed to open file at path: {}", path));
         let kernel_offset = GuestAddress(0x200000);
         let highmem_start_address = GuestAddress(0x0);
 

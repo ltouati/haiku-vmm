@@ -73,12 +73,12 @@ impl<B: HypervisorBackend> RngDevice<B> {
     }
 
     pub fn set_memory(&mut self, mem: GuestMemoryMmap) {
-        self.state.lock().unwrap().guest_mem = Some(mem);
+        self.state.lock().expect("Poisoned lock").guest_mem = Some(mem);
     }
 
     pub fn set_injector(&mut self, injector: VcpuInjector<B>, pic: Arc<Mutex<Pic>>, line: u8) {
         self.injector = Some(injector);
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().expect("Poisoned lock");
         state.pic = Some(pic);
         state.irq_line = line;
     }
@@ -107,7 +107,7 @@ impl<B: HypervisorBackend> RngDevice<B> {
                     break;
                 }
 
-                let mut state_guard = state.lock().unwrap();
+                let mut state_guard = state.lock().expect("Poisoned lock");
                 let Some(mem) = state_guard.guest_mem.clone() else {
                     log::error!("RNG Worker: No guest memory");
                     continue;
@@ -125,7 +125,10 @@ impl<B: HypervisorBackend> RngDevice<B> {
                     while offset < len {
                         let chunk_len = std::cmp::min(len - offset, buf.len());
                         rng.fill_bytes(&mut buf[..chunk_len]);
-                        let write_addr = addr.checked_add(offset as u64).unwrap();
+                        let Some(write_addr) = addr.checked_add(offset as u64) else {
+                            log::error!("RNG: Address overflow");
+                            break;
+                        };
                         if let Err(e) = mem.write_slice(&buf[..chunk_len], write_addr) {
                             log::error!("RNG: Failed to write: {e:?}");
                             break;
@@ -190,7 +193,7 @@ impl<B: HypervisorBackend> VirtioDeviceActions for RngDevice<B> {
 impl<B: HypervisorBackend> Borrow<VirtioConfig<Queue>> for RngDevice<B> {
     fn borrow(&self) -> &VirtioConfig<Queue> {
         unsafe {
-            let guard = self.state.lock().unwrap();
+            let guard = self.state.lock().expect("Poisoned lock");
             let ptr = &raw const guard.config;
             &*ptr
         }
@@ -200,7 +203,7 @@ impl<B: HypervisorBackend> Borrow<VirtioConfig<Queue>> for RngDevice<B> {
 impl<B: HypervisorBackend> BorrowMut<VirtioConfig<Queue>> for RngDevice<B> {
     fn borrow_mut(&mut self) -> &mut VirtioConfig<Queue> {
         unsafe {
-            let mut guard = self.state.lock().unwrap();
+            let mut guard = self.state.lock().expect("Poisoned lock");
             let ptr = &raw mut guard.config;
             &mut *ptr
         }
@@ -211,7 +214,7 @@ impl<B: HypervisorBackend> VirtioMmioDevice for RngDevice<B> {
     fn queue_notify(&mut self, _val: u32) {
         log::debug!("VirtIO RNG Notify (pipelined)");
 
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().expect("Poisoned lock");
         let Some(mem) = state.guest_mem.clone() else {
             return;
         };
@@ -261,7 +264,10 @@ impl<B: HypervisorBackend> VirtioMmioDevice for RngDevice<B> {
                     while offset < len {
                         let chunk_len = std::cmp::min(len - offset, buf.len());
                         rng.fill_bytes(&mut buf[..chunk_len]);
-                        let write_addr = addr.checked_add(offset as u64).unwrap();
+                        let Some(write_addr) = addr.checked_add(offset as u64) else {
+                            log::error!("RNG: Address overflow");
+                            break;
+                        };
                         if mem.write_slice(&buf[..chunk_len], write_addr).is_err() {
                             break;
                         }

@@ -14,7 +14,7 @@ use virtio_bindings::virtio_config::VIRTIO_F_VERSION_1;
 use virtio_blk::defs::SECTOR_SHIFT;
 use virtio_blk::request::{Request, RequestType};
 use virtio_device::{VirtioConfig, VirtioDeviceActions, VirtioDeviceType, VirtioMmioDevice};
-use virtio_queue::{Queue, QueueOwnedT, QueueT};
+use virtio_queue::{Queue, QueueT};
 
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
@@ -111,12 +111,12 @@ impl<B: HypervisorBackend> BlockDevice<B> {
     }
 
     pub fn set_memory(&mut self, mem: GuestMemoryMmap) {
-        self.state.lock().unwrap().guest_mem = Some(mem);
+        self.state.lock().expect("Poisoned lock").guest_mem = Some(mem);
     }
 
     pub fn set_injector(&mut self, injector: VcpuInjector<B>, pic: Arc<Mutex<Pic>>, line: u8) {
         self.injector = Some(injector);
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().expect("Poisoned lock");
         state.pic = Some(pic);
         state.irq_line = line;
     }
@@ -139,37 +139,43 @@ impl<B: HypervisorBackend> BlockDevice<B> {
                     break;
                 };
 
+                log::trace!("BLK: Worker got head={}", msg.head_index);
+
                 if stop_flag.load(Ordering::SeqCst) {
                     log::info!("VirtIO Block Worker: Stop flag set, exiting");
                     break;
                 }
 
-                let mut file = disk_file.lock().unwrap();
-                let mut state_guard = state.lock().unwrap();
-
-                let Some(mem) = state_guard.guest_mem.clone() else {
-                    log::error!("Block Worker: No guest memory");
-                    continue;
+                // Phase 1: Snapshot state locally (Lock 1)
+                let (mem, pic, irq_line) = {
+                    let guard = state.lock().expect("Poisoned lock");
+                    if let Some(mem) = guard.guest_mem.clone() {
+                        (mem, guard.pic.clone(), guard.irq_line)
+                    } else {
+                        log::error!("Block Worker: No guest memory");
+                        continue;
+                    }
                 };
 
-                // Extract pic/irq before queue borrow
-                let pic = state_guard.pic.clone();
-                let irq_line = state_guard.irq_line;
+                // Phase 2: Perform I/O (Unlocked)
+                let (used_len, _status) = {
+                    let mut file = disk_file.lock().expect("Poisoned lock");
+                    Self::process_parsed_request(&mut file, &msg.request, &mem)
+                };
 
-                let used_len = Self::process_parsed_request(&mut file, &msg.request, &mem);
-                drop(file);
+                {
+                    let mut guard = state.lock().expect("Poisoned lock");
+                    let needs_interrupt =
+                        if let Some(queue) = guard.config.queues.get_mut(msg.queue_idx) {
+                            queue.add_used(&mem, msg.head_index, used_len).is_ok()
+                                && queue.needs_notification(&mem).unwrap_or(true)
+                        } else {
+                            false
+                        };
 
-                // Update used ring and check if interrupt needed
-                let needs_interrupt =
-                    if let Some(queue) = state_guard.config.queues.get_mut(msg.queue_idx) {
-                        queue.add_used(&mem, msg.head_index, used_len).is_ok()
-                            && queue.needs_notification(&mem).unwrap_or(true)
-                    } else {
-                        false
-                    };
-
-                if needs_interrupt {
-                    default_signal_interrupt(&mut state_guard.config, pic.as_ref(), irq_line);
+                    if needs_interrupt {
+                        default_signal_interrupt(&mut guard.config, pic.as_ref(), irq_line);
+                    }
                 }
             }
 
@@ -226,7 +232,16 @@ impl<B: HypervisorBackend> BlockDevice<B> {
         disk_file: &mut File,
         request: &ParsedRequest,
         mem: &GuestMemoryMmap,
-    ) -> u32 {
+    ) -> (u32, u8) {
+        log::trace!(
+            "BLK Req: type={:?} sector={} segment_count={}",
+            request.request_type,
+            request.sector,
+            request.data_segments.len()
+        );
+        let mut status = VIRTIO_BLK_S_OK;
+        let mut total_bytes = 0;
+
         match request.request_type {
             RequestType::In => {
                 let offset = request.sector << SECTOR_SHIFT;
@@ -236,21 +251,19 @@ impl<B: HypervisorBackend> BlockDevice<B> {
                     if let DataSegment::Read { addr, len } = segment {
                         let mut buf = vec![0u8; *len as usize];
                         if let Err(e) = disk_file.read_exact_at(&mut buf, offset + total_read) {
-                            log::error!("Read failed: {e}");
+                            log::error!("Read failed at offset {}: {e}", offset + total_read);
+                            status = virtio_bindings::virtio_blk::VIRTIO_BLK_S_IOERR;
                             break;
                         }
                         if let Err(e) = mem.write_slice(&buf, *addr) {
                             log::error!("Guest write failed: {e:?}");
+                            status = virtio_bindings::virtio_blk::VIRTIO_BLK_S_IOERR;
                             break;
                         }
                         total_read += u64::from(*len);
                     }
                 }
-
-                mem.write_obj(VIRTIO_BLK_S_OK as u8, request.status_addr)
-                    .ok();
-                log::debug!("Block Read: sector={}, bytes={total_read}", request.sector);
-                total_read as u32
+                total_bytes = total_read as u32;
             }
             RequestType::Out => {
                 let offset = request.sector << SECTOR_SHIFT;
@@ -259,33 +272,38 @@ impl<B: HypervisorBackend> BlockDevice<B> {
                 for segment in &request.data_segments {
                     if let DataSegment::Write { data } = segment {
                         if let Err(e) = disk_file.write_all_at(data, offset + total_written) {
-                            log::error!("Write failed: {e}");
+                            log::error!("Write failed at offset {}: {e}", offset + total_written);
+                            status = virtio_bindings::virtio_blk::VIRTIO_BLK_S_IOERR;
                             break;
                         }
                         total_written += data.len() as u64;
                     }
                 }
-
-                mem.write_obj(VIRTIO_BLK_S_OK as u8, request.status_addr)
-                    .ok();
-                log::debug!(
-                    "Block Write: sector={}, bytes={total_written}",
-                    request.sector
-                );
-                total_written as u32
+                total_bytes = total_written as u32;
             }
             RequestType::Flush => {
-                disk_file.sync_all().ok();
-                mem.write_obj(VIRTIO_BLK_S_OK as u8, request.status_addr)
-                    .ok();
-                log::debug!("Block Flush");
-                0
+                if let Err(e) = disk_file.sync_all() {
+                    log::error!("Flush failed: {e}");
+                    status = virtio_bindings::virtio_blk::VIRTIO_BLK_S_IOERR;
+                }
             }
             _ => {
                 log::warn!("Unsupported block request type: {:?}", request.request_type);
-                0
+                status = virtio_bindings::virtio_blk::VIRTIO_BLK_S_UNSUPP;
             }
         }
+
+        // Write status byte
+        if let Err(e) = mem.write_obj(status as u8, request.status_addr) {
+            log::error!("Failed to write status: {e:?}");
+        }
+
+        let reported_len = match request.request_type {
+            RequestType::In => total_bytes + 1,
+            _ => 1,
+        };
+
+        (reported_len, status as u8)
     }
 }
 
@@ -314,7 +332,7 @@ impl<B: HypervisorBackend> VirtioDeviceActions for BlockDevice<B> {
 impl<B: HypervisorBackend> Borrow<VirtioConfig<Queue>> for BlockDevice<B> {
     fn borrow(&self) -> &VirtioConfig<Queue> {
         unsafe {
-            let guard = self.state.lock().unwrap();
+            let guard = self.state.lock().expect("Poisoned lock");
             let ptr = &raw const guard.config;
             &*ptr
         }
@@ -324,7 +342,7 @@ impl<B: HypervisorBackend> Borrow<VirtioConfig<Queue>> for BlockDevice<B> {
 impl<B: HypervisorBackend> BorrowMut<VirtioConfig<Queue>> for BlockDevice<B> {
     fn borrow_mut(&mut self) -> &mut VirtioConfig<Queue> {
         unsafe {
-            let mut guard = self.state.lock().unwrap();
+            let mut guard = self.state.lock().expect("Poisoned lock");
             let ptr = &raw mut guard.config;
             &mut *ptr
         }
@@ -336,7 +354,7 @@ impl<B: HypervisorBackend> VirtioMmioDevice for BlockDevice<B> {
         log::debug!("VirtIO Block Notify: queue={val} (pipelined)");
 
         let queue_idx = val as usize;
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().expect("Poisoned lock");
 
         let Some(mem) = state.guest_mem.clone() else {
             return;
@@ -349,15 +367,8 @@ impl<B: HypervisorBackend> VirtioMmioDevice for BlockDevice<B> {
         // Collect all requests first, then release queue borrow
         let mut requests = Vec::new();
         if let Some(queue) = state.config.queues.get_mut(queue_idx) {
-            while let Some(mut chain) = queue
-                .iter(&mem)
-                .map_err(|e| {
-                    log::error!("Failed to get queue iterator: {e:?}");
-                    e
-                })
-                .ok()
-                .and_then(|mut i| i.next())
-            {
+            while let Some(mut chain) = queue.pop_descriptor_chain(&mem) {
+                let head_index = chain.head_index();
                 let request = match Request::parse(&mut chain) {
                     Ok(r) => r,
                     Err(e) => {
@@ -366,7 +377,6 @@ impl<B: HypervisorBackend> VirtioMmioDevice for BlockDevice<B> {
                     }
                 };
 
-                let head_index = chain.head_index();
                 let parsed = Self::parse_request_from_chain(&request, &mut chain);
                 requests.push((head_index, parsed));
             }
@@ -385,8 +395,8 @@ impl<B: HypervisorBackend> VirtioMmioDevice for BlockDevice<B> {
                 }
             } else {
                 // Fallback: process synchronously
-                let used_len = {
-                    let mut file = self.disk_file.lock().unwrap();
+                let (used_len, _) = {
+                    let mut file = self.disk_file.lock().expect("Poisoned lock");
                     Self::process_parsed_request(&mut file, &parsed, &mem)
                 };
 
@@ -412,14 +422,15 @@ mod tests {
     use tempfile::tempfile;
 
     #[test]
+    #[test]
     fn test_block_device_new() {
-        let file = tempfile().unwrap();
-        file.set_len(1024 * 1024).unwrap();
+        let file = tempfile().expect("Failed to create tempfile");
+        file.set_len(1024 * 1024).expect("Failed to set length");
 
-        let dev = BlockDevice::<MockBackend>::new(file).unwrap();
+        let dev = BlockDevice::<MockBackend>::new(file).expect("Failed to create BlockDevice");
         assert_eq!(dev.device_type(), 2);
 
-        let state = dev.state.lock().unwrap();
+        let state = dev.state.lock().expect("Poisoned lock");
         let mut config = [0u8; 8];
         config.copy_from_slice(&state.config.config_space[0..8]);
         let capacity = u64::from_le_bytes(config);

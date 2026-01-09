@@ -101,19 +101,19 @@ impl<B: HypervisorBackend> ConsoleDevice<B> {
     }
 
     pub fn set_memory(&mut self, mem: GuestMemoryMmap) {
-        self.state.lock().unwrap().guest_mem = Some(mem);
+        self.state.lock().expect("Poisoned lock").guest_mem = Some(mem);
     }
 
     pub fn set_injector(&mut self, injector: VcpuInjector<B>, pic: Arc<Mutex<Pic>>, line: u8) {
         self.injector = Some(injector);
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().expect("Poisoned lock");
         state.pic = Some(pic);
         state.irq_line = line;
     }
 
     /// Queue input data from Host to be sent to Guest.
     pub fn queue_input(&mut self, data: &[u8]) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().expect("Poisoned lock");
         state.rx_buffer.extend(data);
         // Try to process RX immediately
         let mem_opt = state.guest_mem.clone();
@@ -153,7 +153,7 @@ impl<B: HypervisorBackend> ConsoleDevice<B> {
                         let _ = io::stdout().flush();
 
                         // Update used ring (TX used.len = 0)
-                        let mut state_guard = state.lock().unwrap();
+                        let mut state_guard = state.lock().expect("Poisoned lock");
                         let mem_opt = state_guard.guest_mem.clone();
                         let pic = state_guard.pic.clone();
                         let irq_line = state_guard.irq_line;
@@ -262,7 +262,7 @@ impl<B: HypervisorBackend> VirtioDeviceActions for ConsoleDevice<B> {
     fn reset(&mut self) -> anyhow::Result<()> {
         log::debug!("VirtIO Console Reset - stopping worker");
         self.stop_worker();
-        self.state.lock().unwrap().rx_buffer.clear();
+        self.state.lock().expect("Poisoned lock").rx_buffer.clear();
         Ok(())
     }
 }
@@ -270,7 +270,7 @@ impl<B: HypervisorBackend> VirtioDeviceActions for ConsoleDevice<B> {
 impl<B: HypervisorBackend> Borrow<VirtioConfig<Queue>> for ConsoleDevice<B> {
     fn borrow(&self) -> &VirtioConfig<Queue> {
         unsafe {
-            let guard = self.state.lock().unwrap();
+            let guard = self.state.lock().expect("Poisoned lock");
             let ptr = &raw const guard.config;
             &*ptr
         }
@@ -280,7 +280,7 @@ impl<B: HypervisorBackend> Borrow<VirtioConfig<Queue>> for ConsoleDevice<B> {
 impl<B: HypervisorBackend> BorrowMut<VirtioConfig<Queue>> for ConsoleDevice<B> {
     fn borrow_mut(&mut self) -> &mut VirtioConfig<Queue> {
         unsafe {
-            let mut guard = self.state.lock().unwrap();
+            let mut guard = self.state.lock().expect("Poisoned lock");
             let ptr = &raw mut guard.config;
             &mut *ptr
         }
@@ -291,7 +291,7 @@ impl<B: HypervisorBackend> VirtioMmioDevice for ConsoleDevice<B> {
     fn queue_notify(&mut self, val: u32) {
         log::debug!("VirtIO Console Notify: queue={val}");
 
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().expect("Poisoned lock");
         let Some(mem) = state.guest_mem.clone() else {
             return;
         };

@@ -53,29 +53,36 @@ mod tests {
 
     #[test]
     fn test_translate_gva() {
-        let mem = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let mem = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x10000)])
+            .expect("Failed to create memory");
         let cr3 = 0xa000;
 
         // PML4[0] -> 0xb000
-        mem.write_obj(0xb000u64 | 1, GuestAddress(0xa000)).unwrap();
+        mem.write_obj(0xb000u64 | 1, GuestAddress(0xa000))
+            .expect("Failed to write PML4");
         // PDPTE[0] -> 0xc000
-        mem.write_obj(0xc000u64 | 1, GuestAddress(0xb000)).unwrap();
+        mem.write_obj(0xc000u64 | 1, GuestAddress(0xb000))
+            .expect("Failed to write PDPTE");
         // PDE[0] -> 0xd000
-        mem.write_obj(0xd000u64 | 1, GuestAddress(0xc000)).unwrap();
+        mem.write_obj(0xd000u64 | 1, GuestAddress(0xc000))
+            .expect("Failed to write PDE");
         // PTE[0] -> 0x5000
-        mem.write_obj(0x5000u64 | 1, GuestAddress(0xd000)).unwrap();
+        mem.write_obj(0x5000u64 | 1, GuestAddress(0xd000))
+            .expect("Failed to write PTE");
 
         // GVA 0 should be GPA 0x5000
         assert_eq!(translate_gva(&mem, cr3, 0), Some(0x5000));
 
         // Test non-present entry
-        mem.write_obj(0x5000u64, GuestAddress(0xd000)).unwrap();
+        mem.write_obj(0x5000u64, GuestAddress(0xd000))
+            .expect("Failed to write PTE");
         assert_eq!(translate_gva(&mem, cr3, 0), None);
 
         // Test huge page (2MB) in PDE
-        mem.write_obj(0xc000u64 | 1, GuestAddress(0xb000)).unwrap();
+        mem.write_obj(0xc000u64 | 1, GuestAddress(0xb000))
+            .expect("Failed to write PDPTE");
         mem.write_obj(0xe00000u64 | 0x81, GuestAddress(0xc000))
-            .unwrap(); // 0x81 = Present | Huge
+            .expect("Failed to write PDE"); // 0x81 = Present | Huge
         // GVA 0 -> GPA 0xe00000
         assert_eq!(translate_gva(&mem, cr3, 0), Some(0xe00000));
         // GVA 0x1000 -> GPA 0xe01000
@@ -83,7 +90,7 @@ mod tests {
 
         // Test huge page (1GB) in PDPTE
         mem.write_obj(0x40000000u64 | 0x81, GuestAddress(0xb000))
-            .unwrap();
+            .expect("Failed to write PDPTE");
         assert_eq!(translate_gva(&mem, cr3, 0), Some(0x40000000));
         assert_eq!(translate_gva(&mem, cr3, 0x1234), Some(0x40001234));
     }

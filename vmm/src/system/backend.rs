@@ -455,7 +455,7 @@ impl MockBackend {
     {
         self.run_behaviors
             .lock()
-            .unwrap()
+            .expect("Poisoned lock")
             .push_back(Box::new(behavior));
     }
 }
@@ -505,7 +505,7 @@ impl HypervisorBackend for MockBackend {
         _mach: &mut Self::MachineHandle,
         vcpu: &mut Self::VcpuHandle,
     ) -> Result<VmExit> {
-        let mut behaviors = self.run_behaviors.lock().unwrap();
+        let mut behaviors = self.run_behaviors.lock().expect("Poisoned lock");
         if let Some(behavior) = behaviors.pop_front() {
             unsafe {
                 let vcpu_ptr = &mut *vcpu.0;

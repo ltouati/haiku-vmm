@@ -1243,7 +1243,8 @@ mod tests {
     #[test]
     fn test_translate_gva() {
         let mem: GuestMemoryMmap<()> =
-            GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 1024 * 1024)]).unwrap();
+            GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 1024 * 1024)])
+                .expect("Failed to create memory");
 
         // Setup Page Tables for identity mapping 0->0
         // CR3 = 0x1000
@@ -1255,19 +1256,23 @@ mod tests {
 
         // PML4 Entry 0 points to PDPT
         let pml4e = pdpt_addr | 0x3; // P, RW
-        mem.write_obj(pml4e, GuestAddress(pml4_addr)).unwrap();
+        mem.write_obj(pml4e, GuestAddress(pml4_addr))
+            .expect("Failed to write PML4");
 
         // PDPT Entry 0 points to PD
         let pdpte = pd_addr | 0x3;
-        mem.write_obj(pdpte, GuestAddress(pdpt_addr)).unwrap();
+        mem.write_obj(pdpte, GuestAddress(pdpt_addr))
+            .expect("Failed to write PDPTE");
 
         // PD Entry 0 points to PT
         let pde = pt_addr | 0x3;
-        mem.write_obj(pde, GuestAddress(pd_addr)).unwrap();
+        mem.write_obj(pde, GuestAddress(pd_addr))
+            .expect("Failed to write PDE");
 
         // PT Entry 0 points to Page 0
         let pte = 0x3;
-        mem.write_obj(pte, GuestAddress(pt_addr)).unwrap();
+        mem.write_obj(pte, GuestAddress(pt_addr))
+            .expect("Failed to write PTE");
 
         // Test Translation
         // GVA 0 -> Phys 0
