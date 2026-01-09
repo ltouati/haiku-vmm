@@ -8,8 +8,8 @@ use crate::utils::translate_gva;
 use anyhow::{Result, anyhow};
 use log::debug;
 use std::io;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use vm_memory::{Bytes, GuestAddress, GuestMemory};
 
 /// A Virtual CPU.
@@ -18,6 +18,9 @@ pub struct Vcpu<'a, B: HypervisorBackend> {
     pub machine: &'a mut Machine<B>,
     pub(crate) raw: B::VcpuHandle,
     pub(crate) tid: Arc<AtomicUsize>,
+    pub(crate) halted: Arc<Mutex<bool>>,
+    pub(crate) condvar: Arc<Condvar>,
+    pub(crate) interrupt_request_count: Arc<AtomicUsize>,
 }
 
 unsafe impl<B: HypervisorBackend> Send for Vcpu<'_, B> {}
@@ -96,6 +99,9 @@ impl<'a, B: HypervisorBackend> Vcpu<'a, B> {
             vcpu: vcpu_ptr,
             backend: self.machine.backend.clone(),
             tid: self.tid.clone(),
+            halted: self.halted.clone(),
+            condvar: self.condvar.clone(),
+            interrupt_request_count: self.interrupt_request_count.clone(),
         }
     }
 
@@ -148,6 +154,9 @@ pub struct VcpuInjector<B: HypervisorBackend> {
     vcpu: *mut B::VcpuHandle,
     backend: Arc<B>,
     tid: Arc<AtomicUsize>,
+    halted: Arc<Mutex<bool>>,
+    condvar: Arc<Condvar>,
+    interrupt_request_count: Arc<AtomicUsize>,
 }
 
 impl<B: HypervisorBackend> Clone for VcpuInjector<B> {
@@ -157,6 +166,9 @@ impl<B: HypervisorBackend> Clone for VcpuInjector<B> {
             vcpu: self.vcpu,
             backend: self.backend.clone(),
             tid: self.tid.clone(),
+            halted: self.halted.clone(),
+            condvar: self.condvar.clone(),
+            interrupt_request_count: self.interrupt_request_count.clone(),
         }
     }
 }
@@ -166,6 +178,16 @@ unsafe impl<B: HypervisorBackend> Sync for VcpuInjector<B> {}
 
 impl<B: HypervisorBackend> VcpuInjector<B> {
     pub fn inject_interrupt(&mut self, vector: u8) -> Result<()> {
+        // Increment interrupt request count to avoid race condition with HLT
+        self.interrupt_request_count.fetch_add(1, Ordering::Relaxed);
+
+        // Wake up if halted
+        {
+            let mut halted = self.halted.lock().unwrap();
+            *halted = false;
+            self.condvar.notify_all();
+        }
+
         unsafe {
             if self
                 .backend
@@ -175,10 +197,25 @@ impl<B: HypervisorBackend> VcpuInjector<B> {
                 return Err(io::Error::last_os_error().into());
             }
         }
+
+        // Also kick the thread
+        self.stop()?;
+
         Ok(())
     }
 
-    /// Stop the VCPU (kick).
+    /// Kick the VCPU out of Halt state and execution.
+    pub fn kick(&self) -> Result<()> {
+        // Wake up if halted
+        {
+            let mut halted = self.halted.lock().unwrap();
+            *halted = false;
+            self.condvar.notify_all();
+        }
+        self.stop()
+    }
+
+    /// Stop the VCPU (signal only).
     pub fn stop(&self) -> Result<()> {
         let tid = self.tid.load(Ordering::Relaxed);
         if tid != 0 {
@@ -231,9 +268,13 @@ impl<B: HypervisorBackend> VcpuInjector<B> {
         let rbp = state.gprs[regs::GPR_RBP];
         let cr3 = state.crs[2];
 
+        let rflags = state.gprs[regs::GPR_RFLAGS];
+        let if_set = (rflags & (1 << 9)) != 0;
+
         println!("RIP: {rip:016x}");
         println!("RBP: {rbp:016x}");
         println!("CR3: {cr3:016x}");
+        println!("RFLAGS: {rflags:016x} (IF={if_set})");
 
         // Walk Stack
         let mut stack_ips = Vec::new();

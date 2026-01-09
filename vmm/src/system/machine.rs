@@ -43,6 +43,9 @@ impl<B: HypervisorBackend> Machine<B> {
             machine: self,
             raw: vcpu_handle,
             tid: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            halted: std::sync::Arc::new(std::sync::Mutex::new(false)),
+            condvar: std::sync::Arc::new(std::sync::Condvar::new()),
+            interrupt_request_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
     }
 

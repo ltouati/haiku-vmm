@@ -16,7 +16,9 @@ use byte_unit::Byte;
 use linux_loader::{
     bootparam::boot_params,
     configurator::{BootConfigurator, BootParams, linux::LinuxBootConfigurator},
-    loader::{KernelLoader, bzimage::BzImage, elf::Elf},
+    loader::{
+        KernelLoader, KernelLoaderResult, bootparam::setup_header, bzimage::BzImage, elf::Elf,
+    },
 };
 use log::{debug, error, info};
 use vm_memory::{Address, Bytes, GuestAddress, GuestMemory, GuestMemoryMmap};
@@ -30,6 +32,7 @@ use crate::devices::serial::SerialConsole;
 
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -192,13 +195,14 @@ impl Linux64Guest {
         Self::register_signal_handler();
 
         // 2. Load Kernel
-        let (entry_point, _is_long_mode) = self.load_kernel(&guest_mem)?;
+        let (loader_result, _is_long_mode) = self.load_kernel(&guest_mem)?;
+        let entry_point = loader_result.kernel_load.raw_value();
 
         // 2a. Load Initrd
         let initrd_info = self.load_initrd(&guest_mem)?;
 
         // 3. Configure Boot Params
-        self.configure_boot_params(&guest_mem, initrd_info)?;
+        self.configure_boot_params(&guest_mem, initrd_info, loader_result.setup_header)?;
 
         // 4. Setup VCPU
         let vcpu = self.setup_vcpu_state(machine, &guest_mem, entry_point)?;
@@ -217,7 +221,10 @@ impl Linux64Guest {
         Ok(guest_mem)
     }
 
-    fn load_kernel(&self, guest_mem: &GuestMemoryMmap) -> anyhow::Result<(u64, bool)> {
+    fn load_kernel(
+        &self,
+        guest_mem: &GuestMemoryMmap,
+    ) -> anyhow::Result<(KernelLoaderResult, bool)> {
         info!("Loading kernel from {:?}", self.kernel_path);
         let mut kernel_file = File::open(&self.kernel_path)?;
 
@@ -232,7 +239,7 @@ impl Linux64Guest {
                 "Detected ELF Kernel. Entry: 0x{:x}",
                 res.kernel_load.raw_value()
             );
-            Ok((res.kernel_load.raw_value(), true))
+            Ok((res, true))
         } else {
             kernel_file.seek(SeekFrom::Start(0))?;
             let res = BzImage::load(
@@ -245,7 +252,7 @@ impl Linux64Guest {
                 "Detected BzImage Kernel. Entry: 0x{:x}",
                 res.kernel_load.raw_value()
             );
-            Ok((res.kernel_load.raw_value(), false))
+            Ok((res, false))
         }
     }
 
@@ -267,9 +274,14 @@ impl Linux64Guest {
         &self,
         guest_mem: &GuestMemoryMmap,
         initrd: Option<(u64, u64)>,
+        setup_header: Option<setup_header>,
     ) -> anyhow::Result<()> {
         let mem_size = self.memory_size_mib * 1024 * 1024;
         let mut params = boot_params::default();
+
+        if let Some(header) = setup_header {
+            params.hdr = header;
+        }
 
         params.hdr.type_of_loader = 0xFF;
         params.hdr.boot_flag = 0xAA55;
@@ -436,6 +448,9 @@ impl Linux64Guest {
         &self,
         vcpu: &mut Vcpu<'_, B>,
         guest_mem: &GuestMemoryMmap,
+        stats_cb: Option<Box<dyn FnMut(crate::system::vmachine::runner::VmStatsEvent)>>,
+        console_out: Option<Box<dyn std::io::Write + Send>>,
+        input_source: Option<Receiver<Vec<u8>>>,
     ) -> anyhow::Result<()> {
         info!("Starting VCPU...");
 
@@ -534,7 +549,11 @@ impl Linux64Guest {
 
         // Initialize Devices (Thread-Safe)
         let pit = Arc::new(Mutex::new(Pit::new()));
-        let serial = Arc::new(Mutex::new(SerialConsole::new(Some(pic.clone()))));
+        let has_redirect = console_out.is_some();
+        let serial = Arc::new(Mutex::new(SerialConsole::new(
+            Some(pic.clone()),
+            console_out,
+        )));
 
         // CMOS/RTC with real time and memory size info
         let mem_below_4g = 512 * 1024 * 1024; // 512 MB
@@ -738,36 +757,71 @@ impl Linux64Guest {
                     }
 
                     // Injection
-                    let _ = injector.stop();
+                    let _ = injector.kick();
                 }
             });
         }
 
         let serial_in = serial.clone();
         let console_in = virtio_console.clone();
-        thread::spawn(move || {
-            let mut buffer = [0; 1];
-            loop {
-                match io::stdin().read(&mut buffer) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        serial_in
-                            .lock()
-                            .expect("Poisoned lock")
-                            .queue_input(&buffer);
 
-                        console_in
-                            .lock()
-                            .expect("Poisoned lock")
-                            .queue_input(&buffer);
+        // Handle External Input (e.g. from TUI)
+        if let Some(rx) = input_source {
+            let serial_in = serial.clone();
+            let console_in = virtio_console.clone();
+            let injector_debug = vcpu.injector(); // Clone injector
+            let guest_mem_debug = guest_mem.clone();
+            let injector_input = vcpu.injector(); // Clone for input kick
 
-                        // Local echo
-                        let _ = io::stdout().write(&buffer);
-                        let _ = io::stdout().flush();
+            thread::spawn(move || {
+                while let Ok(data) = rx.recv() {
+                    if data.is_empty() {
+                        continue;
+                    }
+
+                    // Check for Debug Magic
+                    if data.len() == 1 && data[0] == 0x1D {
+                        if let Err(e) = injector_debug.dump_debug_state(
+                            &guest_mem_debug,
+                            Some(std::path::Path::new("../../kernels/vmlinux")),
+                        ) {
+                            error!("Failed to debug dump: {e}");
+                        }
+                        continue;
+                    }
+
+                    serial_in.lock().expect("Poisoned lock").queue_input(&data);
+                    console_in.lock().expect("Poisoned lock").queue_input(&data);
+                    let _ = injector_input.kick();
+                }
+            });
+        }
+
+        if !has_redirect {
+            thread::spawn(move || {
+                let mut buffer = [0; 1];
+                loop {
+                    match io::stdin().read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            serial_in
+                                .lock()
+                                .expect("Poisoned lock")
+                                .queue_input(&buffer);
+
+                            console_in
+                                .lock()
+                                .expect("Poisoned lock")
+                                .queue_input(&buffer);
+
+                            // Local echo
+                            let _ = io::stdout().write(&buffer);
+                            let _ = io::stdout().flush();
+                        }
                     }
                 }
-            }
-        });
+            });
+        }
 
         // Prepare handlers
         let apic_base = Arc::new(Mutex::new(lapic::APIC_BASE | 0x800)); // Base + Enable bit
@@ -781,7 +835,7 @@ impl Linux64Guest {
         let device_mgr_io = vcpu.machine.device_mgr.clone();
         let reset_evt_clone = reset_evt.clone();
 
-        vcpu.runner()
+        let mut runner = vcpu.runner()
             .on_io(move |port, is_in, data, op_size, npc| {
                 let device_mgr = device_mgr_io.clone();
                 let data = data.to_vec();
@@ -1093,10 +1147,15 @@ impl Linux64Guest {
                     Ok(())
             })
             .on_unknown(|reason| {
-                error!("Unknown VM Exit Reason: {reason:#x}");
-                Ok(VmAction::Shutdown)
-            })
-            .run()
+                error!("Unknown Exit {reason:#x}");
+                Ok(VmAction::Continue)
+            });
+
+        if let Some(cb) = stats_cb {
+            runner = runner.on_stats(cb);
+        }
+
+        runner.run()
     }
 }
 

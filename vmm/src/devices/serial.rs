@@ -29,6 +29,7 @@ impl Trigger for PicTrigger {
             .pic
             .lock()
             .map_err(|_| io::Error::other("Poisoned lock"))?;
+        log::debug!("SERIAL: Triggering IRQ {}", self.irq);
         p.set_irq(self.irq, true);
         p.set_irq(self.irq, false);
         Ok(())
@@ -63,9 +64,9 @@ pub struct SerialConsole {
 impl SerialConsole {
     /// Create a new `SerialConsole` instance.
     #[must_use]
-    pub fn new(pic: Option<Arc<Mutex<Pic>>>) -> Self {
-        // Output to stdout
-        let out = Box::new(io::stdout());
+    pub fn new(pic: Option<Arc<Mutex<Pic>>>, output: Option<Box<dyn Write + Send>>) -> Self {
+        // Output to stdout or provided writer
+        let out: Box<dyn Write + Send> = output.unwrap_or_else(|| Box::new(io::stdout()));
 
         let trigger = if let Some(p) = pic {
             SerialTrigger {
@@ -101,6 +102,15 @@ impl MutDevicePio for SerialConsole {
         if data.len() != 1 {
             return;
         }
+
+        // Log IER writes (Offset 1) or FIFO Control (Offset 2) or Line Control (Offset 3)
+        // or Modem Control (Offset 4)
+        if offset == 1 {
+            log::debug!("SERIAL: Write IER = {:#x}", data[0]);
+        } else if offset == 4 {
+            log::debug!("SERIAL: Write MCR = {:#x}", data[0]);
+        }
+
         if let Err(e) = self.device.write(offset as u8, data[0]) {
             log::error!("Serial write error: {e:?}");
         }
@@ -114,7 +124,7 @@ mod tests {
     #[test]
     fn test_serial_creation() {
         // SerialConsole ignores Pic in Polled mode
-        let mut serial = SerialConsole::new(None);
+        let mut serial = SerialConsole::new(None, None);
 
         // Basic read test (LSR)
         let mut data = [0u8; 1];

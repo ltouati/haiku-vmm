@@ -422,7 +422,6 @@ mod tests {
     use tempfile::tempfile;
 
     #[test]
-    #[test]
     fn test_block_device_new() {
         let file = tempfile().expect("Failed to create tempfile");
         file.set_len(1024 * 1024).expect("Failed to set length");

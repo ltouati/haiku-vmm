@@ -14,6 +14,13 @@ pub type ShutdownHandler<'b> = dyn FnMut() -> Result<VmAction> + 'b;
 pub type MsrHandler<'b> = dyn FnMut(u32, bool, u64, u64) -> Result<VmAction> + 'b;
 pub type UnknownHandler<'b> = dyn FnMut(u64) -> Result<VmAction> + 'b;
 pub type PreRunHandler<'b, B> = dyn FnMut(VcpuInjector<B>) -> Result<()> + 'b;
+pub type StatsHandler<'b> = dyn FnMut(VmStatsEvent) + 'b;
+
+#[derive(Debug, Clone)]
+pub enum VmStatsEvent {
+    Exit(String),
+    Halted(bool),
+}
 
 pub struct VcpuRunner<'a, 'b, B: HypervisorBackend> {
     vcpu: &'b mut Vcpu<'a, B>,
@@ -23,6 +30,7 @@ pub struct VcpuRunner<'a, 'b, B: HypervisorBackend> {
     msr_handler: Box<MsrHandler<'b>>,
     unknown_handler: Box<UnknownHandler<'b>>,
     pre_run_handler: Box<PreRunHandler<'b, B>>,
+    stats_handler: Box<StatsHandler<'b>>,
 }
 
 impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
@@ -38,6 +46,7 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
             memory_handler: Self::create_memory_handler(device_mgr_mem),
             unknown_handler: Self::create_unknown_handler(),
             pre_run_handler: Box::new(|_| Ok(())),
+            stats_handler: Box::new(|_| {}),
         }
     }
 
@@ -265,13 +274,29 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
         self
     }
 
+    #[must_use]
+    pub fn on_stats<F>(mut self, handler: F) -> Self
+    where
+        F: FnMut(VmStatsEvent) + 'b,
+    {
+        self.stats_handler = Box::new(handler);
+        self
+    }
+
     pub fn run(mut self) -> Result<()> {
         use log::error;
         loop {
             // Execute Pre-Run Hook (e.g., Interrupt Injection)
             (self.pre_run_handler)(self.vcpu.injector())?;
 
+            let last_interrupt_count = self
+                .vcpu
+                .interrupt_request_count
+                .load(std::sync::atomic::Ordering::Relaxed);
+
             let exit = self.vcpu.run()?;
+            (self.stats_handler)(VmStatsEvent::Exit(format!("{exit:?}")));
+
             let action = match exit {
                 VmExit::Io {
                     port,
@@ -294,7 +319,42 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
                 }
                 VmExit::RdMsr { msr, npc } => (self.msr_handler)(msr, false, 0, npc)?,
                 VmExit::WrMsr { msr, val, npc } => (self.msr_handler)(msr, true, val, npc)?,
-                VmExit::Interrupted | VmExit::Halted | VmExit::Unknown(0) => VmAction::Continue, // Just loop back to pre-run
+                VmExit::Halted => {
+                    let mut halted = self.vcpu.halted.lock().unwrap();
+
+                    // Check if an interrupt was requested while we were running
+                    // We check this INSIDE the lock to avoid checking, then having an interrupt
+                    // happen (which tries to take the lock to set halted=false), then we take
+                    // the lock and overwrite halted=true.
+                    let current_interrupt_count = self
+                        .vcpu
+                        .interrupt_request_count
+                        .load(std::sync::atomic::Ordering::Relaxed);
+
+                    #[allow(clippy::if_not_else)]
+                    if current_interrupt_count != last_interrupt_count {
+                        // Interrupt pending, don't halt
+                        // We hold the lock, but we're about to release it and continue.
+                        // We should ensure halted=false just in case, though the interrupt
+                        // injector would have set it to false if it ran.
+                        *halted = false;
+                        log::debug!(
+                            "VCPU: Interrupt pending (Count {last_interrupt_count} -> {current_interrupt_count}), skipping halt"
+                        );
+                        VmAction::Continue
+                    } else {
+                        *halted = true;
+                        log::debug!("VCPU: Entering Wait Loop (Count {current_interrupt_count})");
+                        (self.stats_handler)(VmStatsEvent::Halted(true));
+                        while *halted {
+                            halted = self.vcpu.condvar.wait(halted).unwrap();
+                        }
+                        (self.stats_handler)(VmStatsEvent::Halted(false));
+                        log::debug!("VCPU: Woke from Wait Loop");
+                        VmAction::Continue
+                    }
+                }
+                VmExit::Interrupted | VmExit::Unknown(0) => VmAction::Continue, // Just loop back to pre-run
                 VmExit::Unknown(reason) => {
                     let rip = self.vcpu.get_rip().unwrap_or(0);
                     error!("Unknown Exit {reason:#x} at RIP={rip:#x}");
@@ -319,22 +379,6 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
                 } => {
                     let mut state = self.vcpu.get_state(regs::STATE_GPRS)?;
                     let old_val = state.gprs[reg];
-                    // Special case for 32-bit: It zero extends, so we overwrite high 32 bits with 0.
-                    // My logic above set mask to !0 for 32-bit.
-                    // But wait, if mask is !0, (val & mask) is val. (old & !mask) is 0.
-                    // So it overwrites entirely. This is correct for 32-bit div (zero extend).
-                    // For 8/16-bit, mask is 0xFF/0xFFFF. correct.
-                    // But wait, what if instruction writes to high byte? AH?
-                    // iced_x86 doesn't give me that easily.
-                    // If op0 is AH, reg_to_gpr returns RAX.
-                    // I need shift for AH/BH/CH/DH!
-                    // Let's defer AH support for now or implement it?
-                    // It's rare in MMIO but possible.
-                    // If I ignore it, I might write to AL instead of AH.
-                    // Let's refine the handler logic later or now?
-                    // User asked for "proper register".
-                    // Let's assume low byte for now to fix the main corruption issue.
-
                     state.gprs[reg] = (old_val & !mask) | (val & mask);
                     state.gprs[regs::GPR_RIP] = state.gprs[regs::GPR_RIP].wrapping_add(advance_rip);
                     self.vcpu.set_state(&state, regs::STATE_GPRS)?;
@@ -409,6 +453,9 @@ mod tests {
             machine: &mut test_machine,
             raw: crate::system::backend::NvmmVcpuHandle(Box::new(unsafe { std::mem::zeroed() })),
             tid: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            halted: Arc::new(std::sync::Mutex::new(false)),
+            condvar: Arc::new(std::sync::Condvar::new()),
+            interrupt_request_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         // Point exit struct to a local variable (since run() checks it)
         let mut exit_struct = Box::new(unsafe { std::mem::zeroed::<NvmmX64Exit>() });
@@ -474,6 +521,9 @@ mod tests {
             machine: &mut test_machine,
             raw: crate::system::backend::NvmmVcpuHandle(Box::new(unsafe { std::mem::zeroed() })),
             tid: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            halted: Arc::new(std::sync::Mutex::new(false)),
+            condvar: Arc::new(std::sync::Condvar::new()),
+            interrupt_request_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         let mut exit_struct = Box::new(unsafe { std::mem::zeroed::<NvmmX64Exit>() });
         let mut event_struct = Box::new(unsafe { std::mem::zeroed::<NvmmX64Event>() });
@@ -524,6 +574,9 @@ mod tests {
             machine: &mut test_machine,
             raw: crate::system::backend::NvmmVcpuHandle(Box::new(unsafe { std::mem::zeroed() })),
             tid: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            halted: Arc::new(std::sync::Mutex::new(false)),
+            condvar: Arc::new(std::sync::Condvar::new()),
+            interrupt_request_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         let mut exit_struct = Box::new(unsafe { std::mem::zeroed::<NvmmX64Exit>() });
         let mut event_struct = Box::new(unsafe { std::mem::zeroed::<NvmmX64Event>() });
