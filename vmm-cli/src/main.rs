@@ -91,17 +91,16 @@ impl log::Log for TuiLogger {
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
-    // Initialize Logger only if NOT in debug mode (TUI takes over stdout)
     if !args.debug {
-        if std::env::var("RUST_LOG").is_err() {
-            unsafe { std::env::set_var("RUST_LOG", "info") };
-        }
         env_logger::init();
     }
 
     info!("Initialize NVMM...");
     let sys = NVMMSystem::new()?;
     let mut machine = sys.create_machine()?;
+
+    // Clone kernel path for debug thread
+    let debug_kernel_path = args.kernel.clone();
 
     // Use Linux64Guest to setup the machine
     let guest = Linux64Guest::new(
@@ -124,11 +123,8 @@ fn main() -> anyhow::Result<()> {
 
         // Note: In Debug mode, this output might interfere with TUI, but SIGHUP is rare.
         for _ in signals.forever() {
-            // Use ./vmlinux for addr2line as hardcoded previously, or could derive from args if suitable
-            if let Err(e) = injector.dump_debug_state(
-                &guest_mem_thread,
-                Some(std::path::Path::new("../../kernels/vmlinux")),
-            ) {
+            println!("\nReceived SIGHUP, dumping VCPU state & Stack Trace...");
+            if let Err(e) = injector.dump_debug_state(&guest_mem_thread, Some(&debug_kernel_path)) {
                 eprintln!("Failed to dump debug state: {e}");
             }
         }
@@ -146,7 +142,10 @@ fn main() -> anyhow::Result<()> {
         let logger = Box::new(TuiLogger { tx: logger_tx });
         // leak the logger to satisfy 'static lifetime required by set_logger
         let _ = log::set_logger(Box::leak(logger));
-        log::set_max_level(log::LevelFilter::Debug);
+
+        // Respect RUST_LOG environment variable
+        let filter = env_logger::Builder::from_default_env().build().filter();
+        log::set_max_level(filter);
 
         // Spawn UI Thread
         std::thread::spawn(move || {

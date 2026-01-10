@@ -62,37 +62,44 @@ struct MpBusEntry {
 }
 unsafe impl ByteValued for MpBusEntry {}
 
-// IO APIC Entry
-#[repr(C, packed)]
-#[derive(Debug, Clone, Copy, AsBytes, FromBytes, FromZeroes)]
-struct MpIoApicEntry {
-    type_: u8, // 2
-    ioapic_id: u8,
-    ioapic_ver: u8,
-    ioapic_flags: u8, // Bit 0: Enabled
-    ioapic_addr: u32,
-}
-unsafe impl ByteValued for MpIoApicEntry {}
-
-// Interrupt Assignment Entry
-#[repr(C, packed)]
-#[derive(Debug, Clone, Copy, AsBytes, FromBytes, FromZeroes)]
-struct MpIrqEntry {
-    type_: u8,    // 3 (IO INT) or 4 (Local INT)
-    irq_type: u8, // 0: INT, 1: NMI, 2: SMI, 3: ExtINT
-    po_el: u16,   // Polarity/Trigger
-    source_bus_id: u8,
-    source_bus_irq: u8,
-    dest_ioapic_id: u8,
-    dest_ioapic_intin: u8,
-}
-unsafe impl ByteValued for MpIrqEntry {}
+// // IO APIC Entry
+// #[repr(C, packed)]
+// #[derive(Debug, Clone, Copy, AsBytes, FromBytes, FromZeroes)]
+// struct MpIoApicEntry {
+//     type_: u8,      // 2
+//     ioapic_id: u8,
+//     ioapic_ver: u8,
+//     ioapic_flags: u8, // Bit 0: Enabled
+//     ioapic_addr: u32,
+// }
+// unsafe impl ByteValued for MpIoApicEntry {}
+//
+// // Interrupt Assignment Entry
+// #[repr(C, packed)]
+// #[derive(Debug, Clone, Copy, AsBytes, FromBytes, FromZeroes)]
+// struct MpIrqEntry {
+//     type_: u8,      // 3 (IO INT) or 4 (Local INT)
+//     irq_type: u8,   // 0: INT, 1: NMI, 2: SMI, 3: ExtINT
+//     po_el: u16,     // Polarity/Trigger
+//     source_bus_id: u8,
+//     source_bus_irq: u8,
+//     dest_ioapic_id: u8,
+//     dest_ioapic_intin: u8,
+// }
+// unsafe impl ByteValued for MpIrqEntry {}
 
 fn compute_checksum<T: AsBytes>(data: &T, field_checksum: u8) -> u8 {
     let mut sum: u8 = 0;
     for b in data.as_bytes() {
         sum = sum.wrapping_add(*b);
     }
+    // Subtract valid checksum field itself if included?
+    // Usually checksum is calculated such that sum of all bytes + checksum = 0.
+    // So target = 0 - (sum of other bytes).
+    // Here we just sum all bytes.
+    // To make it valid: final_checksum = 0 - sum_without_checksum_field.
+    // But struct has checksum field.
+    // We assume field is 0 during sum.
     sum = sum.wrapping_sub(field_checksum);
     (0u8).wrapping_sub(sum)
 }
@@ -144,93 +151,35 @@ pub fn write_mp_table(mem: &GuestMemoryMmap, base_addr: u64, cpus: u8) -> anyhow
         config.entry_count += 1;
     }
 
-    // 3. Add Bus Entries
-    // Bus 0: PCI
-    let pci_bus_entry = MpBusEntry {
+    // 3. Add Bus Entry (ISA)
+    let bus_entry = MpBusEntry {
         type_: 1,
         bus_id: 0,
-        bus_type: *b"PCI   ",
-    };
-    entries_data.extend_from_slice(pci_bus_entry.as_bytes());
-    config.entry_count += 1;
-
-    // Bus 1: ISA
-    let isa_bus_entry = MpBusEntry {
-        type_: 1,
-        bus_id: 1,
         bus_type: *b"ISA   ",
     };
-    entries_data.extend_from_slice(isa_bus_entry.as_bytes());
+    entries_data.extend_from_slice(bus_entry.as_bytes());
     config.entry_count += 1;
 
-    // 4. Add IRQ Entries
-    // Map PCI Device 1 (VirtIO) INT A to ISA IRQ 11
-    // PCI IRQ Encoding: Bits 2-6 = Device (1), Bits 0-1 = Pin (0 -> A)
-    // Source: Bus 0 (PCI), IRQ (1<<2)|0 = 4
-    // Dest: Bus 1 (ISA)? No, Dest is IOAPIC usually.
-    // If no IOAPIC, type 3 entries are ignored?
-    // But Linux uses them for routing if no ACPI.
-    // Spec 1.4: "If the system does not contain an I/O APIC ... Type 3 entries are not used."
-    // BUT, we want to tell Linux "PCI Dev 1 INT A is wired to ISA IRQ 11".
-    // This is usually done via $PIR (PCI IRQ Routing Table) if no IOAPIC.
-    // MP Table is for APIC systems.
-    // However, let's try adding it pretending there is an IOAPIC or just mapping to ISA.
-    // Actually, if we use `nolapic`, maybe we shouldn't use MP Table at all?
-    // But without it, it assumes default ISA.
-
-    // Let's add an IOAPIC entry too, even if disabled, just to make MP Table valid for routing?
-    // Or, map to "ISA Bus" by specifying Dest IOAPIC ID as ... wait.
-    // Dest is IOAPIC ID and INTIN.
-    // It doesn't allow mapping to ISA directly unless via IOAPIC.
-
-    // If we are strictly legacy (Pic), we depend on PIRQ routing.
-    // But let's try to add the mapping.
-
-    let _irq_entry = MpIrqEntry {
-        type_: 3,                 // IO INT
-        irq_type: 0,              // INT
-        po_el: 0,                 // Bus Conformant (PCI=Level)
-        source_bus_id: 0,         // PCI
-        source_bus_irq: (1 << 2), // Device 1, Pin A
-        dest_ioapic_id: 0xFF,     // 0xFF means "To all IOAPICs"? No.
-        dest_ioapic_intin: 11, // Say it maps to Input 11 (which on IOAPIC 0 usually mirrors ISA 11)
-    };
-    // Note: If no IOAPIC is declared, this might be useless.
-    // Let's declare a fake IOAPIC with ID 2.
-    let ioapic_entry = MpIoApicEntry {
-        type_: 2,
-        ioapic_id: 2,
-        ioapic_ver: 0x11,
-        ioapic_flags: 0, // Disabled? Or Enabled(1)? Let's enable it in table but kernel might ignore due to nolapic
-        ioapic_addr: 0xFEC0_0000,
-    };
-    entries_data.extend_from_slice(ioapic_entry.as_bytes());
-    config.entry_count += 1;
-
-    // Now the IRQ entry
-    let irq_entry_mapped = MpIrqEntry {
-        type_: 3,
-        irq_type: 0,
-        po_el: 0x0003, // Level-Triggered (11), Active-Low (11)? No.
-        // 00 = Conformant. 01 = High, 11 = Low.
-        // PCI is Active Low, Level.
-        // Let's use Conformant (0).
-        source_bus_id: 0,
-        source_bus_irq: 4, // Dev 1 Pin A
-        dest_ioapic_id: 2,
-        dest_ioapic_intin: 11,
-    };
-    entries_data.extend_from_slice(irq_entry_mapped.as_bytes());
-    config.entry_count += 1;
-
-    // 5. Finalize Config Table
+    // 4. Finalize Config Table
     config.length = (mem::size_of::<MpConfigTable>() + entries_data.len()) as u16;
 
     // Checksum Config Table
+    let mut sum: u8 = 0;
+    sum = sum.wrapping_add(compute_checksum(&config, 0));
+    sum = sum.wrapping_add(compute_checksum_slice(&entries_data));
+    config.checksum = (0u8).wrapping_sub(sum); // Wait, logic above was 0-sum.
+    // Correct way: Sum of all bytes mod 256 = 0.
+    // sum_header (with 0 checksum) + sum_entries + X = 0
+    // X = -(sum_header + sum_entries)
+    // My compute_checksum returns -sum.
+    // So config.checksum = -( (sum header without checksum) + sum_entries )
+
+    // Let's redo checksum calculation simply
     let header_bytes = config.as_bytes();
     let mut csum: u8 = 0;
     for (i, b) in header_bytes.iter().enumerate() {
         if i != 7 {
+            // Skip checksum field at offset 7
             csum = csum.wrapping_add(*b);
         }
     }
@@ -239,14 +188,14 @@ pub fn write_mp_table(mem: &GuestMemoryMmap, base_addr: u64, cpus: u8) -> anyhow
     }
     config.checksum = (0u8).wrapping_sub(csum);
 
-    // 6. Write Config Table
+    // 5. Write Config Table
     mem.write_obj(config, config_addr)?;
     mem.write_slice(
         &entries_data,
         config_addr.unchecked_add(mem::size_of::<MpConfigTable>() as u64),
     )?;
 
-    // 7. Prepare and Write MPFPS
+    // 6. Prepare and Write MPFPS
     let mut mpfps = MpFloatingPointer {
         signature: *b"_MP_",
         phys_addr: config_addr.0 as u32,
@@ -263,6 +212,7 @@ pub fn write_mp_table(mem: &GuestMemoryMmap, base_addr: u64, cpus: u8) -> anyhow
     let mut fps_sum: u8 = 0;
     for (i, b) in fps_bytes.iter().enumerate() {
         if i != 10 {
+            // Skip checksum field at offset 10
             fps_sum = fps_sum.wrapping_add(*b);
         }
     }
