@@ -14,7 +14,7 @@ use virtio_queue::{Queue, QueueOwnedT, QueueT};
 use vm_memory::{Bytes, GuestMemoryMmap};
 
 use crate::devices::pic::Pic;
-use crate::devices::virtio::{DeviceType, default_signal_interrupt};
+use crate::devices::virtio::{DeviceType, default_signal_interrupt, signal_level_interrupt};
 use crate::system::backend::HypervisorBackend;
 use crate::system::vmachine::vcpu::VcpuInjector;
 
@@ -43,6 +43,7 @@ struct SharedState {
     guest_mem: Option<GuestMemoryMmap>,
     pic: Option<Arc<Mutex<Pic>>>,
     irq_line: u8,
+    level_trigger: bool,
     rx_buffer: VecDeque<u8>,
 }
 
@@ -88,6 +89,7 @@ impl<B: HypervisorBackend> ConsoleDevice<B> {
             guest_mem: None,
             pic: None,
             irq_line: 0,
+            level_trigger: false,
             rx_buffer: VecDeque::new(),
         };
 
@@ -111,6 +113,10 @@ impl<B: HypervisorBackend> ConsoleDevice<B> {
         state.irq_line = line;
     }
 
+    pub fn set_level_trigger(&mut self, enabled: bool) {
+        self.state.lock().expect("Poisoned lock").level_trigger = enabled;
+    }
+
     /// Queue input data from Host to be sent to Guest.
     pub fn queue_input(&mut self, data: &[u8]) {
         let mut state = self.state.lock().expect("Poisoned lock");
@@ -120,7 +126,11 @@ impl<B: HypervisorBackend> ConsoleDevice<B> {
         let pic = state.pic.clone();
         let irq_line = state.irq_line;
         if mem_opt.is_some_and(|mem| Self::process_rx_inner(&mut state, &mem)) {
-            default_signal_interrupt(&mut state.config, pic.as_ref(), irq_line);
+            if state.level_trigger {
+                signal_level_interrupt(&mut state.config, pic.as_ref(), irq_line);
+            } else {
+                default_signal_interrupt(&mut state.config, pic.as_ref(), irq_line);
+            }
         }
     }
 
@@ -164,11 +174,19 @@ impl<B: HypervisorBackend> ConsoleDevice<B> {
                                     && queue.needs_notification(&mem).unwrap_or(true)
                             })
                         }) {
-                            default_signal_interrupt(
-                                &mut state_guard.config,
-                                pic.as_ref(),
-                                irq_line,
-                            );
+                            if state_guard.level_trigger {
+                                signal_level_interrupt(
+                                    &mut state_guard.config,
+                                    pic.as_ref(),
+                                    irq_line,
+                                );
+                            } else {
+                                default_signal_interrupt(
+                                    &mut state_guard.config,
+                                    pic.as_ref(),
+                                    irq_line,
+                                );
+                            }
                         }
                     }
                 }
@@ -244,6 +262,18 @@ impl<B: HypervisorBackend> ConsoleDevice<B> {
     }
 }
 
+use crate::devices::virtio::virtio_pci::VirtioConfigAccess;
+
+impl<B: HypervisorBackend> VirtioConfigAccess for ConsoleDevice<B> {
+    fn with_config<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce(&mut VirtioConfig<Queue>) -> R,
+    {
+        let mut guard = self.state.lock().expect("Poisoned lock");
+        f(&mut guard.config)
+    }
+}
+
 impl<B: HypervisorBackend> VirtioDeviceType for ConsoleDevice<B> {
     fn device_type(&self) -> u32 {
         DeviceType::Console as u32
@@ -304,7 +334,11 @@ impl<B: HypervisorBackend> VirtioMmioDevice for ConsoleDevice<B> {
             0 => {
                 // RX: Process synchronously
                 if Self::process_rx_inner(&mut state, &mem) {
-                    default_signal_interrupt(&mut state.config, pic.as_ref(), irq_line);
+                    if state.level_trigger {
+                        signal_level_interrupt(&mut state.config, pic.as_ref(), irq_line);
+                    } else {
+                        default_signal_interrupt(&mut state.config, pic.as_ref(), irq_line);
+                    }
                 }
             }
             1 => {
@@ -350,7 +384,11 @@ impl<B: HypervisorBackend> VirtioMmioDevice for ConsoleDevice<B> {
                         .get_mut(1)
                         .is_some_and(|queue| queue.needs_notification(&mem).unwrap_or(true))
                 {
-                    default_signal_interrupt(&mut state.config, pic.as_ref(), irq_line);
+                    if state.level_trigger {
+                        signal_level_interrupt(&mut state.config, pic.as_ref(), irq_line);
+                    } else {
+                        default_signal_interrupt(&mut state.config, pic.as_ref(), irq_line);
+                    }
                 }
             }
             _ => {}

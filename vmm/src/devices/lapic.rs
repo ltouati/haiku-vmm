@@ -68,7 +68,8 @@ impl Lapic {
         self.regs[(APIC_TDCR / 4) as usize] = 0xB; // Divide by 1 (or whatever default)
     }
 
-    fn read_reg(&self, offset: u64) -> u32 {
+    #[must_use]
+    pub fn read_reg(&self, offset: u64) -> u32 {
         let idx = (offset / 4) as usize;
         if idx >= self.regs.len() {
             return 0;
@@ -80,7 +81,7 @@ impl Lapic {
         self.regs[idx]
     }
 
-    fn write_reg(&mut self, offset: u64, val: u32) {
+    pub fn write_reg(&mut self, offset: u64, val: u32) {
         let idx = (offset / 4) as usize;
         if idx >= self.regs.len() {
             return;

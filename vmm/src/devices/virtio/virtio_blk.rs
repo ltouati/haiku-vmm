@@ -10,7 +10,7 @@ use virtio_bindings::virtio_blk::{
     VIRTIO_BLK_F_BLK_SIZE, VIRTIO_BLK_F_FLUSH, VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_SEG_MAX,
     VIRTIO_BLK_S_OK, virtio_blk_config,
 };
-use virtio_bindings::virtio_config::VIRTIO_F_VERSION_1;
+
 use virtio_blk::defs::SECTOR_SHIFT;
 use virtio_blk::request::{Request, RequestType};
 use virtio_device::{VirtioConfig, VirtioDeviceActions, VirtioDeviceType, VirtioMmioDevice};
@@ -19,7 +19,7 @@ use virtio_queue::{Queue, QueueT};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
 use crate::devices::pic::Pic;
-use crate::devices::virtio::{DeviceType, default_signal_interrupt};
+use crate::devices::virtio::{DeviceType, default_signal_interrupt, signal_level_interrupt};
 use crate::system::backend::HypervisorBackend;
 use crate::system::vmachine::vcpu::VcpuInjector;
 
@@ -48,6 +48,7 @@ struct SharedState {
     config: VirtioConfig<Queue>,
     pic: Option<Arc<Mutex<Pic>>>,
     irq_line: u8,
+    level_trigger: bool,
     guest_mem: Option<GuestMemoryMmap>,
 }
 
@@ -83,7 +84,7 @@ impl<B: HypervisorBackend> BlockDevice<B> {
         device_features |= 1 << VIRTIO_BLK_F_SEG_MAX;
         device_features |= 1 << VIRTIO_BLK_F_BLK_SIZE;
         device_features |= 1 << VIRTIO_BLK_F_MQ;
-        device_features |= 1 << VIRTIO_F_VERSION_1;
+        // device_features |= 1 << VIRTIO_F_VERSION_1;
 
         let config_space = unsafe {
             std::slice::from_raw_parts(
@@ -97,6 +98,7 @@ impl<B: HypervisorBackend> BlockDevice<B> {
             config: VirtioConfig::new(device_features, queues, config_space),
             pic: None,
             irq_line: 0,
+            level_trigger: false,
             guest_mem: None,
         };
 
@@ -114,11 +116,16 @@ impl<B: HypervisorBackend> BlockDevice<B> {
         self.state.lock().expect("Poisoned lock").guest_mem = Some(mem);
     }
 
-    pub fn set_injector(&mut self, injector: VcpuInjector<B>, pic: Arc<Mutex<Pic>>, line: u8) {
-        self.injector = Some(injector);
+    pub fn set_injector(&mut self, _injector: VcpuInjector<B>, pic: Arc<Mutex<Pic>>, line: u8) {
+        self.injector = Some(_injector);
         let mut state = self.state.lock().expect("Poisoned lock");
         state.pic = Some(pic);
         state.irq_line = line;
+    }
+
+    pub fn set_level_trigger(&mut self, enabled: bool) {
+        let mut state = self.state.lock().expect("Poisoned lock");
+        state.level_trigger = enabled;
     }
 
     fn spawn_worker(&mut self) {
@@ -147,10 +154,10 @@ impl<B: HypervisorBackend> BlockDevice<B> {
                 }
 
                 // Phase 1: Snapshot state locally (Lock 1)
-                let (mem, pic, irq_line) = {
+                let (mem, pic, irq_line, use_level) = {
                     let guard = state.lock().expect("Poisoned lock");
                     if let Some(mem) = guard.guest_mem.clone() {
-                        (mem, guard.pic.clone(), guard.irq_line)
+                        (mem, guard.pic.clone(), guard.irq_line, guard.level_trigger)
                     } else {
                         log::error!("Block Worker: No guest memory");
                         continue;
@@ -174,7 +181,11 @@ impl<B: HypervisorBackend> BlockDevice<B> {
                         };
 
                     if needs_interrupt {
-                        default_signal_interrupt(&mut guard.config, pic.as_ref(), irq_line);
+                        if use_level {
+                            signal_level_interrupt(&mut guard.config, pic.as_ref(), irq_line);
+                        } else {
+                            default_signal_interrupt(&mut guard.config, pic.as_ref(), irq_line);
+                        }
                     }
                 }
             }
@@ -312,7 +323,6 @@ impl<B: HypervisorBackend> VirtioDeviceType for BlockDevice<B> {
         DeviceType::Block as u32
     }
 }
-
 impl<B: HypervisorBackend> VirtioDeviceActions for BlockDevice<B> {
     type E = anyhow::Error;
 
@@ -328,7 +338,6 @@ impl<B: HypervisorBackend> VirtioDeviceActions for BlockDevice<B> {
         Ok(())
     }
 }
-
 impl<B: HypervisorBackend> Borrow<VirtioConfig<Queue>> for BlockDevice<B> {
     fn borrow(&self) -> &VirtioConfig<Queue> {
         unsafe {
@@ -349,6 +358,20 @@ impl<B: HypervisorBackend> BorrowMut<VirtioConfig<Queue>> for BlockDevice<B> {
     }
 }
 
+use crate::devices::virtio::virtio_pci::VirtioConfigAccess;
+
+// ... (existing imports)
+
+impl<B: HypervisorBackend> VirtioConfigAccess for BlockDevice<B> {
+    fn with_config<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce(&mut VirtioConfig<Queue>) -> R,
+    {
+        let mut guard = self.state.lock().expect("Poisoned lock");
+        f(&mut guard.config)
+    }
+}
+
 impl<B: HypervisorBackend> VirtioMmioDevice for BlockDevice<B> {
     fn queue_notify(&mut self, val: u32) {
         log::debug!("VirtIO Block Notify: queue={val} (pipelined)");
@@ -363,6 +386,7 @@ impl<B: HypervisorBackend> VirtioMmioDevice for BlockDevice<B> {
         // Extract pic/irq before queue iteration
         let pic = state.pic.clone();
         let irq_line = state.irq_line;
+        let use_level = state.level_trigger;
 
         // Collect all requests first, then release queue borrow
         let mut requests = Vec::new();
@@ -408,7 +432,11 @@ impl<B: HypervisorBackend> VirtioMmioDevice for BlockDevice<B> {
                 };
 
                 if needs_interrupt {
-                    default_signal_interrupt(&mut state.config, pic.as_ref(), irq_line);
+                    if use_level {
+                        signal_level_interrupt(&mut state.config, pic.as_ref(), irq_line);
+                    } else {
+                        default_signal_interrupt(&mut state.config, pic.as_ref(), irq_line);
+                    }
                 }
             }
         }

@@ -11,7 +11,7 @@ use virtio_queue::{Queue, QueueOwnedT, QueueT};
 use vm_memory::{Address, Bytes, GuestAddress, GuestMemoryMmap};
 
 use crate::devices::pic::Pic;
-use crate::devices::virtio::{DeviceType, default_signal_interrupt};
+use crate::devices::virtio::{DeviceType, default_signal_interrupt, signal_level_interrupt};
 use crate::system::backend::HypervisorBackend;
 use crate::system::vmachine::vcpu::VcpuInjector;
 use rand::rngs::StdRng;
@@ -36,6 +36,7 @@ struct SharedState {
     guest_mem: Option<GuestMemoryMmap>,
     pic: Option<Arc<Mutex<Pic>>>,
     irq_line: u8,
+    level_trigger: bool,
 }
 
 /// `VirtIO` RNG Device with pipelined worker thread.
@@ -61,6 +62,7 @@ impl<B: HypervisorBackend> RngDevice<B> {
             guest_mem: None,
             pic: None,
             irq_line: 0,
+            level_trigger: false,
         };
 
         Ok(Self {
@@ -81,6 +83,10 @@ impl<B: HypervisorBackend> RngDevice<B> {
         let mut state = self.state.lock().expect("Poisoned lock");
         state.pic = Some(pic);
         state.irq_line = line;
+    }
+
+    pub fn set_level_trigger(&mut self, enabled: bool) {
+        self.state.lock().expect("Poisoned lock").level_trigger = enabled;
     }
 
     fn spawn_worker(&mut self) {
@@ -149,7 +155,11 @@ impl<B: HypervisorBackend> RngDevice<B> {
                 };
 
                 if needs_interrupt {
-                    default_signal_interrupt(&mut state_guard.config, pic.as_ref(), irq_line);
+                    if state_guard.level_trigger {
+                        signal_level_interrupt(&mut state_guard.config, pic.as_ref(), irq_line);
+                    } else {
+                        default_signal_interrupt(&mut state_guard.config, pic.as_ref(), irq_line);
+                    }
                 }
             }
 
@@ -171,6 +181,18 @@ impl<B: HypervisorBackend> RngDevice<B> {
 impl<B: HypervisorBackend> VirtioDeviceType for RngDevice<B> {
     fn device_type(&self) -> u32 {
         DeviceType::Rng as u32
+    }
+}
+
+use crate::devices::virtio::virtio_pci::VirtioConfigAccess;
+
+impl<B: HypervisorBackend> VirtioConfigAccess for RngDevice<B> {
+    fn with_config<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce(&mut VirtioConfig<Queue>) -> R,
+    {
+        let mut guard = self.state.lock().expect("Poisoned lock");
+        f(&mut guard.config)
     }
 }
 
@@ -286,7 +308,11 @@ impl<B: HypervisorBackend> VirtioMmioDevice for RngDevice<B> {
                 };
 
                 if needs_interrupt {
-                    default_signal_interrupt(&mut state.config, pic.as_ref(), irq_line);
+                    if state.level_trigger {
+                        signal_level_interrupt(&mut state.config, pic.as_ref(), irq_line);
+                    } else {
+                        default_signal_interrupt(&mut state.config, pic.as_ref(), irq_line);
+                    }
                 }
             }
         }

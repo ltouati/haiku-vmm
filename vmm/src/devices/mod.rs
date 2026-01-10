@@ -1,6 +1,7 @@
 pub mod cmos;
 pub mod i8042;
 pub mod lapic;
+pub mod pci;
 pub mod pic;
 pub mod pit;
 pub mod rtc;

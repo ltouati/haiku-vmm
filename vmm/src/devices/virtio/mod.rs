@@ -26,7 +26,8 @@ const INTERRUPT_STATUS_CONFIG_CHANGED: u32 = 0x2;
 const VIRTIO_MSI_NO_VECTOR: u16 = 0xffff;
 pub mod virtio_blk;
 pub mod virtio_console;
-pub mod virtio_mmio_device;
+
+pub mod virtio_pci;
 pub mod virtio_rng;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -194,10 +195,27 @@ pub fn default_signal_interrupt(
         .interrupt_status
         .store(1, std::sync::atomic::Ordering::SeqCst);
 
-    // Route through PIC (Pulse)
+    // Route through PIC (Pulse - Edge Triggered)
     if let Some(pic) = &pic {
         let mut p = pic.lock().unwrap();
         p.set_irq(irq_line, true);
         p.set_irq(irq_line, false);
+    }
+}
+
+pub fn signal_level_interrupt(
+    config: &mut VirtioConfig<Queue>,
+    pic: Option<&Arc<Mutex<Pic>>>,
+    irq_line: u8,
+) {
+    config
+        .interrupt_status
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+
+    // Route through PIC (Assert Only - Level Triggered)
+    if let Some(pic) = &pic {
+        let mut p = pic.lock().unwrap();
+        p.set_irq(irq_line, true);
+        // Do NOT de-assert. The ISR read handler will do it.
     }
 }

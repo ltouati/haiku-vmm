@@ -2,35 +2,20 @@
 #![allow(clippy::missing_panics_doc)]
 #![allow(clippy::cast_possible_truncation)]
 #![allow(clippy::cast_sign_loss)]
-use crate::devices::virtio::virtio_blk::BlockDevice;
-use crate::devices::virtio::virtio_console::ConsoleDevice;
-use crate::devices::virtio::virtio_mmio_device::MmioVirtioDevice;
-use crate::devices::virtio::virtio_rng::RngDevice;
+#[allow(unused_imports)]
 use anyhow::{Context, anyhow};
-use signal_hook::consts::SIGUSR1;
-use std::fs::File;
-use std::io::{self, Seek, SeekFrom};
-use std::path::PathBuf;
 
-use byte_unit::Byte;
+use iced_x86::{Decoder, DecoderOptions};
 use linux_loader::{
-    bootparam::boot_params,
+    bootparam::{boot_params, setup_header},
     configurator::{BootConfigurator, BootParams, linux::LinuxBootConfigurator},
-    loader::{
-        KernelLoader, KernelLoaderResult, bootparam::setup_header, bzimage::BzImage, elf::Elf,
-    },
+    loader::{KernelLoader, KernelLoaderResult, bzimage::BzImage, elf::Elf},
 };
 use log::{debug, error, info};
-use vm_memory::{Address, Bytes, GuestAddress, GuestMemory, GuestMemoryMmap};
-
-use crate::devices::cmos::Cmos;
-use crate::devices::i8042::I8042Wrapper;
-use crate::devices::lapic::{self, Lapic};
-use crate::devices::pic::Pic;
-use crate::devices::pit::Pit;
-use crate::devices::serial::SerialConsole;
-
-use std::io::{Read, Write};
+use signal_hook::consts::SIGUSR1;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
@@ -38,18 +23,29 @@ use std::thread;
 use std::time::Duration;
 use vm_device::MutDevicePio;
 use vm_device::bus::{MmioAddress, MmioRange, PioAddress, PioRange};
-use vm_device::device_manager::MmioManager; // Trait for register_mmio
-use vm_device::device_manager::PioManager; // Trait for register_pio
+use vm_device::device_manager::{MmioManager, PioManager};
+use vm_memory::{Address, Bytes, GuestAddress, GuestMemory, GuestMemoryMmap};
 
-// iced-x86 for robust decoding
+use crate::devices::cmos::Cmos;
+use crate::devices::i8042::I8042Wrapper;
+use crate::devices::lapic::{self, Lapic};
+use crate::devices::pci::PciHost;
+use crate::devices::pic::Pic;
+use crate::devices::pit::Pit;
+use crate::devices::serial::SerialConsole;
+use crate::devices::virtio::virtio_blk::BlockDevice;
+use crate::devices::virtio::virtio_console::ConsoleDevice;
+use crate::devices::virtio::virtio_rng::RngDevice;
+
+use crate::devices::virtio::virtio_pci::VirtioPciDevice;
+
 use crate::system::Machine;
 use crate::system::backend::HypervisorBackend;
-use crate::system::nvmm::sys;
-use crate::system::nvmm::sys::NvmmX64State;
+use crate::system::nvmm::sys::{self, NvmmX64State};
 use crate::system::vmachine::regs;
+use crate::system::vmachine::runner::VcpuRunner;
 use crate::system::vmachine::vcpu::Vcpu;
 use crate::types::VmAction;
-use iced_x86::{Decoder, DecoderOptions};
 
 // CPU / Boot Constants
 const HIMEM_START: u64 = 0x100000;
@@ -62,24 +58,20 @@ const _PAGE_TABLE_START: u64 = 0xa000;
 const INITRD_START: u64 = 0x4000000; // 64MB
 
 // VirtIO Block Defaults
-const VIRTIO_BLK_ADDR: u64 = 0xd0000000;
+#[allow(dead_code)]
+const VIRTIO_BLK_ADDR: u64 = 0xC0000000;
+#[allow(dead_code)]
 const VIRTIO_BLK_SIZE: u64 = 0x1000;
+#[allow(dead_code)]
 const VIRTIO_BLK_IRQ: u32 = 5;
 
 // VirtIO RNG Defaults
-const VIRTIO_RNG_ADDR: u64 = 0xd0001000; // 4K after Block
+#[allow(dead_code)]
 const VIRTIO_RNG_IRQ: u32 = 11; // Swapped with Console
 
 // VirtIO Console Defaults
-const VIRTIO_CONSOLE_ADDR: u64 = 0xd0002000; // 4K after RNG
+#[allow(dead_code)]
 const VIRTIO_CONSOLE_IRQ: u32 = 10; // Swapped with RNG
-
-#[derive(Clone)]
-struct VirtioMmioConfig {
-    base: u64,
-    size: u64,
-    irq: u32,
-}
 
 pub struct Linux64Guest {
     pub kernel_path: PathBuf,
@@ -87,7 +79,6 @@ pub struct Linux64Guest {
     pub memory_size_mib: u64,
     pub disk_path: Option<PathBuf>,
     pub initrd_path: Option<PathBuf>,
-    mmio_devices: Vec<VirtioMmioConfig>,
 }
 
 // Helper to translate GVA to GPA
@@ -145,36 +136,12 @@ impl Linux64Guest {
         disk_path: Option<PathBuf>,
         initrd_path: Option<PathBuf>,
     ) -> Self {
-        let mut mmio_devices = Vec::new();
-
-        if disk_path.is_some() {
-            mmio_devices.push(VirtioMmioConfig {
-                base: VIRTIO_BLK_ADDR,
-                size: VIRTIO_BLK_SIZE,
-                irq: VIRTIO_BLK_IRQ,
-            });
-        }
-
-        // Always Add RNG
-        mmio_devices.push(VirtioMmioConfig {
-            base: VIRTIO_RNG_ADDR,
-            size: 0x1000, // 4K
-            irq: VIRTIO_RNG_IRQ,
-        });
-
-        // Always Add Console
-        mmio_devices.push(VirtioMmioConfig {
-            base: VIRTIO_CONSOLE_ADDR,
-            size: 0x1000,
-            irq: VIRTIO_CONSOLE_IRQ,
-        });
         Self {
             kernel_path,
             cmdline,
             memory_size_mib,
             disk_path,
             initrd_path,
-            mmio_devices,
         }
     }
 
@@ -289,23 +256,16 @@ impl Linux64Guest {
         let mut cmdline = self.cmdline.clone();
 
         // 1. Dynamic VirtIO MMIO Arguments
-        for dev in &self.mmio_devices {
-            let byte = Byte::from_bytes(u128::from(dev.size));
-            let adj_byte = byte.get_appropriate_unit(true); // true for Binary (1024 base)
-            let s = adj_byte.format(0); // 0 decimal places
-            // "4 KiB" -> "4K", "1 MiB" -> "1M"
-            let size_str = s.replace("iB", "").replace(['B', ' '], "");
-
-            let arg = format!(
-                " virtio_mmio.device={}@0x{:x}:{}",
-                size_str, dev.base, dev.irq
-            );
-            cmdline.push_str(&arg);
-        }
 
         // 2. Other Required Flags
         if self.disk_path.is_some() {
-            let required_flags = ["root=/dev/vda", "rw", "console=ttyS0"];
+            let required_flags = [
+                "root=/dev/vda",
+                "rw",
+                "intremap=off",
+                "nolapic",
+                "pci=conf1",
+            ];
             for flag in required_flags {
                 if !cmdline.contains(flag) {
                     if !cmdline.is_empty() && !cmdline.ends_with(' ') {
@@ -316,7 +276,6 @@ impl Linux64Guest {
             }
         }
         params.hdr.cmd_line_ptr = BOOT_CMD_START as u32;
-        params.hdr.cmdline_size = cmdline.len() as u32 + 1;
         params.hdr.cmdline_size = cmdline.len() as u32 + 1;
         params.hdr.kernel_alignment = 0x01000000; // 16MB Alignment
 
@@ -329,8 +288,9 @@ impl Linux64Guest {
         add_e820_entry(&mut params, HIMEM_START, mem_size - HIMEM_START, 1);
 
         // Write MP Table at 0x9FC00 (Top of base memory)
-        crate::os::mptable::write_mp_table(guest_mem, 0x9FC00, 1)
-            .map_err(|e| io::Error::other(format!("Failed to write MP Table: {e:?}")))?;
+        // Disabled to prevent MMIO APIC Access crash in Nested Virt (Kernel lacks x2APIC support)
+        // crate::os::mptable::write_mp_table(guest_mem, 0x9FC00, 1)
+        //    .map_err(|e| io::Error::other(format!("Failed to write MP Table: {e:?}")))?;
 
         LinuxBootConfigurator::write_bootparams(
             &BootParams::new(&params, GuestAddress(ZERO_PAGE_START)),
@@ -478,7 +438,9 @@ impl Linux64Guest {
         let leaf1_ebx = 0x00000800; // Brand 0, CLFLUSH 8, APIC 0
         // ECX: Disable x2APIC (Bit 21) to force MMIO usage (0xFEE00000).
         // Old: 0x80202001 -> New: 0x80002001
-        let leaf1_ecx = 0x80002001;
+        // ECX: Enable x2APIC (Bit 21)
+        // Old: 0x80002001 -> New: 0x80202001 (Set Bit 21)
+        let leaf1_ecx = 0x80202001;
         let leaf1_edx = 0x078BFBFD;
 
         vcpu.configure_cpuid(
@@ -565,8 +527,8 @@ impl Linux64Guest {
         let reset_evt = Arc::new(AtomicBool::new(false));
         let i8042 = Arc::new(Mutex::new(I8042Wrapper::new(reset_evt.clone())));
 
-        // Initialize VirtIO Console (Early for Scope)
-        let virtio_console = Arc::new(Mutex::new(MmioVirtioDevice(ConsoleDevice::<B>::new()?)));
+        // Initialize VirtIO Console (PCI) - Placeholder for Scope
+        let virtio_console_pci: Arc<Mutex<VirtioPciDevice<ConsoleDevice<B>>>>; // Declare type for scope
 
         {
             let mut device_mgr = vcpu
@@ -658,14 +620,14 @@ impl Linux64Guest {
                 )
                 .context("ELCR2")?;
 
-            let pci_stub = Arc::new(Mutex::new(PciStub));
+            let pci_host = Arc::new(Mutex::new(PciHost::new(vcpu.machine.device_mgr.clone())));
             device_mgr
                 .register_pio(
                     PioRange::new(PioAddress(0xCF8), 8)
                         .map_err(|e| anyhow!("Invalid PIO Range: {e:?}"))?,
-                    pci_stub,
+                    pci_host.clone(),
                 )
-                .context("PCI Stub")?;
+                .context("PCI Host")?;
 
             // Register MMIO Devices
             // LAPIC: 0xFEE00000 - 0xFEE00FFF
@@ -678,62 +640,148 @@ impl Linux64Guest {
                 .context("Failed to register LAPIC")?;
 
             // Initialize VirtIO Block
-            if let Some(disk_path) = &self.disk_path {
-                info!("Initializing VirtIO Block with {}", disk_path.display());
+            if self.disk_path.is_some() {
+                let disk_path = self.disk_path.as_ref().unwrap();
+                info!(
+                    "Initializing VirtIO Block (PCI Legacy) with {}",
+                    disk_path.display()
+                );
                 let disk_file = std::fs::OpenOptions::new()
                     .read(true)
                     .write(true)
                     .open(disk_path)
                     .context("Failed to open disk image")?;
-                let virtio_blk = Arc::new(Mutex::new(MmioVirtioDevice(BlockDevice::<B>::new(
-                    disk_file,
-                )?)));
+
+                // Create Block Device
+                let mut block_dev = BlockDevice::<B>::new(disk_file)?;
                 {
-                    let mut blk = virtio_blk.lock().expect("Poisoned lock");
-                    blk.set_memory(guest_mem.clone());
-                    blk.set_injector(vcpu.injector(), pic.clone(), VIRTIO_BLK_IRQ as u8); // IRQ 5 (Conflict Free)
+                    // Configure Device Internals
+                    block_dev.set_memory(guest_mem.clone());
+                    block_dev.set_injector(vcpu.injector(), pic.clone(), 11); // IRQ 11 (Shared PCI)
+                    block_dev.set_level_trigger(true); // PCI uses Level Triggering
                 }
+
+                // Wrap in PCI Device
+                // Address 0xC000 is chosen arbitrarily for BAR0
+                let pic_clone = pic.clone();
+                let params_irq = 11;
+                let ack_handler = Box::new(move || {
+                    pic_clone
+                        .lock()
+                        .expect("Poisoned PIC lock")
+                        .set_irq(params_irq, false);
+                });
+
+                let virtio_pci_blk = Arc::new(Mutex::new(VirtioPciDevice::new(
+                    block_dev,
+                    11,
+                    0xC000,
+                    ack_handler,
+                )));
+
+                // Add to PCI Bus (Device 1)
+                pci_host
+                    .lock()
+                    .expect("Poisoned lock")
+                    .add_device(1, virtio_pci_blk.clone());
+
+                // Register IO BAR (Pre-mapped)
                 device_mgr
-                    .register_mmio(
-                        MmioRange::new(MmioAddress(VIRTIO_BLK_ADDR), VIRTIO_BLK_SIZE)
-                            .map_err(|e| anyhow!("Invalid MMIO Range: {e:?}"))?,
-                        virtio_blk.clone(),
+                    .register_pio(
+                        PioRange::new(PioAddress(0xC000), 0x100)
+                            .map_err(|e| anyhow!("Invalid PIO Range: {e:?}"))?,
+                        virtio_pci_blk.clone(),
                     )
-                    .context("Failed to register VirtIO Block")?;
+                    .context("VirtIO Block PCI IO")?;
             }
 
-            // Initialize VirtIO RNG
+            // Initialize VirtIO RNG (PCI)
             {
-                info!("Initializing VirtIO RNG");
-                let virtio_rng = Arc::new(Mutex::new(MmioVirtioDevice(RngDevice::<B>::new()?)));
+                info!("Initializing VirtIO RNG (PCI)");
+                // Create RNG Device
+                let mut rng_dev = RngDevice::<B>::new()?;
                 {
-                    let mut rng = virtio_rng.lock().expect("Poisoned lock");
-                    rng.set_memory(guest_mem.clone());
-                    rng.set_injector(vcpu.injector(), pic.clone(), VIRTIO_RNG_IRQ as u8);
+                    rng_dev.set_memory(guest_mem.clone());
+                    rng_dev.set_injector(vcpu.injector(), pic.clone(), 11); // Shared IRQ 11
+                    rng_dev.set_level_trigger(true);
                 }
+
+                // Wrap in PCI
+                let pic_clone = pic.clone();
+                let params_irq = 11;
+                let ack_handler = Box::new(move || {
+                    pic_clone
+                        .lock()
+                        .expect("Poisoned PIC")
+                        .set_irq(params_irq, false);
+                });
+
+                let virtio_pci_rng = Arc::new(Mutex::new(VirtioPciDevice::new(
+                    rng_dev,
+                    11,     // IRQ
+                    0xC100, // IO BAR
+                    ack_handler,
+                )));
+
+                // Add to PCI Bus (Device 2)
+                pci_host
+                    .lock()
+                    .expect("Poisoned lock")
+                    .add_device(2, virtio_pci_rng.clone());
+
+                // Register IO BAR
                 device_mgr
-                    .register_mmio(
-                        MmioRange::new(MmioAddress(VIRTIO_RNG_ADDR), 0x1000)
-                            .map_err(|e| anyhow!("Invalid MMIO Range: {e:?}"))?,
-                        virtio_rng.clone(),
+                    .register_pio(
+                        PioRange::new(PioAddress(0xC100), 0x100)
+                            .map_err(|e| anyhow!("Invalid PIO Range: {e:?}"))?,
+                        virtio_pci_rng.clone(),
                     )
-                    .context("Failed to register VirtIO RNG")?;
+                    .context("VirtIO RNG PCI IO")?;
             }
 
-            // Initialize VirtIO Console
+            // Initialize VirtIO Console (PCI)
             {
-                info!("Initializing VirtIO Console");
-                let mut console = virtio_console.lock().expect("Poisoned lock");
-                console.set_memory(guest_mem.clone());
-                console.set_injector(vcpu.injector(), pic.clone(), VIRTIO_CONSOLE_IRQ as u8);
+                info!("Initializing VirtIO Console (PCI)");
+                // Create Console Device
+                let mut console_dev = ConsoleDevice::<B>::new()?;
+                {
+                    console_dev.set_memory(guest_mem.clone());
+                    console_dev.set_injector(vcpu.injector(), pic.clone(), 11); // Shared IRQ 11
+                    console_dev.set_level_trigger(true);
+                }
+
+                // Wrap in PCI
+                let pic_clone = pic.clone();
+                let params_irq = 11;
+                let ack_handler = Box::new(move || {
+                    pic_clone
+                        .lock()
+                        .expect("Poisoned PIC")
+                        .set_irq(params_irq, false);
+                });
+
+                virtio_console_pci = Arc::new(Mutex::new(VirtioPciDevice::new(
+                    console_dev,
+                    11,     // IRQ
+                    0xC200, // IO BAR
+                    ack_handler,
+                )));
+
+                // Add to PCI Bus (Device 3)
+                pci_host
+                    .lock()
+                    .expect("Poisoned lock")
+                    .add_device(3, virtio_console_pci.clone());
+
+                // Register IO BAR
+                device_mgr
+                    .register_pio(
+                        PioRange::new(PioAddress(0xC200), 0x100)
+                            .map_err(|e| anyhow!("Invalid PIO Range: {e:?}"))?,
+                        virtio_console_pci.clone(),
+                    )
+                    .context("VirtIO Console PCI IO")?;
             }
-            device_mgr
-                .register_mmio(
-                    MmioRange::new(MmioAddress(VIRTIO_CONSOLE_ADDR), 0x1000)
-                        .map_err(|e| anyhow!("Invalid MMIO Range: {e:?}"))?,
-                    virtio_console.clone(),
-                )
-                .context("Failed to register VirtIO Console")?;
         }
 
         // Spawn Timer Thread
@@ -763,12 +811,12 @@ impl Linux64Guest {
         }
 
         let serial_in = serial.clone();
-        let console_in = virtio_console.clone();
+        let console_in = virtio_console_pci.clone();
 
         // Handle External Input (e.g. from TUI)
         if let Some(rx) = input_source {
             let serial_in = serial.clone();
-            let console_in = virtio_console.clone();
+            let console_in = virtio_console_pci.clone();
             let injector_debug = vcpu.injector(); // Clone injector
             let guest_mem_debug = guest_mem.clone();
             let injector_input = vcpu.injector(); // Clone for input kick
@@ -790,8 +838,13 @@ impl Linux64Guest {
                         continue;
                     }
 
+                    debug!("Queueing Input: {data:?}");
                     serial_in.lock().expect("Poisoned lock").queue_input(&data);
-                    console_in.lock().expect("Poisoned lock").queue_input(&data);
+                    console_in
+                        .lock()
+                        .expect("Poisoned lock")
+                        .device_mut()
+                        .queue_input(&data);
                     let _ = injector_input.kick();
                 }
             });
@@ -812,6 +865,7 @@ impl Linux64Guest {
                             console_in
                                 .lock()
                                 .expect("Poisoned lock")
+                                .device_mut()
                                 .queue_input(&buffer);
 
                             // Local echo
@@ -824,7 +878,7 @@ impl Linux64Guest {
         }
 
         // Prepare handlers
-        let apic_base = Arc::new(Mutex::new(lapic::APIC_BASE | 0x800)); // Base + Enable bit
+        let apic_base = Arc::new(Mutex::new(lapic::APIC_BASE | 0x800 | 0x400)); // Base + Enable bit + x2APIC Enable
         let apic_base_msr = apic_base.clone();
 
         let guest_mem_handler = guest_mem.clone();
@@ -835,7 +889,365 @@ impl Linux64Guest {
         let device_mgr_io = vcpu.machine.device_mgr.clone();
         let reset_evt_clone = reset_evt.clone();
 
-        let mut runner = vcpu.runner()
+        let injector = vcpu.injector();
+        let lapic_msr_handle = lapic.clone();
+
+        let mut runner = VcpuRunner::new(vcpu)
+            .on_msr(move |msr, is_write, val, npc| {
+                if let Some(offset) = is_x2apic_msr(msr) {
+                    let mut lapic = lapic_msr_handle.lock().expect("Poisoned");
+                    if is_write {
+                        // Handle ICR (0x300) Special Case for 64-bit Write
+                        if offset == 0x300 {
+                            let low = (val & 0xFFFFFFFF) as u32;
+                            let high = (val >> 32) as u32;
+                            lapic.write_reg(0x310, high);
+                            lapic.write_reg(0x300, low);
+                        } else {
+                            lapic.write_reg(offset, val as u32);
+                        }
+                    } else {
+                        // Handle Read (Combine High/Low for ICR, else 32-bit)
+                        let val64 = if offset == 0x300 {
+                            let low = lapic.read_reg(0x300);
+                            let high = lapic.read_reg(0x310);
+                            (u64::from(high) << 32) | u64::from(low)
+                        } else {
+                            u64::from(lapic.read_reg(offset))
+                        };
+
+                        // Update RAX/RDX manually
+                        let mut state = injector
+                            .get_state(crate::system::vmachine::regs::STATE_GPRS)
+                            .map_err(|e| anyhow!("Failed to get regs: {e}"))?;
+
+                        state.gprs[crate::system::vmachine::regs::GPR_RAX] = val64 & 0xFFFFFFFF;
+                        state.gprs[crate::system::vmachine::regs::GPR_RDX] = val64 >> 32;
+
+                        injector
+                            .set_state(&state, crate::system::vmachine::regs::STATE_GPRS)
+                            .map_err(|e| anyhow!("Failed to set regs: {e}"))?;
+
+                        return Ok(VmAction::SetRip(npc));
+                    }
+                    return Ok(VmAction::SetRip(npc));
+                }
+
+                let apic_base = apic_base_msr.clone();
+                let injector = injector_msr.clone();
+                if msr == 0x1B {
+                        if is_write {
+                            *apic_base.lock().expect("Poisoned lock") = val;
+                        } else {
+                             let val = *apic_base.lock().expect("Poisoned lock");
+                             let mut state = injector.get_state(sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to get state: {e}"))?;
+                             state.gprs[regs::GPR_RAX] = val & 0xFFFFFFFF;
+                             state.gprs[regs::GPR_RDX] = val >> 32;
+                             injector.set_state(&state, sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to set state: {e}"))?;
+                        }
+                        return Ok(VmAction::SetRip(npc));
+                    }
+
+                    // KVM Clock MSRs
+                    if msr == 0x11 || msr == 0x12 || msr == 0x4b564d00 || msr == 0x4b564d01 {
+                        debug!("KVM Clock MSR Access: msr={msr:#x}, is_write={is_write}, val={val:#x}");
+                        // For now, return 0 on read and ignore write.
+                        // Real implementation would track GPA and update wallclock/system time.
+                        if !is_write {
+                            let mut state = injector.get_state(sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to get state: {e}"))?;
+                            state.gprs[regs::GPR_RAX] = 0;
+                            state.gprs[regs::GPR_RDX] = 0;
+                            injector.set_state(&state, sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to set state: {e}"))?;
+                        }
+                        return Ok(VmAction::SetRip(npc));
+                    }
+
+                    // IA32_ARCH_CAPABILITIES
+                    if msr == 0x10a {
+                         if !is_write {
+                            let mut state = injector.get_state(sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to get state: {e}"))?;
+                            state.gprs[regs::GPR_RAX] = 0; // No special capabilities
+                            state.gprs[regs::GPR_RDX] = 0;
+                            injector.set_state(&state, sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to set state: {e}"))?;
+                         }
+                         return Ok(VmAction::SetRip(npc));
+                    }
+
+                    // FS_BASE (0xC0000100)
+                    if msr == 0xC0000100 {
+                        let mut state = injector.get_state(sys::NVMM_X64_STATE_SEGS)
+                            .map_err(|e| anyhow!("Failed to get SEGS: {e}"))?;
+                        if is_write {
+                            info!("Setting FS_BASE to {val:#x}");
+                            state.segs[sys::NVMM_X64_SEG_FS].base = val;
+                            injector.set_state(&state, sys::NVMM_X64_STATE_SEGS)
+                                .map_err(|e| anyhow!("Failed to set SEGS: {e}"))?;
+                        } else {
+                            let mut state = injector.get_state(sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to get GPRS: {e}"))?;
+                            state.gprs[regs::GPR_RAX] = state.segs[sys::NVMM_X64_SEG_FS].base;
+                            state.gprs[regs::GPR_RDX] = 0;
+                            injector.set_state(&state, sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to set GPRS: {e}"))?;
+                        }
+                        return Ok(VmAction::SetRip(npc));
+                    }
+
+                    // GS_BASE (0xC0000101)
+                    if msr == 0xC0000101 {
+                        let mut state = injector.get_state(sys::NVMM_X64_STATE_SEGS)
+                            .map_err(|e| anyhow!("Failed to get SEGS: {e}"))?;
+                        if is_write {
+                            info!("Setting GS_BASE to {val:#x}");
+                            state.segs[sys::NVMM_X64_SEG_GS].base = val;
+                            injector.set_state(&state, sys::NVMM_X64_STATE_SEGS)
+                                .map_err(|e| anyhow!("Failed to set SEGS: {e}"))?;
+                        } else {
+                            let mut state = injector.get_state(sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to get GPRS: {e}"))?;
+                            state.gprs[regs::GPR_RAX] = state.segs[sys::NVMM_X64_SEG_GS].base;
+                            state.gprs[regs::GPR_RDX] = 0;
+                            injector.set_state(&state, sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to set GPRS: {e}"))?;
+                        }
+                        return Ok(VmAction::SetRip(npc));
+                    }
+
+                    // EFER (0xC0000080)
+                    if msr == 0xC0000080 {
+                        let mut state = injector.get_state(sys::NVMM_X64_STATE_MSRS)
+                            .map_err(|e| anyhow!("Failed to get MSRS: {e}"))?;
+                        if is_write {
+                            info!("Setting EFER to {val:#x}");
+                            state.msrs[regs::MSR_EFER] = val;
+                            injector.set_state(&state, sys::NVMM_X64_STATE_MSRS)
+                                .map_err(|e| anyhow!("Failed to set MSRS: {e}"))?;
+                        } else {
+                            let mut state = injector.get_state(sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to get GPRS: {e}"))?;
+                            let msr_state = injector.get_state(sys::NVMM_X64_STATE_MSRS)
+                                .map_err(|e| anyhow!("Failed to get MSRS: {e}"))?;
+                            state.gprs[regs::GPR_RAX] = msr_state.msrs[regs::MSR_EFER];
+                            state.gprs[regs::GPR_RDX] = 0;
+                            injector.set_state(&state, sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to set GPRS: {e}"))?;
+                        }
+                        return Ok(VmAction::SetRip(npc));
+                    }
+
+                    // SYSCALL_STAR (0xC0000081)
+                    if msr == 0xC0000081 {
+                        let mut state = injector.get_state(sys::NVMM_X64_STATE_MSRS)
+                            .map_err(|e| anyhow!("Failed to get MSRS: {e}"))?;
+                        if is_write {
+                            info!("Setting SYSCALL_STAR to {val:#x}");
+                            state.msrs[regs::MSR_STAR] = val;
+                            injector.set_state(&state, sys::NVMM_X64_STATE_MSRS)
+                                .map_err(|e| anyhow!("Failed to set MSRS: {e}"))?;
+                        } else {
+                            // Read path simplified (stub)
+                        }
+                        return Ok(VmAction::SetRip(npc));
+                    }
+
+                    // LSTAR (0xC0000082)
+                    if msr == 0xC0000082 {
+                        let mut state = injector.get_state(sys::NVMM_X64_STATE_MSRS)
+                            .map_err(|e| anyhow!("Failed to get MSRS: {e}"))?;
+                        if is_write {
+                            info!("Setting LSTAR to {val:#x}");
+                            state.msrs[regs::MSR_LSTAR] = val;
+                            injector.set_state(&state, sys::NVMM_X64_STATE_MSRS)
+                                .map_err(|e| anyhow!("Failed to set MSRS: {e}"))?;
+                        }
+                         return Ok(VmAction::SetRip(npc));
+                    }
+
+                    // CSTAR (0xC0000083)
+                    if msr == 0xC0000083 {
+                         let mut state = injector.get_state(sys::NVMM_X64_STATE_MSRS)
+                            .map_err(|e| anyhow!("Failed to get MSRS: {e}"))?;
+                        if is_write {
+                             state.msrs[regs::MSR_CSTAR] = val;
+                             injector.set_state(&state, sys::NVMM_X64_STATE_MSRS)
+                                .map_err(|e| anyhow!("Failed to set MSRS: {e}"))?;
+                        }
+                        return Ok(VmAction::SetRip(npc));
+                    }
+
+                    // SFMASK (0xC0000084)
+                    if msr == 0xC0000084 {
+                         let mut state = injector.get_state(sys::NVMM_X64_STATE_MSRS)
+                            .map_err(|e| anyhow!("Failed to get MSRS: {e}"))?;
+                        if is_write {
+                             state.msrs[regs::MSR_SFMASK] = val;
+                             injector.set_state(&state, sys::NVMM_X64_STATE_MSRS)
+                                .map_err(|e| anyhow!("Failed to set MSRS: {e}"))?;
+                        }
+                        return Ok(VmAction::SetRip(npc));
+                    }
+
+                    // KERNEL_GS_BASE (0xC0000102)
+                    if msr == 0xC0000102 {
+                        let mut state = injector.get_state(sys::NVMM_X64_STATE_MSRS)
+                            .map_err(|e| anyhow!("Failed to get MSRS: {e}"))?;
+                        if is_write {
+                            state.msrs[regs::MSR_KERNEL_GS_BASE] = val;
+                            injector.set_state(&state, sys::NVMM_X64_STATE_MSRS)
+                                .map_err(|e| anyhow!("Failed to set MSRS: {e}"))?;
+                        }
+                         return Ok(VmAction::SetRip(npc));
+                    }
+
+                    /* TSC_AUX (0xC0000103) - Unknown Index
+                    if msr == 0xC0000103 { ... } */
+
+
+                    // SMI Count (0x34)
+                    if msr == 0x34 {
+                        if !is_write {
+                             let mut state = injector.get_state(sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to get state: {e}"))?;
+                            state.gprs[regs::GPR_RAX] = 0;
+                            state.gprs[regs::GPR_RDX] = 0;
+                            injector.set_state(&state, sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to set state: {e}"))?;
+                        }
+                        return Ok(VmAction::SetRip(npc));
+                    }
+
+                    // IA32_MCG_CAP (0x179)
+                    if msr == 0x179 {
+                        if !is_write {
+                             let mut state = injector.get_state(sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to get state: {e}"))?;
+                            state.gprs[regs::GPR_RAX] = 0; // No capabilities
+                            state.gprs[regs::GPR_RDX] = 0;
+                            injector.set_state(&state, sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to set state: {e}"))?;
+                        }
+                        return Ok(VmAction::SetRip(npc));
+                    }
+
+                    // RAPL / Power MSRs (0x6xx)
+                    // 0x606, 0x611, 0x619, 0x639, 0x641
+                    if (0x600..=0x650).contains(&msr) {
+                        debug!("Ignored Power/RAPL MSR access: msr={msr:#x}");
+                         if !is_write {
+                             let mut state = injector.get_state(sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to get state: {e}"))?;
+                            state.gprs[regs::GPR_RAX] = 0;
+                            state.gprs[regs::GPR_RDX] = 0;
+                            injector.set_state(&state, sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to set state: {e}"))?;
+                        }
+                        return Ok(VmAction::SetRip(npc));
+                    }
+
+
+                    // PMU / Perf Counters (0x300..0x400)
+                    if (0x300..=0x400).contains(&msr) {
+                        // Debug log for PMU but suppress warning
+                        // debug!("Ignored PMU MSR access: msr={msr:#x}");
+                         if !is_write {
+                             let mut state = injector.get_state(sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to get state: {e}"))?;
+                            state.gprs[regs::GPR_RAX] = 0;
+                            state.gprs[regs::GPR_RDX] = 0;
+                            injector.set_state(&state, sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to set state: {e}"))?;
+                        }
+                        return Ok(VmAction::SetRip(npc));
+                    }
+
+                    // MTRR DefType (0x2FF)
+                    if msr == 0x2FF {
+                        if !is_write {
+                             let mut state = injector.get_state(sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to get state: {e}"))?;
+                            state.gprs[regs::GPR_RAX] = 0x806; // MTRR_ENABLE | MTRR_MEMTYPE_WB
+                            state.gprs[regs::GPR_RDX] = 0;
+                            injector.set_state(&state, sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to set state: {e}"))?;
+                        }
+                        return Ok(VmAction::SetRip(npc));
+                    }
+
+                    // IA32_MISC_ENABLE (0x1A0)
+                    if msr == 0x1A0 {
+                        if !is_write {
+                             let mut state = injector.get_state(sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to get state: {e}"))?;
+                            state.gprs[regs::GPR_RAX] = 0x1; // FAST_STRING
+                            state.gprs[regs::GPR_RDX] = 0;
+                            injector.set_state(&state, sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to set state: {e}"))?;
+                        }
+                        return Ok(VmAction::SetRip(npc));
+                    }
+
+                    // IA32_FEATURE_CONTROL (0x3A)
+                    if msr == 0x3A {
+                         if !is_write {
+                             let mut state = injector.get_state(sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to get state: {e}"))?;
+                            state.gprs[regs::GPR_RAX] = 1; // Locked
+                            state.gprs[regs::GPR_RDX] = 0;
+                            injector.set_state(&state, sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to set state: {e}"))?;
+                        }
+                        return Ok(VmAction::SetRip(npc));
+                    }
+
+                     // MSR_PLATFORM_INFO (0xCE)
+                    if msr == 0xCE {
+                         if !is_write {
+                             let mut state = injector.get_state(sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to get state: {e}"))?;
+                            state.gprs[regs::GPR_RAX] = 0;
+                            state.gprs[regs::GPR_RDX] = 0;
+                            injector.set_state(&state, sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to set state: {e}"))?;
+                        }
+                        return Ok(VmAction::SetRip(npc));
+                    }
+
+                     // MSR_IA32_MCG_STATUS (0x17A)
+                    if msr == 0x17A {
+                         if !is_write {
+                             let mut state = injector.get_state(sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to get state: {e}"))?;
+                            state.gprs[regs::GPR_RAX] = 0;
+                            state.gprs[regs::GPR_RDX] = 0;
+                            injector.set_state(&state, sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to set state: {e}"))?;
+                        }
+                        return Ok(VmAction::SetRip(npc));
+                    }
+
+                     // MSR_MISC_FEATURES_ENABLES (0x140)
+                    if msr == 0x140 {
+                         if !is_write {
+                             let mut state = injector.get_state(sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to get state: {e}"))?;
+                            state.gprs[regs::GPR_RAX] = 0;
+                            state.gprs[regs::GPR_RDX] = 0;
+                            injector.set_state(&state, sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to set state: {e}"))?;
+                        }
+                        return Ok(VmAction::SetRip(npc));
+                    }
+
+                    // Unhandled MSR
+                    debug!("Unhandled MSR access: msr={msr:#x}, is_write={is_write}, val={val:#x}");
+                    Ok(VmAction::SetRip(npc))
+            })
             .on_io(move |port, is_in, data, op_size, npc| {
                 let device_mgr = device_mgr_io.clone();
                 let data = data.to_vec();
@@ -853,6 +1265,9 @@ impl Linux64Guest {
                         .lock()
                         .map_err(|_| anyhow!("Failed to lock device manager"))?
                         .pio_read(vm_device::bus::PioAddress(port), &mut read_data);
+
+                    let _log_val = if read_data.len() == 1 { u32::from(read_data[0]) } else { 0 };
+                    // println!("PIO READ: port={:#x} size={} val={:#x}", port, op_size, log_val);
 
                     let mut val = 0u64;
                     for (i, byte) in read_data.iter().enumerate() {
@@ -872,8 +1287,7 @@ impl Linux64Guest {
                         next_rip: npc,
                     })
                 } else {
-                // Write
-                // Ignore errors (e.g. unmapped ports)
+                // println!("PIO WRITE: port={:#x} size={} val={:#x}", port, op_size, data[0]);
                 let _ = device_mgr
                     .lock()
                     .map_err(|_| anyhow!("Failed to lock device manager"))?
@@ -990,132 +1404,6 @@ impl Linux64Guest {
                         })
                     }
             })
-            // Robust MSR Handler (Advance on Unknown)
-            .on_msr(move |msr, is_write, val, npc| {
-                let apic_base = apic_base_msr.clone();
-                let injector = injector_msr.clone();
-                if msr == 0x1B {
-                        if is_write { *apic_base.lock().expect("Poisoned lock") = val; }
-                        return Ok(VmAction::SetRip(npc));
-                    }
-
-                    // KVM Clock MSRs
-                    if msr == 0x11 || msr == 0x12 || msr == 0x4b564d00 || msr == 0x4b564d01 {
-                        debug!("KVM Clock MSR Access: msr={msr:#x}, is_write={is_write}, val={val:#x}");
-                        // For now, return 0 on read and ignore write.
-                        // Real implementation would track GPA and update wallclock/system time.
-                        if !is_write {
-                            let mut state = injector.get_state(sys::NVMM_X64_STATE_GPRS)
-                                .map_err(|e| anyhow!("Failed to get state: {e}"))?;
-                            state.gprs[regs::GPR_RAX] = 0;
-                            state.gprs[regs::GPR_RDX] = 0;
-                            injector.set_state(&state, sys::NVMM_X64_STATE_GPRS)
-                                .map_err(|e| anyhow!("Failed to set state: {e}"))?;
-                        }
-                        return Ok(VmAction::SetRip(npc));
-                    }
-
-                    // IA32_ARCH_CAPABILITIES
-                    if msr == 0x10a {
-                         if !is_write {
-                            let mut state = injector.get_state(sys::NVMM_X64_STATE_GPRS)
-                                .map_err(|e| anyhow!("Failed to get state: {e}"))?;
-                            state.gprs[regs::GPR_RAX] = 0; // No special capabilities
-                            state.gprs[regs::GPR_RDX] = 0;
-                            injector.set_state(&state, sys::NVMM_X64_STATE_GPRS)
-                                .map_err(|e| anyhow!("Failed to set state: {e}"))?;
-                         }
-                         return Ok(VmAction::SetRip(npc));
-                    }
-
-                    // FS_BASE (0xC0000100)
-                    if msr == 0xC0000100 {
-                        let mut state = injector.get_state(sys::NVMM_X64_STATE_SEGS)
-                            .map_err(|e| anyhow!("Failed to get SEGS: {e}"))?;
-                        if is_write {
-                            info!("Setting FS_BASE to {val:#x}");
-                            state.segs[sys::NVMM_X64_SEG_FS].base = val;
-                            injector.set_state(&state, sys::NVMM_X64_STATE_SEGS)
-                                .map_err(|e| anyhow!("Failed to set FS_BASE: {e}"))?;
-                        } else {
-                            // TODO: Read
-                        }
-                         return Ok(VmAction::SetRip(npc));
-                    }
-                    // GS_BASE (0xC0000101)
-                    if msr == 0xC0000101 {
-                        let mut state = injector.get_state(sys::NVMM_X64_STATE_SEGS)
-                            .map_err(|e| anyhow!("Failed to get SEGS: {e}"))?;
-                        if is_write {
-                            state.segs[sys::NVMM_X64_SEG_GS].base = val;
-                            injector.set_state(&state, sys::NVMM_X64_STATE_SEGS)
-                                .map_err(|e| anyhow!("Failed to set GS_BASE: {e}"))?;
-                        }
-                         return Ok(VmAction::SetRip(npc));
-                    }
-
-                    // KERNEL_GS_BASE (0xC0000102) -> MSR Index 5
-                    if msr == 0xC0000102 {
-                        let mut state = injector.get_state(sys::NVMM_X64_STATE_MSRS)
-                            .map_err(|e| anyhow!("Failed to get MSRS: {e}"))?;
-                        if is_write {
-                            state.msrs[5] = val;
-                            injector.set_state(&state, sys::NVMM_X64_STATE_MSRS)
-                                .map_err(|e| anyhow!("Failed to set KERNEL_GS_BASE: {e}"))?;
-                        }
-                         return Ok(VmAction::SetRip(npc));
-                    }
-
-                     // STAR (0xC0000081) -> MSR Index 1
-                    if msr == 0xC0000081 {
-                         let mut state = injector.get_state(sys::NVMM_X64_STATE_MSRS)
-                            .map_err(|e| anyhow!("Failed to get MSRS: {e}"))?;
-                        if is_write {
-                            state.msrs[1] = val;
-                            injector.set_state(&state, sys::NVMM_X64_STATE_MSRS)
-                                .map_err(|e| anyhow!("Failed to set STAR: {e}"))?;
-                        }
-                         return Ok(VmAction::SetRip(npc));
-                    }
-
-                    // LSTAR (0xC0000082) -> MSR Index 2
-                    if msr == 0xC0000082 {
-                         let mut state = injector.get_state(sys::NVMM_X64_STATE_MSRS)
-                            .map_err(|e| anyhow!("Failed to get MSRS: {e}"))?;
-                        if is_write {
-                            debug!("Setting LSTAR to {val:#x}");
-                            state.msrs[2] = val;
-                            injector.set_state(&state, sys::NVMM_X64_STATE_MSRS)
-                                .map_err(|e| anyhow!("Failed to set LSTAR: {e}"))?;
-                        }
-                         return Ok(VmAction::SetRip(npc));
-                    }
-
-                     // SFMASK (0xC0000084) -> MSR Index 4
-                    if msr == 0xC000_0084 {
-                         let mut state = injector.get_state(sys::NVMM_X64_STATE_MSRS)
-                            .map_err(|e| anyhow!("Failed to get MSRS: {e}"))?;
-                        if is_write {
-                            state.msrs[4] = val;
-                            injector.set_state(&state, sys::NVMM_X64_STATE_MSRS)
-                                .map_err(|e| anyhow!("Failed to set SFMASK: {e}"))?;
-                        }
-                         return Ok(VmAction::SetRip(npc));
-                    }
-                    debug!("Handling MSR Exit: msr={msr:#x}, is_write={is_write}, val={val:#x}");
-                    if is_write {
-                        Ok(VmAction::SetRip(npc))
-                    } else {
-                        // Return 0
-                        let mut state = injector.get_state(sys::NVMM_X64_STATE_GPRS)
-                            .map_err(|e| anyhow!("Failed to get state: {e}"))?;
-                        state.gprs[regs::GPR_RAX] = 0;
-                        state.gprs[regs::GPR_RDX] = 0;
-                        injector.set_state(&state, sys::NVMM_X64_STATE_GPRS)
-                            .map_err(|e| anyhow!("Failed to set state: {e}"))?;
-                        Ok(VmAction::SetRip(npc))
-                    }
-            })
             .on_pre_run(move |mut injector| {
                 let lapic = lapic.clone();
                 let pic = pic.clone();
@@ -1123,7 +1411,6 @@ impl Linux64Guest {
                     let timer_peek = lapic.lock().expect("Poisoned").peek_timer();
                     let pic_pending = pic.lock().expect("Poisoned").peek_external_interrupt();
 
-                    #[allow(clippy::collapsible_if)]
                     if timer_peek.is_some() || pic_pending.is_some() {
                         if let Ok(true) = injector.interrupts_enabled() {
                             // Priority: PIC (I/O) > Timer to ensure responsiveness.
@@ -1131,6 +1418,7 @@ impl Linux64Guest {
                             // 1. Check PIC
                             if pic_pending.is_some() {
                                 if let Some(vector) = pic.lock().expect("Poisoned").get_external_interrupt() {
+                                    debug!("Injecting PIC Interrupt vector {vector}");
                                     let _ = injector.inject_interrupt(vector);
                                 }
                             } else {
@@ -1142,6 +1430,8 @@ impl Linux64Guest {
                                     }
                                 }
                             }
+                        } else {
+                            // debug!("Skipping Injection: IF=0");
                         }
                     }
                     Ok(())
@@ -1236,16 +1526,6 @@ fn use_long_mode_pagetables(mem: &GuestMemoryMmap) -> anyhow::Result<()> {
     Ok(())
 }
 
-struct PciStub;
-impl MutDevicePio for PciStub {
-    fn pio_read(&mut self, _base: PioAddress, _offset: u16, data: &mut [u8]) {
-        if data.len() == 1 {
-            data[0] = 0xff;
-        }
-    }
-    fn pio_write(&mut self, _base: PioAddress, _offset: u16, _data: &[u8]) {}
-}
-
 struct DebugPort;
 impl MutDevicePio for DebugPort {
     fn pio_read(&mut self, _base: PioAddress, _offset: u16, data: &mut [u8]) {
@@ -1254,6 +1534,17 @@ impl MutDevicePio for DebugPort {
         }
     }
     fn pio_write(&mut self, _base: PioAddress, _offset: u16, _data: &[u8]) {}
+}
+
+fn is_x2apic_msr(msr: u32) -> Option<u64> {
+    if (0x800..=0x8FF).contains(&msr) {
+        // x2APIC MSRs are mapped to LAPIC offsets:
+        // Offset = (MSR - 0x800) << 4
+        // e.g. ID (0x802) -> (2) << 4 = 32 (0x20)
+        Some(u64::from(msr - 0x800) << 4)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -1281,14 +1572,6 @@ mod tests {
         assert_eq!(addr, 0x1000);
         assert_eq!(size, 0x2000);
         assert_eq!(type_, 1);
-    }
-
-    #[test]
-    fn test_pci_stub() {
-        let mut pci = PciStub;
-        let mut data = [0u8; 1];
-        pci.pio_read(PioAddress(0), 0, &mut data);
-        assert_eq!(data[0], 0xff);
     }
 
     #[test]

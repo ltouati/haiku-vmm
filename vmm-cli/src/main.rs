@@ -93,6 +93,9 @@ fn main() -> anyhow::Result<()> {
 
     // Initialize Logger only if NOT in debug mode (TUI takes over stdout)
     if !args.debug {
+        if std::env::var("RUST_LOG").is_err() {
+            unsafe { std::env::set_var("RUST_LOG", "info") };
+        }
         env_logger::init();
     }
 
@@ -143,7 +146,7 @@ fn main() -> anyhow::Result<()> {
         let logger = Box::new(TuiLogger { tx: logger_tx });
         // leak the logger to satisfy 'static lifetime required by set_logger
         let _ = log::set_logger(Box::leak(logger));
-        log::set_max_level(log::LevelFilter::Info);
+        log::set_max_level(log::LevelFilter::Debug);
 
         // Spawn UI Thread
         std::thread::spawn(move || {
@@ -166,7 +169,9 @@ fn main() -> anyhow::Result<()> {
                     local_count += 1;
 
                     if local_count >= 1000 {
+                        // println!("VMM HEARTBEAT: 1000 exits handled");
                         for (k, v) in local_exits.drain() {
+                            // println!("  Exit: {} count: {}", k, v);
                             for _ in 0..v {
                                 let _ = tx_stats.send(UiEvent::Exit(k.clone()));
                             }
