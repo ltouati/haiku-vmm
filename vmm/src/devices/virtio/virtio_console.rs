@@ -45,6 +45,7 @@ struct SharedState {
     irq_line: u8,
     level_trigger: bool,
     rx_buffer: VecDeque<u8>,
+    output: Arc<Mutex<Box<dyn Write + Send>>>,
 }
 
 /// `VirtIO` Console Device with worker thread for TX.
@@ -57,7 +58,7 @@ pub struct ConsoleDevice<B: HypervisorBackend> {
 }
 
 impl<B: HypervisorBackend> ConsoleDevice<B> {
-    pub fn new() -> anyhow::Result<Self> {
+    pub fn new(output: Option<Box<dyn Write + Send>>) -> anyhow::Result<Self> {
         let mut queues = Vec::new();
         queues.push(
             Queue::new(256).map_err(|e| anyhow::anyhow!("Failed to create RX queue: {e:?}"))?,
@@ -84,6 +85,8 @@ impl<B: HypervisorBackend> ConsoleDevice<B> {
         let mut device_features = 0u64;
         device_features |= 1 << VIRTIO_F_VERSION_1;
 
+        let output = Arc::new(Mutex::new(output.unwrap_or_else(|| Box::new(io::stdout()))));
+
         let state = SharedState {
             config: VirtioConfig::new(device_features, queues, config_space),
             guest_mem: None,
@@ -91,6 +94,7 @@ impl<B: HypervisorBackend> ConsoleDevice<B> {
             irq_line: 0,
             level_trigger: false,
             rx_buffer: VecDeque::new(),
+            output,
         };
 
         Ok(Self {
@@ -158,9 +162,13 @@ impl<B: HypervisorBackend> ConsoleDevice<B> {
 
                 match msg {
                     WorkerMessage::Tx(req) => {
-                        // Write to stdout
-                        let _ = io::stdout().write_all(&req.data);
-                        let _ = io::stdout().flush();
+                        // Phase 1: Write to output
+                        {
+                            let guard = state.lock().expect("Poisoned lock");
+                            let mut out = guard.output.lock().expect("Poisoned output lock");
+                            let _ = out.write_all(&req.data);
+                            let _ = out.flush();
+                        }
 
                         // Update used ring (TX used.len = 0)
                         let mut state_guard = state.lock().expect("Poisoned lock");
@@ -343,6 +351,7 @@ impl<B: HypervisorBackend> VirtioMmioDevice for ConsoleDevice<B> {
             }
             1 => {
                 // TX: Send to worker for async stdout writes
+                let out_shared = state.output.clone();
                 let Some(queue) = state.config.queues.get_mut(1) else {
                     return;
                 };
@@ -370,8 +379,11 @@ impl<B: HypervisorBackend> VirtioMmioDevice for ConsoleDevice<B> {
                         }
                     } else {
                         // Fallback: write synchronously
-                        let _ = io::stdout().write_all(&data);
-                        let _ = io::stdout().flush();
+                        {
+                            let mut out = out_shared.lock().expect("Poisoned output lock");
+                            let _ = out.write_all(&data);
+                            let _ = out.flush();
+                        }
                         let _ = queue.add_used(&mem, head_index, 0);
                     }
                 }

@@ -1,5 +1,7 @@
+pub mod acpi;
 pub mod cmos;
 pub mod i8042;
+pub mod ioapic;
 pub mod lapic;
 pub mod pci;
 pub mod pic;

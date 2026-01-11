@@ -63,14 +63,32 @@ where
     T: VirtioMmioDevice + VirtioDeviceActions + VirtioConfigAccess + Send + Sync,
 {
     fn read_config(&mut self, offset: u32, _len: usize) -> u32 {
-        // println!("VirtIO PCI Config READ: offset={:#x}", offset);
+        let device_type = self.device.device_type();
+        let device_id = match device_type {
+            1 => 0x1000, // Net
+            2 => 0x1001, // Block
+            3 => 0x1003, // Console
+            4 => 0x1005, // RNG (Legacy ID 0x1005, Modern 4)
+            9 => 0x1009, // 9P
+            _ => 0x1000 + u16::try_from(device_type).unwrap_or(0),
+        };
+
         match offset {
-            0x00 => (u32::from(DEVICE_ID_BLK) << 16) | u32::from(VENDOR_ID), // Vendor/Device
+            0x00 => (u32::from(device_id) << 16) | u32::from(VENDOR_ID), // Vendor/Device
             0x04 => (u32::from(self.status) << 16) | u32::from(self.command),
-            0x08 => 0x01800000,    // Class Code (Mass Storage) | Rev ID
-            0x0C => 0x00004008,    // Latency Timer (64) / Cache Line Size (8) / Header Type (0)
+            0x08 => {
+                // Class Code
+                match device_type {
+                    1 => 0x02000000, // Network
+                    2 => 0x01800000, // Block
+                    3 => 0x07000000, // Console (Serial)
+                    4 => 0xFF000000, // RNG (Unclassified)
+                    _ => 0xFF000000, // Default
+                }
+            }
+            0x0C => 0x00004008, // Latency Timer (64) / Cache Line Size (8) / Header Type (0)
             0x10 => self.bar0 | 1, // BAR0 (IO, Bit 0 set)
-            0x2C => (u32::from(VENDOR_ID) << 16) | u32::from(DEVICE_ID_BLK), // Subsystem
+            0x2C => (u32::from(device_type as u16) << 16) | u32::from(VENDOR_ID), // Subsystem ID | Subsystem Vendor ID
             0x3C => 0x00000100 | u32::from(self.interrupt_line), // Interrupt Pin (1) | Interrupt Line
             _ => 0,
         }
@@ -136,9 +154,10 @@ where
                     16..=17 => 0,
                     18 => config.device_status,
                     19 => {
-                        let isr = config.interrupt_status.load(Ordering::SeqCst);
-                        config.interrupt_status.store(0, Ordering::SeqCst);
-                        (self.irq_ack)();
+                        let isr = config.interrupt_status.swap(0, Ordering::SeqCst);
+                        if isr != 0 {
+                            (self.irq_ack)();
+                        }
                         isr
                     }
                     o if o >= 20 => {
@@ -155,7 +174,7 @@ where
         });
 
         // Simple log for first byte or val if possible
-        let _log_val = if data.len() == 1 {
+        let log_val = if data.len() == 1 {
             u32::from(data[0])
         } else if data.len() == 4 {
             u32::from_le_bytes([data[0], data[1], data[2], data[3]])
@@ -163,7 +182,12 @@ where
             u32::from(data[0])
         };
 
-        // println!("VirtIO PCI BAR READ: offset={:#x} len={} val={:#x}", offset, data.len(), log_val);
+        debug!(
+            "VirtIO PCI BAR READ: offset={:#x} len={} val={:#x}",
+            offset,
+            data.len(),
+            log_val
+        );
     }
 
     fn pio_write(&mut self, _base: PioAddress, offset: u16, data: &[u8]) {
@@ -175,7 +199,12 @@ where
         } else {
             u32::from(data[0])
         };
-        // println!("VirtIO PCI BAR WRITE: offset={:#x} len={} val={:#x}", offset, data.len(), val);
+        debug!(
+            "VirtIO PCI BAR WRITE: offset={:#x} len={} val={:#x}",
+            offset,
+            data.len(),
+            val
+        );
 
         match offset_u64 {
             0..=3 => {

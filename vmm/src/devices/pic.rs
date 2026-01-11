@@ -97,25 +97,37 @@ impl PicState {
             return None;
         }
 
-        // Apply Mask (IMR)
-        // If Special Mask Mode is enabled, IMR does not inhibit interrupts?
-        // Actually, Special Mask Mode allows enabling interrupts from a level LOWER than current ISR.
-        // For standard "get interrupt", we mask.
         let active_irr = self.irr & !mask;
         if active_irr == 0 {
             return None;
         }
 
-        // Priority rotation
-        // Lowest priority is `priority_add`.
-        // We search from priority_add + 1 wrapping to 7.
-        for i in 0..8 {
-            let irq = (self.priority_add.wrapping_add(i).wrapping_add(1)) & 7;
-            if (active_irr & (1 << irq)) != 0 {
-                return Some(irq);
+        if self.special_mask {
+            // Special Mask Mode: IMR is the only filter. ISR doesn't block.
+            for i in 0..8 {
+                let irq = (self.priority_add.wrapping_add(i).wrapping_add(1)) & 7;
+                if (active_irr & (1 << irq)) != 0 {
+                    return Some(irq);
+                }
             }
+            None
+        } else {
+            // Find highest priority ISR bit.
+            // If any bit is set in ISR, it blocks all bits of lower OR EQUAL priority.
+            for i in 0..8 {
+                let irq = (self.priority_add.wrapping_add(i).wrapping_add(1)) & 7;
+                if (self.isr & (1 << irq)) != 0 {
+                    // Highest priority ISR bit found.
+                    // No IRQ of this priority or lower can fire.
+                    return None;
+                }
+                if (active_irr & (1 << irq)) != 0 {
+                    // Found an IRQ in IRR that is higher priority than anything in ISR.
+                    return Some(irq);
+                }
+            }
+            None
         }
-        None
     }
 
     fn get_highest_isr(&self) -> Option<u8> {
@@ -156,7 +168,8 @@ impl Pic {
         let mut primary = PicState::new();
         primary.irq_base = 0x20; // Default Master Vector Base
         // Master ELCR Mask: IRQ 0, 1, 2, 8, 13 must be Edge (0).
-        primary.elcr_mask = !((1 << 0) | (1 << 1) | (1 << 2));
+        // Added IRQ 3 (COM2) and 4 (COM1) to enforce Edge Triggering for vm-superio compatibility.
+        primary.elcr_mask = !((1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4));
         // Strict Default: All Edge used to be the norm.
         // But for VirtIO (IRQ 5), we need Level Triggered behavior to avoid lost interrupts.
         // Strict Default: All Edge used to be the norm.
@@ -173,6 +186,10 @@ impl Pic {
         // Ports 8-15 map to Bits 0-7 of Slave ELCR.
         // IRQ 8 -> Bit 0. IRQ 13 -> Bit 5.
         secondary.elcr_mask = !((1 << 0) | (1 << 5));
+
+        // Default: IRQ 9, 10, 11, 14 are Level Triggered (PCI)
+        // IRQ 9 -> Bit 1, IRQ 10 -> Bit 2, IRQ 11 -> Bit 3, IRQ 14 -> Bit 6.
+        secondary.elcr = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 6);
 
         Pic {
             pics: [primary, secondary],
@@ -235,6 +252,19 @@ impl Pic {
             // If Slave has ANY request, Assert Master IRQ 2
             let slave_int = slave_req.is_some();
             self.set_irq_internal(0, 2, slave_int);
+        }
+
+        if level {
+            let pic = &self.pics[pic_idx];
+            if (pic.irr & (1 << local_irq)) != 0 && (pic.imr & (1 << local_irq)) == 0 {
+                log::debug!(
+                    "PIC: IRQ {} Asserted (Vector {:#x})",
+                    irq,
+                    pic.irq_base + local_irq
+                );
+            }
+        } else {
+            log::debug!("PIC: IRQ {irq} De-asserted");
         }
     }
 
@@ -306,8 +336,7 @@ impl Pic {
         // 2. Check overlap with ISR (unless Special Mask Mode)
         if !master.special_mask && (master.isr & (1 << irq)) != 0 {
             // Priority blocked by ISR.
-            // We revert the check to avoid Timer Hangs (guest missing EOI/dropped inject).
-            // return None;
+            return None;
         }
 
         // 3. Ack the Interrupt (Set ISR, Clear IRR)

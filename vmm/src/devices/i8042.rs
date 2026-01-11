@@ -1,9 +1,12 @@
 use log::{debug, error, warn};
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use vm_device::MutDevicePio;
 use vm_device::bus::PioAddress;
+
+use crate::devices::pic::Pic;
 
 /// Offset of the status port (port 0x64)
 const OFS_STATUS: u64 = 4;
@@ -33,10 +36,12 @@ pub struct I8042Wrapper {
     cmd: u8,
     buf: VecDeque<u8>,
     reset_evt: Arc<AtomicBool>,
+    pic: Option<Arc<Mutex<Pic>>>,
+    irq_line: u8,
 }
 
 impl I8042Wrapper {
-    pub fn new(reset_evt: Arc<AtomicBool>) -> Self {
+    pub fn new(reset_evt: Arc<AtomicBool>, pic: Option<Arc<Mutex<Pic>>>, irq_line: u8) -> Self {
         I8042Wrapper {
             control: CB_POST_OK | CB_KBD_INT,
             cmd: 0,
@@ -44,12 +49,26 @@ impl I8042Wrapper {
             status: SB_KBD_ENABLED,
             buf: VecDeque::new(),
             reset_evt,
+            pic,
+            irq_line,
         }
     }
 
     fn push_byte(&mut self, byte: u8) {
         self.status |= SB_OUT_DATA_AVAIL;
         self.buf.push_back(byte);
+
+        // Trigger IRQ if enabled
+        if let Some(pic) = self
+            .pic
+            .as_ref()
+            .filter(|_| (self.control & CB_KBD_INT) != 0)
+        {
+            let mut p = pic.lock().unwrap();
+            debug!("I8042: Pulsing IRQ {}", self.irq_line);
+            p.set_irq(self.irq_line, true);
+            p.set_irq(self.irq_line, false);
+        }
     }
 
     fn pop_byte(&mut self) -> Option<u8> {
@@ -142,6 +161,16 @@ impl MutDevicePio for I8042Wrapper {
                         self.control &= !0x20;
                         debug!("I8042: Enable AUX");
                     }
+                    0xAD => {
+                        // Disable KBD
+                        self.control |= 0x10;
+                        debug!("I8042: Disable KBD");
+                    }
+                    0xAE => {
+                        // Enable KBD
+                        self.control &= !0x10;
+                        debug!("I8042: Enable KBD");
+                    }
                     0xAA => {
                         // Self Test
                         self.flush_buf();
@@ -193,7 +222,7 @@ mod tests {
     #[test]
     fn test_i8042_reset_cmd() {
         let reset_evt = Arc::new(AtomicBool::new(false));
-        let mut i8042 = I8042Wrapper::new(reset_evt.clone());
+        let mut i8042 = I8042Wrapper::new(reset_evt.clone(), None, 1);
         // Send Reset Command (0xFE) to Status port
         let data = [0xFE];
         i8042.pio_write(PioAddress(0x64), 0, &data);
@@ -204,7 +233,7 @@ mod tests {
     #[test]
     fn test_i8042_read_ctr() {
         let reset_evt = Arc::new(AtomicBool::new(false));
-        let mut i8042 = I8042Wrapper::new(reset_evt);
+        let mut i8042 = I8042Wrapper::new(reset_evt, None, 1);
         // Default Control: CB_POST_OK (0x04) | CB_KBD_INT (0x01) = 0x05
 
         // Write CMD_READ_CTR (0x20) to Status port (0x64)
@@ -221,7 +250,7 @@ mod tests {
     #[test]
     fn test_i8042_write_ctr() {
         let reset_evt = Arc::new(AtomicBool::new(false));
-        let mut i8042 = I8042Wrapper::new(reset_evt);
+        let mut i8042 = I8042Wrapper::new(reset_evt, None, 1);
 
         // 1. Send CMD_WRITE_CTR (0x60) to Status port (0x64)
         let data = [CMD_WRITE_CTR];

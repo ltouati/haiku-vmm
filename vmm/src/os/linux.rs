@@ -37,7 +37,10 @@ use crate::devices::virtio::virtio_blk::BlockDevice;
 use crate::devices::virtio::virtio_console::ConsoleDevice;
 use crate::devices::virtio::virtio_rng::RngDevice;
 
+use crate::devices::acpi::AcpiDevice;
 use crate::devices::virtio::virtio_pci::VirtioPciDevice;
+use crate::os::acpi_tables::{Fadt, Madt, Rsdp, Rsdt};
+use zerocopy::AsBytes;
 
 use crate::system::Machine;
 use crate::system::backend::HypervisorBackend;
@@ -259,13 +262,7 @@ impl Linux64Guest {
 
         // 2. Other Required Flags
         if self.disk_path.is_some() {
-            let required_flags = [
-                "root=/dev/vda",
-                "rw",
-                "intremap=off",
-                "nolapic",
-                "pci=conf1",
-            ];
+            let required_flags = ["root=/dev/vda", "rw", "pci=conf1"];
             for flag in required_flags {
                 if !cmdline.contains(flag) {
                     if !cmdline.is_empty() && !cmdline.ends_with(' ') {
@@ -285,7 +282,11 @@ impl Linux64Guest {
         }
 
         add_e820_entry(&mut params, 0, 0x9fc00, 1);
+        add_e820_entry(&mut params, 0xE0000, 0x20000, 2); // BIOS/ACPI Area
         add_e820_entry(&mut params, HIMEM_START, mem_size - HIMEM_START, 1);
+
+        // Setup ACPI Tables
+        setup_acpi(guest_mem).map_err(|e| io::Error::other(format!("ACPI error: {e:?}")))?;
 
         // Write MP Table at 0x9FC00 (Top of base memory)
         // Disabled to prevent MMIO APIC Access crash in Nested Virt (Kernel lacks x2APIC support)
@@ -437,10 +438,8 @@ impl Linux64Guest {
         let leaf1_eax = 0x000306C3;
         let leaf1_ebx = 0x00000800; // Brand 0, CLFLUSH 8, APIC 0
         // ECX: Disable x2APIC (Bit 21) to force MMIO usage (0xFEE00000).
-        // Old: 0x80202001 -> New: 0x80002001
-        // ECX: Enable x2APIC (Bit 21)
-        // Old: 0x80002001 -> New: 0x80202001 (Set Bit 21)
-        let leaf1_ecx = 0x80202001;
+        // Old: 0x80202001 -> New: 0x80002001 (Clear Bit 21)
+        let leaf1_ecx = 0x80002001;
         let leaf1_edx = 0x078BFBFD;
 
         vcpu.configure_cpuid(
@@ -511,10 +510,14 @@ impl Linux64Guest {
 
         // Initialize Devices (Thread-Safe)
         let pit = Arc::new(Mutex::new(Pit::new()));
-        let has_redirect = console_out.is_some();
+
+        // Setup Shared Console Writer
+        let use_stdio = console_out.is_none();
+        let shared_out = SharedWriter::new(console_out.unwrap_or_else(|| Box::new(io::stdout())));
+
         let serial = Arc::new(Mutex::new(SerialConsole::new(
             Some(pic.clone()),
-            console_out,
+            Some(Box::new(shared_out.clone()) as Box<dyn Write + Send>),
         )));
 
         // CMOS/RTC with real time and memory size info
@@ -525,7 +528,11 @@ impl Linux64Guest {
 
         let debug_port = Arc::new(Mutex::new(DebugPort));
         let reset_evt = Arc::new(AtomicBool::new(false));
-        let i8042 = Arc::new(Mutex::new(I8042Wrapper::new(reset_evt.clone())));
+        let i8042 = Arc::new(Mutex::new(I8042Wrapper::new(
+            reset_evt.clone(),
+            Some(pic.clone()),
+            1,
+        )));
 
         // Initialize VirtIO Console (PCI) - Placeholder for Scope
         let virtio_console_pci: Arc<Mutex<VirtioPciDevice<ConsoleDevice<B>>>>; // Declare type for scope
@@ -657,15 +664,16 @@ impl Linux64Guest {
                 {
                     // Configure Device Internals
                     block_dev.set_memory(guest_mem.clone());
-                    block_dev.set_injector(vcpu.injector(), pic.clone(), 11); // IRQ 11 (Shared PCI)
+                    block_dev.set_injector(vcpu.injector(), pic.clone(), 14); // IRQ 14
                     block_dev.set_level_trigger(true); // PCI uses Level Triggering
                 }
 
                 // Wrap in PCI Device
                 // Address 0xC000 is chosen arbitrarily for BAR0
                 let pic_clone = pic.clone();
-                let params_irq = 11;
+                let params_irq = 9;
                 let ack_handler = Box::new(move || {
+                    debug!("Acking IRQ {params_irq} (Block)");
                     pic_clone
                         .lock()
                         .expect("Poisoned PIC lock")
@@ -674,7 +682,7 @@ impl Linux64Guest {
 
                 let virtio_pci_blk = Arc::new(Mutex::new(VirtioPciDevice::new(
                     block_dev,
-                    11,
+                    9,
                     0xC000,
                     ack_handler,
                 )));
@@ -702,14 +710,15 @@ impl Linux64Guest {
                 let mut rng_dev = RngDevice::<B>::new()?;
                 {
                     rng_dev.set_memory(guest_mem.clone());
-                    rng_dev.set_injector(vcpu.injector(), pic.clone(), 11); // Shared IRQ 11
+                    rng_dev.set_injector(vcpu.injector(), pic.clone(), 10); // IRQ 10
                     rng_dev.set_level_trigger(true);
                 }
 
                 // Wrap in PCI
                 let pic_clone = pic.clone();
-                let params_irq = 11;
+                let params_irq = 10;
                 let ack_handler = Box::new(move || {
+                    debug!("Acking IRQ {params_irq} (RNG)");
                     pic_clone
                         .lock()
                         .expect("Poisoned PIC")
@@ -718,7 +727,7 @@ impl Linux64Guest {
 
                 let virtio_pci_rng = Arc::new(Mutex::new(VirtioPciDevice::new(
                     rng_dev,
-                    11,     // IRQ
+                    10,     // IRQ
                     0xC100, // IO BAR
                     ack_handler,
                 )));
@@ -743,7 +752,9 @@ impl Linux64Guest {
             {
                 info!("Initializing VirtIO Console (PCI)");
                 // Create Console Device
-                let mut console_dev = ConsoleDevice::<B>::new()?;
+                let mut console_dev = ConsoleDevice::<B>::new(Some(
+                    Box::new(shared_out.clone()) as Box<dyn Write + Send>
+                ))?;
                 {
                     console_dev.set_memory(guest_mem.clone());
                     console_dev.set_injector(vcpu.injector(), pic.clone(), 11); // Shared IRQ 11
@@ -754,6 +765,7 @@ impl Linux64Guest {
                 let pic_clone = pic.clone();
                 let params_irq = 11;
                 let ack_handler = Box::new(move || {
+                    debug!("Acking IRQ {params_irq} (Console)");
                     pic_clone
                         .lock()
                         .expect("Poisoned PIC")
@@ -772,6 +784,40 @@ impl Linux64Guest {
                     .lock()
                     .expect("Poisoned lock")
                     .add_device(3, virtio_console_pci.clone());
+
+                // Add IOAPIC
+                let ioapic = Arc::new(Mutex::new(crate::devices::ioapic::Ioapic::new()));
+                device_mgr
+                    .register_mmio(
+                        MmioRange::new(
+                            MmioAddress(crate::devices::ioapic::IOAPIC_BASE_ADDRESS),
+                            crate::devices::ioapic::IOAPIC_MEM_LENGTH_BYTES,
+                        )
+                        .unwrap(),
+                        ioapic.clone(),
+                    )
+                    .unwrap();
+
+                // Add ACPI Device at ID 7
+                let acpi_dev = Arc::new(Mutex::new(AcpiDevice::new()));
+                pci_host
+                    .lock()
+                    .expect("Poisoned lock")
+                    .add_device(7, acpi_dev.clone());
+
+                device_mgr
+                    .register_pio(
+                        PioRange::new(PioAddress(0xB000), 12).unwrap(),
+                        acpi_dev.clone(),
+                    )
+                    .unwrap();
+
+                device_mgr
+                    .register_pio(
+                        PioRange::new(PioAddress(0xAFE0), 4).unwrap(),
+                        acpi_dev.clone(),
+                    )
+                    .unwrap();
 
                 // Register IO BAR
                 device_mgr
@@ -849,8 +895,19 @@ impl Linux64Guest {
                 }
             });
         }
+        if use_stdio {
+            thread::spawn(move || {
+                let mut signals =
+                    signal_hook::iterator::Signals::new([signal_hook::consts::SIGINT])
+                        .expect("Failed to create signals iterator");
+                if let Some(_sig) = signals.forever().next() {
+                    info!("Received SIGINT, shutting down...");
+                    std::process::exit(0);
+                }
+            });
+        }
 
-        if !has_redirect {
+        if use_stdio {
             thread::spawn(move || {
                 let mut buffer = [0; 1];
                 loop {
@@ -878,7 +935,7 @@ impl Linux64Guest {
         }
 
         // Prepare handlers
-        let apic_base = Arc::new(Mutex::new(lapic::APIC_BASE | 0x800 | 0x400)); // Base + Enable bit + x2APIC Enable
+        let apic_base = Arc::new(Mutex::new(lapic::APIC_BASE | 0x800)); // Base + Enable bit (No x2APIC)
         let apic_base_msr = apic_base.clone();
 
         let guest_mem_handler = guest_mem.clone();
@@ -1308,36 +1365,37 @@ impl Linux64Guest {
                 let injector = injector_handler.clone();
 
                 let (final_len, reg, size, fallback_val) = if inst_len > 0 {
+                        log::debug!("MMIO Provided: len={}, bytes={:?}", inst_len, &inst_bytes[..inst_len as usize]);
                         let inst_slice = &inst_bytes[..inst_len as usize];
                         let mut decoder = Decoder::with_ip(64, inst_slice, 0, DecoderOptions::NONE);
                         let instruction = decoder.iter().next();
                         if let Some(i) = instruction {
                              log::debug!("MMIO Instr: {:?} {} (len={})", i.code(), i, i.len());
                         }
-                        let size = instruction.map_or(4, |i| i.memory_size().size());
+                        let (real_len, size) = instruction.map_or((u64::from(inst_len), 4), |i| (i.len() as u64, i.memory_size().size()));
                         let reg = instruction.and_then(|i| {
                             if is_write { None } else { Some(regs::reg_to_gpr(i.op0_register())) }
                         }).unwrap_or(regs::GPR_RAX);
-                        (u64::from(inst_len), reg, size, None)
+                        (real_len, reg, size, None)
                     } else {
                         // Manual fetch fallback
                         if let Ok(state) = injector.get_state(sys::NVMM_X64_STATE_ALL) {
                             let rip = state.gprs[regs::GPR_RIP];
                             let cr3 = state.crs[2];
                             let mut code_bytes = [0u8; 15];
-                            let mut fetched = false;
+                            let mut valid_bytes = 0;
                             // Simple fetch loop
                             for (i, byte) in code_bytes.iter_mut().enumerate() {
                                 let gva = rip + i as u64;
                                 if let Some(gpa_fe) = translate_gva(&guest_mem, cr3, gva) {
                                     if let Ok(b) = guest_mem.read_obj::<u8>(GuestAddress(gpa_fe)) {
                                         *byte = b;
-                                        fetched = true;
+                                        valid_bytes += 1;
                                     } else { break; }
                                 } else { break; }
                             }
 
-                            if fetched {
+                            if valid_bytes > 0 {
                                 let mut decoder = Decoder::with_ip(64, &code_bytes, rip, DecoderOptions::NONE);
                                 if let Some(instruction) = decoder.iter().next() {
                                     let size = instruction.memory_size().size();
@@ -1461,17 +1519,62 @@ fn make_gdt_entry(base: u64, limit: u64, access: u8, flags: u8) -> u64 {
         | (access << 40)
 }
 
-fn add_e820_entry(params: &mut boot_params, addr: u64, size: u64, mem_type: u32) {
-    if params.e820_entries >= params.e820_table.len() as u8 {
-        return;
-    }
-    let i = params.e820_entries as usize;
-    params.e820_table[i].addr = addr;
-    params.e820_table[i].size = size;
-    params.e820_table[i].type_ = mem_type;
-    params.e820_entries += 1;
+// Helper for shared console output
+#[derive(Clone)]
+pub struct SharedWriter {
+    inner: Arc<Mutex<Box<dyn Write + Send>>>,
 }
 
+impl SharedWriter {
+    #[must_use]
+    pub fn new(writer: Box<dyn Write + Send>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(writer)),
+        }
+    }
+}
+
+impl Write for SharedWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.lock().unwrap().write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.lock().unwrap().flush()
+    }
+}
+
+fn add_e820_entry(params: &mut boot_params, addr: u64, size: u64, mem_type: u32) {
+    let entries = params.e820_entries as usize;
+    if entries < params.e820_table.len() {
+        params.e820_table[entries].addr = addr;
+        params.e820_table[entries].size = size;
+        params.e820_table[entries].type_ = mem_type;
+        params.e820_entries = (entries + 1) as u8;
+    }
+}
+
+fn setup_acpi(mem: &GuestMemoryMmap) -> io::Result<()> {
+    let rsdt_addr: u32 = 0xEB000;
+    let fadt_addr: u32 = 0xEB040;
+    let madt_addr: u32 = 0xEB100;
+    let rsdp_addr: u32 = 0xE0000;
+
+    let madt = Madt::new();
+    let rsdp = Rsdp::new(rsdt_addr);
+    let rsdt = Rsdt::new(fadt_addr, madt_addr);
+    let fadt = Fadt::new(0xB000);
+
+    mem.write_slice(rsdt.as_bytes(), GuestAddress(u64::from(rsdt_addr)))
+        .map_err(|e| io::Error::other(format!("Failed to write RSDT: {e:?}")))?;
+    mem.write_slice(fadt.as_bytes(), GuestAddress(u64::from(fadt_addr)))
+        .map_err(|e| io::Error::other(format!("Failed to write FADT: {e:?}")))?;
+    mem.write_slice(madt.as_bytes(), GuestAddress(u64::from(madt_addr)))
+        .map_err(|e| io::Error::other(format!("Failed to write MADT: {e:?}")))?;
+    mem.write_slice(rsdp.as_bytes(), GuestAddress(u64::from(rsdp_addr)))
+        .map_err(|e| io::Error::other(format!("Failed to write RSDP: {e:?}")))?;
+
+    Ok(())
+}
 fn use_long_mode_pagetables(mem: &GuestMemoryMmap) -> anyhow::Result<()> {
     let pml4_addr = GuestAddress(0xa000);
     let pdpte_addr = GuestAddress(0xb000);
