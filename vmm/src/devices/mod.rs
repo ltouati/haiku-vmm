@@ -1,4 +1,3 @@
-pub mod acpi;
 pub mod cmos;
 pub mod i8042;
 pub mod ioapic;

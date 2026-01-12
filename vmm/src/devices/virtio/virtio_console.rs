@@ -17,14 +17,16 @@ use crate::devices::pic::Pic;
 use crate::devices::virtio::{DeviceType, default_signal_interrupt, signal_level_interrupt};
 use crate::system::backend::HypervisorBackend;
 use crate::system::vmachine::vcpu::VcpuInjector;
+const VIRTIO_CONSOLE_F_SIZE: u64 = 0;
+const VIRTIO_CONSOLE_F_MULTIPORT: u64 = 1;
 
 #[repr(C, packed)]
 #[derive(Default, Clone, Copy, Debug)]
 pub struct VirtioConsoleConfig {
     pub cols: u16,
     pub rows: u16,
-    pub max_nr_ports: u16,
-    pub emerg_wr: u16,
+    pub max_nr_ports: u32,
+    pub emerg_wr: u32,
 }
 
 /// TX request: data to write to stdout.
@@ -84,6 +86,7 @@ impl<B: HypervisorBackend> ConsoleDevice<B> {
 
         let mut device_features = 0u64;
         device_features |= 1 << VIRTIO_F_VERSION_1;
+        device_features |= 1 << VIRTIO_CONSOLE_F_SIZE;
 
         let output = Arc::new(Mutex::new(output.unwrap_or_else(|| Box::new(io::stdout()))));
 
