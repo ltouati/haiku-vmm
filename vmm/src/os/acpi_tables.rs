@@ -219,7 +219,7 @@ impl Fadt {
     #[must_use]
     pub fn new(pm_base: u32) -> Self {
         let mut fadt = Self {
-            header: AcpiHeader::new(*b"FADT", std::mem::size_of::<Fadt>() as u32, 3),
+            header: AcpiHeader::new(*b"FADT", std::mem::size_of::<Fadt>() as u32, 1),
             sci_interrupt: 9,          // Standard SCI IRQ
             pm1a_evt_blk: pm_base,     // 0xB000
             pm1a_cnt_blk: pm_base + 4, // 0xB004
@@ -241,6 +241,132 @@ impl Fadt {
         let sum: u8 = bytes.iter().fold(0u8, |acc, &x| acc.wrapping_add(x));
         self.header.checksum = 0u8.wrapping_sub(sum);
     }
+}
+
+// MP Table Definitions
+
+#[repr(C, packed)]
+#[derive(AsBytes, FromZeroes, FromBytes, Default, Debug, Copy, Clone)]
+pub struct MpFloatingPointer {
+    pub signature: [u8; 4], // "_MP_"
+    pub phys_addr: u32,
+    pub length: u8, // In 16-byte paragraphs
+    pub spec_rev: u8,
+    pub checksum: u8,
+    pub feature_info: [u8; 5],
+}
+
+impl MpFloatingPointer {
+    #[must_use]
+    pub fn new(phys_addr: u32) -> Self {
+        let mut mp = Self {
+            signature: *b"_MP_",
+            phys_addr,
+            length: 1,
+            spec_rev: 4, // 1.4
+            ..Default::default()
+        };
+        mp.update_checksum();
+        mp
+    }
+
+    pub fn update_checksum(&mut self) {
+        self.checksum = 0;
+        let bytes = self.as_bytes();
+        let sum: u8 = bytes.iter().fold(0u8, |acc, &x| acc.wrapping_add(x));
+        self.checksum = 0u8.wrapping_sub(sum);
+    }
+}
+
+#[repr(C, packed)]
+#[derive(AsBytes, FromZeroes, FromBytes, Default, Debug, Copy, Clone)]
+pub struct MpConfigTableHeader {
+    pub signature: [u8; 4], // "PCMP"
+    pub length: u16,
+    pub spec_rev: u8,
+    pub checksum: u8,
+    pub oem_id: [u8; 8],
+    pub product_id: [u8; 12],
+    pub oem_table_ptr: u32,
+    pub oem_table_size: u16,
+    pub entry_count: u16,
+    pub lapic_addr: u32,
+    pub ext_table_length: u16,
+    pub ext_table_checksum: u8,
+    pub reserved: u8,
+}
+
+impl MpConfigTableHeader {
+    #[must_use]
+    pub fn new(length: u16, entry_count: u16) -> Self {
+        Self {
+            signature: *b"PCMP",
+            length,
+            spec_rev: 4, // 1.4
+            oem_id: *b"VMM     ",
+            product_id: *b"VMM         ",
+            entry_count,
+            lapic_addr: 0xFEE00000,
+            ..Default::default()
+        }
+    }
+
+    pub fn update_checksum(&mut self, body_bytes: &[u8]) {
+        self.checksum = 0;
+        let header_bytes = self.as_bytes();
+        let mut sum: u8 = header_bytes.iter().fold(0u8, |acc, &x| acc.wrapping_add(x));
+        sum = body_bytes.iter().fold(sum, |acc, &x| acc.wrapping_add(x));
+        self.checksum = 0u8.wrapping_sub(sum);
+    }
+}
+
+// Entry Types
+pub const MP_ENTRY_PROCESSOR: u8 = 0;
+pub const MP_ENTRY_BUS: u8 = 1;
+pub const MP_ENTRY_IOAPIC: u8 = 2;
+pub const MP_ENTRY_IO_INTERRUPT: u8 = 3;
+pub const MP_ENTRY_LOCAL_INTERRUPT: u8 = 4;
+
+#[repr(C, packed)]
+#[derive(AsBytes, FromZeroes, FromBytes, Default, Debug, Copy, Clone)]
+pub struct MpProcessorEntry {
+    pub r#type: u8, // 0
+    pub lapic_id: u8,
+    pub lapic_ver: u8,
+    pub cpu_flags: u8, // Bit 0: Enabled, Bit 1: BSP
+    pub cpu_signature: u32,
+    pub feature_flags: u32,
+    pub reserved: [u32; 2],
+}
+
+#[repr(C, packed)]
+#[derive(AsBytes, FromZeroes, FromBytes, Default, Debug, Copy, Clone)]
+pub struct MpBusEntry {
+    pub r#type: u8, // 1
+    pub bus_id: u8,
+    pub bus_type: [u8; 6], // "PCI   " or "ISA   "
+}
+
+#[repr(C, packed)]
+#[derive(AsBytes, FromZeroes, FromBytes, Default, Debug, Copy, Clone)]
+pub struct MpIoApicEntry {
+    pub r#type: u8, // 2
+    pub ioapic_id: u8,
+    pub ioapic_ver: u8,
+    pub flags: u8, // Bit 0: Enabled
+    pub address: u32,
+}
+
+#[repr(C, packed)]
+#[derive(AsBytes, FromZeroes, FromBytes, Default, Debug, Copy, Clone)]
+pub struct MpIoInterruptEntry {
+    pub r#type: u8,   // 3
+    pub int_type: u8, // 0=INT, 1=NMI, 2=SMI, 3=ExtINT
+    pub flags: u16, // POEL (Polarity, Trigger). PCI: Level(11)/Low(11) -> 0x0D ? No, 00 = Bus conformant.
+    pub src_bus_id: u8,
+    pub src_bus_irq: u8, // (Slot << 2) | (Pin - 1)
+    pub dst_ioapic_id: u8,
+    pub dst_ioapic_intin: u8, // GSI
 }
 
 #[cfg(test)]

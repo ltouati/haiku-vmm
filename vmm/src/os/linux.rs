@@ -39,7 +39,10 @@ use crate::devices::virtio::virtio_rng::RngDevice;
 
 use crate::devices::acpi::AcpiDevice;
 use crate::devices::virtio::virtio_pci::VirtioPciDevice;
-use crate::os::acpi_tables::{Fadt, Madt, Rsdp, Rsdt};
+use crate::os::acpi_tables::{
+    MpBusEntry, MpConfigTableHeader, MpFloatingPointer, MpIoApicEntry, MpIoInterruptEntry,
+    MpProcessorEntry,
+};
 use zerocopy::AsBytes;
 
 use crate::system::Machine;
@@ -262,7 +265,7 @@ impl Linux64Guest {
 
         // 2. Other Required Flags
         if self.disk_path.is_some() {
-            let required_flags = ["root=/dev/vda", "rw", "pci=conf1"];
+            let required_flags = ["root=/dev/vda", "rw", "pci=conf1", "acpi=off"];
             for flag in required_flags {
                 if !cmdline.contains(flag) {
                     if !cmdline.is_empty() && !cmdline.ends_with(' ') {
@@ -664,14 +667,14 @@ impl Linux64Guest {
                 {
                     // Configure Device Internals
                     block_dev.set_memory(guest_mem.clone());
-                    block_dev.set_injector(vcpu.injector(), pic.clone(), 14); // IRQ 14
+                    block_dev.set_injector(vcpu.injector(), pic.clone(), 11); // IRQ 11 (Shared)
                     block_dev.set_level_trigger(true); // PCI uses Level Triggering
                 }
 
                 // Wrap in PCI Device
                 // Address 0xC000 is chosen arbitrarily for BAR0
                 let pic_clone = pic.clone();
-                let params_irq = 9;
+                let params_irq = 11;
                 let ack_handler = Box::new(move || {
                     debug!("Acking IRQ {params_irq} (Block)");
                     pic_clone
@@ -682,16 +685,16 @@ impl Linux64Guest {
 
                 let virtio_pci_blk = Arc::new(Mutex::new(VirtioPciDevice::new(
                     block_dev,
-                    9,
+                    11,
                     0xC000,
                     ack_handler,
                 )));
 
-                // Add to PCI Bus (Device 1)
+                // Add to PCI Bus (Device 4)
                 pci_host
                     .lock()
                     .expect("Poisoned lock")
-                    .add_device(1, virtio_pci_blk.clone());
+                    .add_device(4, virtio_pci_blk.clone());
 
                 // Register IO BAR (Pre-mapped)
                 device_mgr
@@ -732,11 +735,11 @@ impl Linux64Guest {
                     ack_handler,
                 )));
 
-                // Add to PCI Bus (Device 2)
+                // Add to PCI Bus (Device 3)
                 pci_host
                     .lock()
                     .expect("Poisoned lock")
-                    .add_device(2, virtio_pci_rng.clone());
+                    .add_device(3, virtio_pci_rng.clone());
 
                 // Register IO BAR
                 device_mgr
@@ -779,11 +782,11 @@ impl Linux64Guest {
                     ack_handler,
                 )));
 
-                // Add to PCI Bus (Device 3)
+                // Add to PCI Bus (Device 2)
                 pci_host
                     .lock()
                     .expect("Poisoned lock")
-                    .add_device(3, virtio_console_pci.clone());
+                    .add_device(2, virtio_console_pci.clone());
 
                 // Add IOAPIC
                 let ioapic = Arc::new(Mutex::new(crate::devices::ioapic::Ioapic::new()));
@@ -1554,24 +1557,150 @@ fn add_e820_entry(params: &mut boot_params, addr: u64, size: u64, mem_type: u32)
 }
 
 fn setup_acpi(mem: &GuestMemoryMmap) -> io::Result<()> {
-    let rsdt_addr: u32 = 0xEB000;
-    let fadt_addr: u32 = 0xEB040;
-    let madt_addr: u32 = 0xEB100;
-    let rsdp_addr: u32 = 0xE0000;
+    // let rsdt_addr: u32 = 0xEB000;
+    // let fadt_addr: u32 = 0xEB040;
+    // let madt_addr: u32 = 0xEB100;
+    // let rsdp_addr: u32 = 0xE0000;
 
-    let madt = Madt::new();
-    let rsdp = Rsdp::new(rsdt_addr);
-    let rsdt = Rsdt::new(fadt_addr, madt_addr);
-    let fadt = Fadt::new(0xB000);
+    // let madt = Madt::new();
+    // let rsdp = Rsdp::new(rsdt_addr);
+    // let rsdt = Rsdt::new(fadt_addr, madt_addr);
+    // let fadt = Fadt::new(0xB000);
 
-    mem.write_slice(rsdt.as_bytes(), GuestAddress(u64::from(rsdt_addr)))
-        .map_err(|e| io::Error::other(format!("Failed to write RSDT: {e:?}")))?;
-    mem.write_slice(fadt.as_bytes(), GuestAddress(u64::from(fadt_addr)))
-        .map_err(|e| io::Error::other(format!("Failed to write FADT: {e:?}")))?;
-    mem.write_slice(madt.as_bytes(), GuestAddress(u64::from(madt_addr)))
-        .map_err(|e| io::Error::other(format!("Failed to write MADT: {e:?}")))?;
-    mem.write_slice(rsdp.as_bytes(), GuestAddress(u64::from(rsdp_addr)))
-        .map_err(|e| io::Error::other(format!("Failed to write RSDP: {e:?}")))?;
+    // Disable ACPI Tables for now to force MP Table usage
+    // mem.write_slice(rsdt.as_bytes(), GuestAddress(u64::from(rsdt_addr)))
+    //     .map_err(|e| io::Error::other(format!("Failed to write RSDT: {e:?}")))?;
+    // mem.write_slice(fadt.as_bytes(), GuestAddress(u64::from(fadt_addr)))
+    //     .map_err(|e| io::Error::other(format!("Failed to write FADT: {e:?}")))?;
+    // mem.write_slice(madt.as_bytes(), GuestAddress(u64::from(madt_addr)))
+    //     .map_err(|e| io::Error::other(format!("Failed to write MADT: {e:?}")))?;
+    // mem.write_slice(rsdp.as_bytes(), GuestAddress(u64::from(rsdp_addr)))
+    //     .map_err(|e| io::Error::other(format!("Failed to write RSDP: {e:?}")))?;
+
+    // MP Table Generation
+    let mp_fp_addr: u32 = 0xE0200;
+    let mp_table_addr: u32 = 0xEB200;
+
+    let mut mp_entries = Vec::new();
+
+    // 1. Processor (BSP)
+    let processor = MpProcessorEntry {
+        r#type: crate::os::acpi_tables::MP_ENTRY_PROCESSOR,
+        lapic_id: 0,
+        lapic_ver: 0x14,
+        cpu_flags: 3, // Enabled | BSP
+        cpu_signature: 0x600,
+        feature_flags: 0x200,
+        ..Default::default()
+    };
+    mp_entries.extend_from_slice(processor.as_bytes());
+
+    // 2. Bus 0 (PCI)
+    let pci_bus_id = 0;
+    let pci_bus = MpBusEntry {
+        r#type: crate::os::acpi_tables::MP_ENTRY_BUS,
+        bus_id: pci_bus_id,
+        bus_type: *b"PCI   ",
+    };
+    mp_entries.extend_from_slice(pci_bus.as_bytes());
+
+    // 3. Bus 1 (ISA)
+    let isa_bus_id = 1;
+    let isa_bus = MpBusEntry {
+        r#type: crate::os::acpi_tables::MP_ENTRY_BUS,
+        bus_id: isa_bus_id,
+        bus_type: *b"ISA   ",
+    };
+    mp_entries.extend_from_slice(isa_bus.as_bytes());
+
+    // 4. IOAPIC
+    let ioapic_id = 2;
+    let ioapic = MpIoApicEntry {
+        r#type: crate::os::acpi_tables::MP_ENTRY_IOAPIC,
+        ioapic_id,
+        ioapic_ver: 0x11,
+        flags: 1, // Enabled
+        address: 0xFEC00000,
+    };
+    mp_entries.extend_from_slice(ioapic.as_bytes());
+
+    // 5. IO Interrupts (ISA Identity 0-15)
+    for i in 0..16 {
+        mp_entries.extend_from_slice(
+            MpIoInterruptEntry {
+                r#type: crate::os::acpi_tables::MP_ENTRY_IO_INTERRUPT,
+                int_type: 0, // INT
+                flags: 0,    // Conforming
+                src_bus_id: isa_bus_id,
+                src_bus_irq: i,
+                dst_ioapic_id: ioapic_id,
+                dst_ioapic_intin: i,
+            }
+            .as_bytes(),
+        );
+    }
+
+    // 6. IO Interrupts (PCI)
+    // Slot 2 (Console) -> IRQ 11
+    mp_entries.extend_from_slice(
+        MpIoInterruptEntry {
+            r#type: crate::os::acpi_tables::MP_ENTRY_IO_INTERRUPT,
+            int_type: 0,
+            flags: 0, // PCI default
+            src_bus_id: pci_bus_id,
+            src_bus_irq: (2 << 2), // Slot 2, Pin A (0)
+            dst_ioapic_id: ioapic_id,
+            dst_ioapic_intin: 11,
+        }
+        .as_bytes(),
+    );
+
+    // Slot 3 (RNG) -> IRQ 10
+    mp_entries.extend_from_slice(
+        MpIoInterruptEntry {
+            r#type: crate::os::acpi_tables::MP_ENTRY_IO_INTERRUPT,
+            int_type: 0,
+            flags: 0,
+            src_bus_id: pci_bus_id,
+            src_bus_irq: (3 << 2), // Slot 3, Pin A
+            dst_ioapic_id: ioapic_id,
+            dst_ioapic_intin: 10,
+        }
+        .as_bytes(),
+    );
+
+    // Slot 4 (Block) -> IRQ 11
+    mp_entries.extend_from_slice(
+        MpIoInterruptEntry {
+            r#type: crate::os::acpi_tables::MP_ENTRY_IO_INTERRUPT,
+            int_type: 0,
+            flags: 0,
+            src_bus_id: pci_bus_id,
+            src_bus_irq: (4 << 2), // Slot 4, Pin A
+            dst_ioapic_id: ioapic_id,
+            dst_ioapic_intin: 11,
+        }
+        .as_bytes(),
+    );
+
+    let entry_count = (1 + 2 + 1 + 16 + 3) as u16;
+    let mut mp_header = MpConfigTableHeader::new(
+        (std::mem::size_of::<MpConfigTableHeader>() + mp_entries.len()) as u16,
+        entry_count,
+    );
+    mp_header.update_checksum(&mp_entries);
+
+    let mp_fp = MpFloatingPointer::new(mp_table_addr);
+
+    mem.write_slice(mp_fp.as_bytes(), GuestAddress(u64::from(mp_fp_addr)))
+        .map_err(|e| io::Error::other(format!("Failed to write MP FP: {e:?}")))?;
+    mem.write_slice(mp_header.as_bytes(), GuestAddress(u64::from(mp_table_addr)))
+        .map_err(|e| io::Error::other(format!("Failed to write MP Header: {e:?}")))?;
+    mem.write_slice(
+        &mp_entries,
+        GuestAddress(u64::from(mp_table_addr) + std::mem::size_of::<MpConfigTableHeader>() as u64),
+    )
+    .map_err(|e| io::Error::other(format!("Failed to write MP Entries: {e:?}")))?;
 
     Ok(())
 }

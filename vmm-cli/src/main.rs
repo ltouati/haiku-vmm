@@ -20,7 +20,7 @@ struct Args {
     /// Kernel command line parameters
     #[arg(
         long,
-        default_value = "console=serial earlyprintk=serial 8250.nr_uarts=0 i8042.nopnp i8042.noaux reboot=k panic=1 pci=conf1 keep_bootcon"
+        default_value = "console=ttyS0 earlyprintk=serial i8042.nopnp i8042.noaux reboot=k panic=1 pci=conf1 keep_bootcon"
     )]
     cmdline: String,
 
