@@ -35,13 +35,13 @@ mount /dev/vda /sysroot
 
 
 # Start a background diagnostic that dumps stacks every 30 seconds
-(
-  while true; do
-    sleep 30
-    echo "=== AUTO STACK DUMP (30s interval) ===" > /dev/console
-    echo t > /proc/sysrq-trigger
-  done
-) &
+#(
+#  while true; do
+#    sleep 30
+#    echo "=== AUTO STACK DUMP (30s interval) ===" > /dev/console
+#    echo t > /proc/sysrq-trigger
+#   done
+#) &
 
 echo ""
 echo "=== INITRD SHELL ==="

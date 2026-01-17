@@ -1,4 +1,4 @@
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum VmExit {
     Io {
         port: u16,
@@ -25,6 +25,12 @@ pub enum VmExit {
     },
     Interrupted,
     Halted,
+    Monitor {
+        npc: u64,
+    },
+    Mwait {
+        npc: u64,
+    },
     Shutdown,
     Unknown(u64),
 }
@@ -46,5 +52,9 @@ pub enum VmAction {
         mask: u64,
         next_rip: u64,
     },
+    WaitForInterrupt {
+        inst_len: u64,
+    },
     Shutdown,
+    Return(VmExit),
 }

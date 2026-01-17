@@ -441,6 +441,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "gdbstub"
+version = "0.7.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72742d2b395902caf8a5d520d0dd3334ba6d1138938429200e58d5174e275f3f"
+dependencies = [
+ "bitflags 2.10.0",
+ "cfg-if",
+ "log",
+ "managed",
+ "num-traits",
+ "paste",
+]
+
+[[package]]
+name = "gdbstub_arch"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22dde0e1b68787036ccedd0b1ff6f953527a0e807e571fbe898975203027278f"
+dependencies = [
+ "gdbstub",
+ "num-traits",
+]
+
+[[package]]
 name = "getrandom"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -596,6 +620,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5e5032e24019045c762d3c0f28f5b6b8bbf38563a65908389bf7978758920897"
 
 [[package]]
+name = "managed"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ca88d725a0a943b096803bd34e73a4437208b6077654cc4ecb2947a5f91618d"
+
+[[package]]
 name = "memchr"
 version = "2.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -627,6 +657,12 @@ name = "oorandom"
 version = "11.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
+
+[[package]]
+name = "paste"
+version = "1.0.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
 name = "pin-project-lite"
@@ -743,6 +779,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "99d9a13982dcf210057a8a78572b2217b667c3beacbf3a0d8b454f6f82837d38"
 dependencies = [
  "getrandom",
+]
+
+[[package]]
+name = "raw-cpuid"
+version = "11.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "498cd0dc59d73224351ee52a95fee0f1a617a2eae0e7d9d720cc622c73a54186"
+dependencies = [
+ "bitflags 2.10.0",
 ]
 
 [[package]]
@@ -988,12 +1033,12 @@ checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
 [[package]]
 name = "virtio-bindings"
 version = "0.2.6"
-source = "git+https://github.com/rust-vmm/vm-virtio#51a5a8bef3961efdd6208e248874702e84777b13"
+source = "git+https://github.com/rust-vmm/vm-virtio#6e3f8daae90a697182e610ca35985e2bc8379665"
 
 [[package]]
 name = "virtio-blk"
 version = "0.1.0"
-source = "git+https://github.com/rust-vmm/vm-virtio#51a5a8bef3961efdd6208e248874702e84777b13"
+source = "git+https://github.com/rust-vmm/vm-virtio#6e3f8daae90a697182e610ca35985e2bc8379665"
 dependencies = [
  "log",
  "virtio-bindings",
@@ -1006,7 +1051,7 @@ dependencies = [
 [[package]]
 name = "virtio-console"
 version = "0.1.0"
-source = "git+https://github.com/rust-vmm/vm-virtio#51a5a8bef3961efdd6208e248874702e84777b13"
+source = "git+https://github.com/rust-vmm/vm-virtio#6e3f8daae90a697182e610ca35985e2bc8379665"
 dependencies = [
  "virtio-bindings",
  "virtio-queue",
@@ -1016,7 +1061,7 @@ dependencies = [
 [[package]]
 name = "virtio-device"
 version = "0.1.0"
-source = "git+https://github.com/rust-vmm/vm-virtio#51a5a8bef3961efdd6208e248874702e84777b13"
+source = "git+https://github.com/rust-vmm/vm-virtio#6e3f8daae90a697182e610ca35985e2bc8379665"
 dependencies = [
  "log",
  "virtio-bindings",
@@ -1027,7 +1072,7 @@ dependencies = [
 [[package]]
 name = "virtio-queue"
 version = "0.17.0"
-source = "git+https://github.com/rust-vmm/vm-virtio#51a5a8bef3961efdd6208e248874702e84777b13"
+source = "git+https://github.com/rust-vmm/vm-virtio#6e3f8daae90a697182e610ca35985e2bc8379665"
 dependencies = [
  "libc 0.2.179",
  "log",
@@ -1077,11 +1122,14 @@ dependencies = [
  "byte-unit",
  "chrono",
  "futures",
+ "gdbstub",
+ "gdbstub_arch",
  "iced-x86",
  "libc 1.0.0-alpha.1",
  "linux-loader",
  "log",
  "rand",
+ "raw-cpuid",
  "serde",
  "signal-hook 0.4.1",
  "tempfile",

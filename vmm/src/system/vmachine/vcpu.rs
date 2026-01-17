@@ -1,5 +1,5 @@
 use crate::system::Machine;
-use crate::system::backend::HypervisorBackend;
+use crate::system::backend::{HypervisorBackend, NvmmCpuidEntry};
 use crate::system::nvmm::sys::{NVMM_X64_STATE_ALL, NVMM_X64_STATE_GPRS, NvmmX64State};
 use crate::system::vmachine::regs;
 use crate::system::vmachine::runner::VcpuRunner;
@@ -72,6 +72,65 @@ impl<'a, B: HypervisorBackend> Vcpu<'a, B> {
         }
     }
 
+    /// Configure VCPU from Host CPUID with refinements.
+    pub fn configure_from_host<F>(&mut self, mut refine: F) -> Result<()>
+    where
+        F: FnMut(&mut NvmmCpuidEntry),
+    {
+        let entries = self.machine.backend.get_host_cpuids()?;
+        if entries.is_empty() {
+            log::warn!("configure_from_host: No host CPUID entries found!");
+        } else {
+            debug!("configure_from_host: Found {} entries", entries.len());
+        }
+
+        for mut entry in entries {
+            // Workaround: NVMM doesn't support sub-leaf configuration.
+            // Leaves requiring sub-leaves cause infinite loops if passed incorrectly.
+            // 0xB: Intel Extended Topology
+            // 0x8000001d: AMD Cache Topology
+            if entry.leaf == 0xB || entry.leaf == 0x8000_001d {
+                self.configure_cpuid(entry.leaf, 0, 0, 0, 0, !0, !0, !0, !0)?;
+                continue;
+            }
+
+            // NVMM doesn't support sub-leaves in configuration currently.
+            // We skip them to avoid unpredictable behavior.
+            if entry.sub_leaf.is_some() {
+                continue;
+            }
+
+            // Apply refinement
+            refine(&mut entry);
+
+            // Debug Log important leaves
+            if entry.leaf == 0 || entry.leaf == 1 || entry.leaf == 0x80000000 {
+                debug!(
+                    "CPUID Leaf {:#x}: EAX={:#x} EBX={:#x} ECX={:#x} EDX={:#x}",
+                    entry.leaf, entry.eax, entry.ebx, entry.ecx, entry.edx
+                );
+            }
+
+            // Calculate Set/Del masks
+            // We want the resulting CPUID to match `entry` (after refinement).
+            // So Set = entry.val, Del = !entry.val.
+            // This forces bits to 1 if 1, and 0 if 0.
+            let set_eax = entry.eax;
+            let del_eax = !entry.eax;
+            let set_ebx = entry.ebx;
+            let del_ebx = !entry.ebx;
+            let set_ecx = entry.ecx;
+            let del_ecx = !entry.ecx;
+            let set_edx = entry.edx;
+            let del_edx = !entry.edx;
+
+            self.configure_cpuid(
+                entry.leaf, set_eax, set_ebx, set_ecx, set_edx, del_eax, del_ebx, del_ecx, del_edx,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Set CPU State.
     pub fn set_state(&mut self, state: &NvmmX64State, flags: u64) -> Result<()> {
         unsafe {
@@ -142,9 +201,9 @@ impl<'a, B: HypervisorBackend> Vcpu<'a, B> {
     }
 
     pub fn advance_rip(&mut self, len: u64) -> Result<()> {
-        let mut state = self.get_state(regs::STATE_GPRS)?;
+        let mut state = self.get_state(NVMM_X64_STATE_ALL)?;
         state.gprs[regs::GPR_RIP] += len;
-        self.set_state(&state, regs::STATE_GPRS)
+        self.set_state(&state, NVMM_X64_STATE_ALL)
     }
 }
 
@@ -219,6 +278,13 @@ impl<B: HypervisorBackend> VcpuInjector<B> {
     pub fn stop(&self) -> Result<()> {
         let tid = self.tid.load(Ordering::Relaxed);
         if tid != 0 {
+            // Avoid signaling ourselves if we are running on the VCPU thread
+            // (e.g. during on_pre_run)
+            let current_tid = unsafe { usize::try_from(libc::pthread_self()).unwrap() };
+            if current_tid == tid {
+                return Ok(());
+            }
+
             // Send SIGUSR1 to the VCPU thread
             unsafe {
                 libc::pthread_kill(tid as libc::pthread_t, libc::SIGUSR1);
@@ -266,6 +332,7 @@ impl<B: HypervisorBackend> VcpuInjector<B> {
 
         let rip = state.gprs[regs::GPR_RIP];
         let rbp = state.gprs[regs::GPR_RBP];
+        let rsp = state.gprs[regs::GPR_RSP];
         let cr3 = state.crs[2];
 
         let rflags = state.gprs[regs::GPR_RFLAGS];
@@ -281,6 +348,26 @@ impl<B: HypervisorBackend> VcpuInjector<B> {
         stack_ips.push(rip);
 
         let mut current_rbp_gva = rbp;
+        // Print Raw Stack (RSP)
+        // Helps finding RAs when RBP chain is broken (e.g. optimized spinlocks)
+        println!("\nRaw Stack Dump (RSP: {rsp:#x}, CR3: {cr3:#x}):");
+        for i in 0..32 {
+            let addr_gva = rsp.wrapping_add(i * 8);
+            if let Some(addr_gpa) = translate_gva(mem, cr3, addr_gva) {
+                if let Ok(val) = mem.read_obj::<u64>(GuestAddress(addr_gpa)) {
+                    if i % 4 == 0 {
+                        print!("\n{addr_gva:#018x}: ");
+                    }
+                    print!("{val:#018x} ");
+                } else {
+                    print!("?????????????????? ");
+                }
+            } else {
+                print!("UNMAPPED           ");
+            }
+        }
+        println!("\n");
+
         for _ in 0..20 {
             if current_rbp_gva == 0 || current_rbp_gva & 1 != 0 {
                 break;

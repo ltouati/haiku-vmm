@@ -4,6 +4,8 @@
 use log::debug;
 // use std::fmt;
 // use std::sync::{Arc, Mutex};
+use crate::devices::ioapic::Ioapic;
+use std::sync::{Arc, Mutex};
 use vm_device::bus::PioAddress;
 
 const PIC_MASTER_CMD: u16 = 0x20;
@@ -148,6 +150,7 @@ impl PicState {
 #[derive(Clone)]
 pub struct Pic {
     pics: [PicState; 2],
+    ioapic: Option<Arc<Mutex<Ioapic>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -158,13 +161,13 @@ pub enum PicSelect {
 
 impl Default for Pic {
     fn default() -> Self {
-        Self::new()
+        Self::new(None)
     }
 }
 
 impl Pic {
     #[must_use]
-    pub fn new() -> Self {
+    pub fn new(ioapic: Option<Arc<Mutex<Ioapic>>>) -> Self {
         let mut primary = PicState::new();
         primary.irq_base = 0x20; // Default Master Vector Base
         // Master ELCR Mask: IRQ 0, 1, 2, 8, 13 must be Edge (0).
@@ -193,10 +196,21 @@ impl Pic {
 
         Pic {
             pics: [primary, secondary],
+            ioapic,
         }
     }
 
+    #[allow(clippy::collapsible_if)]
     pub fn set_irq(&mut self, irq: u8, level: bool) {
+        // Forward to IOAPIC if present (Legacy IRQ 0-15 -> GSI 0-15)
+        if irq < 16 {
+            if let Some(ioapic) = &self.ioapic {
+                if let Ok(mut guard) = ioapic.lock() {
+                    guard.set_irq(irq as usize, level);
+                }
+            }
+        }
+
         let (pic_idx, local_irq) = if irq < 8 { (0, irq) } else { (1, irq - 8) };
 
         let pic = &mut self.pics[pic_idx];
@@ -458,7 +472,12 @@ impl Pic {
                     // Non-specific EOI
                     // Clear highest priority ISR bit
                     if let Some(irq) = pic.get_highest_isr() {
+                        eprintln!("PIC {select:?} EOI for IRQ {irq}");
+                        // self.clear_isr(irq, select); // This line was not in the original, but in the diff.
+                        // self.update_irq(); // This line was not in the original, but in the diff.
                         pic.isr &= !(1 << irq);
+                    } else {
+                        eprintln!("PIC {select:?} EOI Spurious (No ISR)");
                     }
                 }
                 0x60 => {
@@ -488,7 +507,10 @@ impl Pic {
             PicInitState::Icw2 => {
                 pic.irq_base = val & 0xF8;
                 pic.init_state = PicInitState::Icw3;
-                debug!("PIC {:?} Base update: {:#x}", select, pic.irq_base);
+                eprintln!(
+                    "PIC {:?} Base update: {:#x} (Raw val: {:#x})",
+                    select, pic.irq_base, val
+                );
             }
             PicInitState::Icw3 => {
                 // Cascade info - ignored for simplified model

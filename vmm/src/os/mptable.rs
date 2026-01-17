@@ -62,44 +62,37 @@ struct MpBusEntry {
 }
 unsafe impl ByteValued for MpBusEntry {}
 
-// // IO APIC Entry
-// #[repr(C, packed)]
-// #[derive(Debug, Clone, Copy, AsBytes, FromBytes, FromZeroes)]
-// struct MpIoApicEntry {
-//     type_: u8,      // 2
-//     ioapic_id: u8,
-//     ioapic_ver: u8,
-//     ioapic_flags: u8, // Bit 0: Enabled
-//     ioapic_addr: u32,
-// }
-// unsafe impl ByteValued for MpIoApicEntry {}
-//
-// // Interrupt Assignment Entry
-// #[repr(C, packed)]
-// #[derive(Debug, Clone, Copy, AsBytes, FromBytes, FromZeroes)]
-// struct MpIrqEntry {
-//     type_: u8,      // 3 (IO INT) or 4 (Local INT)
-//     irq_type: u8,   // 0: INT, 1: NMI, 2: SMI, 3: ExtINT
-//     po_el: u16,     // Polarity/Trigger
-//     source_bus_id: u8,
-//     source_bus_irq: u8,
-//     dest_ioapic_id: u8,
-//     dest_ioapic_intin: u8,
-// }
-// unsafe impl ByteValued for MpIrqEntry {}
+// IO APIC Entry
+#[repr(C, packed)]
+#[derive(Debug, Clone, Copy, AsBytes, FromBytes, FromZeroes)]
+struct MpIoApicEntry {
+    type_: u8, // 2
+    ioapic_id: u8,
+    ioapic_ver: u8,
+    ioapic_flags: u8, // Bit 0: Enabled
+    ioapic_addr: u32,
+}
+unsafe impl ByteValued for MpIoApicEntry {}
+
+// Interrupt Assignment Entry
+#[repr(C, packed)]
+#[derive(Debug, Clone, Copy, AsBytes, FromBytes, FromZeroes)]
+struct MpIrqEntry {
+    type_: u8,    // 3 (IO INT) or 4 (Local INT)
+    irq_type: u8, // 0: INT, 1: NMI, 2: SMI, 3: ExtINT
+    po_el: u16,   // Polarity/Trigger
+    source_bus_id: u8,
+    source_bus_irq: u8,
+    dest_ioapic_id: u8,
+    dest_ioapic_intin: u8,
+}
+unsafe impl ByteValued for MpIrqEntry {}
 
 fn compute_checksum<T: AsBytes>(data: &T, field_checksum: u8) -> u8 {
     let mut sum: u8 = 0;
     for b in data.as_bytes() {
         sum = sum.wrapping_add(*b);
     }
-    // Subtract valid checksum field itself if included?
-    // Usually checksum is calculated such that sum of all bytes + checksum = 0.
-    // So target = 0 - (sum of other bytes).
-    // Here we just sum all bytes.
-    // To make it valid: final_checksum = 0 - sum_without_checksum_field.
-    // But struct has checksum field.
-    // We assume field is 0 during sum.
     sum = sum.wrapping_sub(field_checksum);
     (0u8).wrapping_sub(sum)
 }
@@ -151,14 +144,88 @@ pub fn write_mp_table(mem: &GuestMemoryMmap, base_addr: u64, cpus: u8) -> anyhow
         config.entry_count += 1;
     }
 
-    // 3. Add Bus Entry (ISA)
-    let bus_entry = MpBusEntry {
+    // 3. Add Bus Entries
+    let pci_bus_id = 0;
+    let isa_bus_id = 1;
+
+    // Bus 0: PCI
+    let pci_bus_entry = MpBusEntry {
         type_: 1,
-        bus_id: 0,
+        bus_id: pci_bus_id,
+        bus_type: *b"PCI   ",
+    };
+    entries_data.extend_from_slice(pci_bus_entry.as_bytes());
+    config.entry_count += 1;
+
+    // Bus 1: ISA
+    let isa_bus_entry = MpBusEntry {
+        type_: 1,
+        bus_id: isa_bus_id,
         bus_type: *b"ISA   ",
     };
-    entries_data.extend_from_slice(bus_entry.as_bytes());
+    entries_data.extend_from_slice(isa_bus_entry.as_bytes());
     config.entry_count += 1;
+
+    // 4. Add IOAPIC Entry
+    let ioapic_id = 2; // ID 2 (cpus are 0, 1..)
+    let ioapic_entry = MpIoApicEntry {
+        type_: 2,
+        ioapic_id,
+        ioapic_ver: 0x11,
+        ioapic_flags: 1, // Enabled
+        ioapic_addr: 0xFEC0_0000,
+    };
+    entries_data.extend_from_slice(ioapic_entry.as_bytes());
+    config.entry_count += 1;
+
+    // 5. Add IRQ Entries
+
+    // A. Map ISA IRQs 0-15
+    for i in 0..16 {
+        let dst_irq = if i == 0 { 2 } else { i }; // IRQ 0 -> Pin 2 Override
+        let entry = MpIrqEntry {
+            type_: 3,    // IO INT
+            irq_type: 0, // INT
+            po_el: 0,    // Default (Edge/High for ISA)
+            source_bus_id: isa_bus_id,
+            source_bus_irq: i,
+            dest_ioapic_id: ioapic_id,
+            dest_ioapic_intin: dst_irq,
+        };
+        entries_data.extend_from_slice(entry.as_bytes());
+        config.entry_count += 1;
+    }
+
+    // B. Map PCI IRQs (Slots 1-31) to IOAPIC Pins 16-23
+    // We explicitly map generic "INT A" for slots 1-31.
+    // NVMM typically routes these simply. We'll rotate them across pins 16-19 or 16-23.
+    // VirtIO devices appeared at slots 2, 3, 4 with fixed IRQs in linux.rs.
+    // Slot 2: Console -> IRQ 5
+    // Slot 3: RNG -> IRQ 11
+    // Slot 4: Block -> IRQ 9
+    for slot in 1..32 {
+        // Encoding: (Device << 2) | (Pin - 1). Pin A=0.
+        let src_irq = slot << 2;
+
+        let dst_pin = match slot {
+            2 => 5,
+            3 => 11,
+            4 => 9,
+            _ => 10 + (slot % 4), // Fallback for others
+        };
+
+        let entry = MpIrqEntry {
+            type_: 3,    // IO INT
+            irq_type: 0, // INT
+            po_el: 0,    // Bus Default (Level/Low for PCI)
+            source_bus_id: pci_bus_id,
+            source_bus_irq: src_irq,
+            dest_ioapic_id: ioapic_id,
+            dest_ioapic_intin: dst_pin,
+        };
+        entries_data.extend_from_slice(entry.as_bytes());
+        config.entry_count += 1;
+    }
 
     // 4. Finalize Config Table
     config.length = (mem::size_of::<MpConfigTable>() + entries_data.len()) as u16;

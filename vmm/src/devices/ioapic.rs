@@ -82,6 +82,9 @@ pub struct Ioapic {
     ioapicid: u32,
     redirect_table: [RedirectionEntry; NUM_IOAPIC_PINS],
     irq_level: [bool; NUM_IOAPIC_PINS],
+    // Store pending interrupts (vector)
+    pending_level: [bool; NUM_IOAPIC_PINS],
+    pending_edge: Vec<u8>,
 }
 
 impl Ioapic {
@@ -97,12 +100,13 @@ impl Ioapic {
             ioapicid: 0,
             redirect_table,
             irq_level: [false; NUM_IOAPIC_PINS],
+            pending_level: [false; NUM_IOAPIC_PINS],
+            pending_edge: Vec::new(),
         }
     }
 }
 
-// For now, let's just stick to the Register Interface logic which is what matters for initialization.
-// The Guest will write to registers.
+// ... read_register / write_register implementation ...
 
 impl Ioapic {
     fn read_register(&self) -> u32 {
@@ -134,32 +138,6 @@ impl Ioapic {
     fn write_register(&mut self, val: u32) {
         let sel = u64::from(self.ioregsel);
         match sel {
-            // 0x00, 0x01, 0x02 are technically matching against u64 here because literal.
-            // But rust literals need explicit type? No, they infer.
-            // Reg IDs are u8 constants.
-            // So I should cast them too OR match original u8 for them?
-            // Simplest: match u64::from(reg)
-            // But constants are u8.
-            // Let's use if/else for special regs if match is tricky with mixed types.
-            // Or cast constants to u64 in match arms? "const X: u64 = IOAPIC_REG_ID as u64"? No.
-            // I'll stick to `match self.ioregsel` for u8 regs, and `default` for u64 ones?
-            // But IOEOIR_OFF is u64 (0x40). 0x40 fits in u8.
-            // I should make ALL constants u64 or u8. Offset is u64.
-            // IOREGSEL_OFF is u64.
-            // REG_ID is u8 (index inside window?). No, REG_ID IS the value of IOREGSEL.
-            // So `ioregsel` IS the index.
-            // So `ioregsel` should be treated as u64 (or u32) index.
-            // I'll cast `self.ioregsel` to u64 and cast constants in match if needed?
-            // Or just change constants to u64.
-            // IOAPIC_REG_ID is u8.
-            // I'll replace `match self.ioregsel` with `match u64::from(self.ioregsel)`
-            // and cast constants in arms: `id if id == IOAPIC_REG_ID as u64 => ...`? No.
-            // I'll just hardcode `0` `1` `2`?
-            // Or keep match on u8 and handle explicit large values in `_`?
-            // `IOEOIR_OFF` is 0x40. That fits in u8.
-            // So I can just cast `IOEOIR_OFF` to u8 in match?
-            // `IOEOIR_OFF as u8 => ...` (Not allowed in pattern).
-            // I will use `if` chain or cast `ioregsel` to u64.
             _ if sel == u64::from(IOAPIC_REG_ID) => self.ioapicid = val & 0x0F000000,
             _ if sel == u64::from(IOAPIC_REG_VERSION)
                 || sel == u64::from(IOAPIC_REG_ARBITRATION_ID) => {}
@@ -171,12 +149,28 @@ impl Ioapic {
                         let is_upper = (sel - IOWIN_OFF) % 2 == 1;
                         if is_upper {
                             self.redirect_table[index].upper = val;
+                            eprintln!(
+                                "IOAPIC: Write Pin {} Upper: {:#x} (DestID: {})",
+                                index,
+                                val,
+                                self.redirect_table[index].destination_id()
+                            );
                         } else {
                             // Preserve RO bits if needed, but mostly RW
                             let old = self.redirect_table[index].lower;
                             // Remote IRR is RO?
                             let remote_irr = old & (1 << 14);
                             self.redirect_table[index].lower = (val & !(1 << 14)) | remote_irr;
+
+                            eprintln!(
+                                "IOAPIC: Write Pin {} Lower: {:#x} (Vec: {}, Mask: {}, Trig: {}, Pol: {})",
+                                index,
+                                val,
+                                self.redirect_table[index].vector(),
+                                self.redirect_table[index].mask(),
+                                self.redirect_table[index].trigger_mode(),
+                                self.redirect_table[index].polarity()
+                            );
                         }
                     }
                 }
@@ -187,7 +181,7 @@ impl Ioapic {
     fn eoi(&mut self, vector: u8) {
         for entry in &mut self.redirect_table {
             if entry.vector() == vector && entry.trigger_mode() == 1 {
-                // Level
+                // Level: EOI clears Remote IRR
                 entry.set_remote_irr(false);
             }
         }
@@ -199,6 +193,7 @@ impl Default for Ioapic {
         Self::new()
     }
 }
+
 impl Ioapic {
     pub fn set_irq(&mut self, irq: usize, level: bool) {
         if irq >= NUM_IOAPIC_PINS {
@@ -217,46 +212,40 @@ impl Ioapic {
         // Edge Triggered
         if entry.trigger_mode() == 0 {
             if level && !old_level {
-                // Rising Edge -> Deliver
-                // In a real implementation this would trigger an MSI/Injection.
-                // For polling model, we rely on `get_pending_interrupts`.
+                // Rising Edge -> Store pending
+                self.pending_edge.push(entry.vector());
             }
         } else {
             // Level Triggered
             if level {
-                entry.set_remote_irr(true);
+                // Assert line
+                self.pending_level[irq] = true;
+            } else {
+                self.pending_level[irq] = false;
             }
         }
     }
 
     /// Returns a list of pending interrupt vectors to inject.
-    /// This is a simplified polling approach.
-    /// Real implementations inject immediately upon `set_irq`.
     pub fn get_pending_interrupts(&mut self) -> Vec<u8> {
-        let pending = Vec::new(); // Removed mut, as it is only returned empty for now.
-        for entry in &mut self.redirect_table {
-            if entry.mask() {
-                // continue; // Redundant continue at end of loop
+        let mut pending = std::mem::take(&mut self.pending_edge);
+
+        // Add pending level triggered interrupts
+        for (i, &is_asserted) in self.pending_level.iter().enumerate() {
+            if is_asserted {
+                let entry = &mut self.redirect_table[i];
+                if !entry.mask() && !entry.remote_irr() {
+                    // Level: Set Remote IRR (In Service) upon delivery decision
+                    log::debug!(
+                        "IOAPIC: Delivering level vector {}. Setting Remote IRR.",
+                        entry.vector()
+                    );
+                    entry.set_remote_irr(true);
+                    pending.push(entry.vector());
+                }
             }
-
-            // Logic:
-            // If Level Triggered and Line is High and RemoteIRR is Set (or not? wait),
-            // For Level: Write to RemoteIRR indicates "Asserted and waiting for EOI".
-            // KVM typically handles the periodic injection for active level interrupts.
-            // Here, if we return the vector, the VCPU injects it.
-            // But we shouldn't spam it if it's already "In Service" (RemoteIRR).
-            // Actually, RemoteIRR means "Accepted by CPU, waiting EOI".
-
-            // Simplified: If Edge & just triggered (handled in set_irq? No, we scan here).
-            // This architecture prefers "Push" (set_irq injects).
-            // But `linux.rs` uses "Pull" (get_external_interrupt).
-
-            // Let's implement Pull for now based on state.
-            // Ideally, we need to know if an edge *happened*.
-            // But since we lost the edge event between set_irq and now, we need to track pending.
-
-            // REVISIT: `set_irq` should probably queue pending interrupts if we use Pull.
         }
+
         pending
     }
 }

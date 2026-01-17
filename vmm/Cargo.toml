@@ -25,6 +25,9 @@ chrono = "0.4"
 zerocopy = { version = "0.7", features = ["derive"] }
 rand = "0.9"
 serde = { version = "1.0.228", features = ["derive"] }
+raw-cpuid = "11.0"
+gdbstub = "0.7"
+gdbstub_arch = "0.3"
 
 [dev-dependencies]
 tempfile = "3"

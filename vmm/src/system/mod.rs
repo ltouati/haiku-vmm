@@ -1,4 +1,5 @@
 pub mod backend;
+pub mod gdb;
 pub mod machine;
 pub mod nvmm;
 pub mod vmachine;

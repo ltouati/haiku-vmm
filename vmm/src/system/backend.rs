@@ -1,10 +1,11 @@
 use crate::system::nvmm::sys::{
-    NVMM_EXIT_HALTED, NVMM_EXIT_IO, NVMM_EXIT_MEMORY, NVMM_EXIT_RDMSR, NVMM_EXIT_SHUTDOWN,
-    NVMM_EXIT_WRMSR, NVMM_VCPU_CONF_CPUID, NVMM_VCPU_EVENT_INTR, NvmmCpuid, NvmmCpuidSet,
-    NvmmMachine, NvmmVcpu, NvmmVcpuConfCpuid, NvmmVcpuConfCpuidMask, NvmmVcpuConfCpuidUnion,
-    NvmmX64Event, NvmmX64EventUnion, NvmmX64State, nvmm_gpa_map, nvmm_hva_map,
-    nvmm_machine_destroy, nvmm_vcpu_configure, nvmm_vcpu_create, nvmm_vcpu_destroy, nvmm_vcpu_dump,
-    nvmm_vcpu_getstate, nvmm_vcpu_inject, nvmm_vcpu_run, nvmm_vcpu_setstate,
+    NVMM_EXIT_HALTED, NVMM_EXIT_IO, NVMM_EXIT_MEMORY, NVMM_EXIT_MONITOR, NVMM_EXIT_MWAIT,
+    NVMM_EXIT_RDMSR, NVMM_EXIT_SHUTDOWN, NVMM_EXIT_WRMSR, NVMM_VCPU_CONF_CPUID,
+    NVMM_VCPU_EVENT_INTR, NvmmCpuid, NvmmCpuidSet, NvmmMachine, NvmmVcpu, NvmmVcpuConfCpuid,
+    NvmmVcpuConfCpuidMask, NvmmVcpuConfCpuidUnion, NvmmX64Event, NvmmX64EventUnion, NvmmX64State,
+    nvmm_gpa_map, nvmm_hva_map, nvmm_machine_destroy, nvmm_vcpu_configure, nvmm_vcpu_create,
+    nvmm_vcpu_destroy, nvmm_vcpu_dump, nvmm_vcpu_getstate, nvmm_vcpu_inject, nvmm_vcpu_run,
+    nvmm_vcpu_setstate,
 };
 use crate::system::vmachine::regs;
 use crate::types::VmExit;
@@ -13,6 +14,17 @@ use iced_x86::{Decoder, DecoderOptions, OpKind, Register};
 use log::debug;
 use std::ffi::c_void;
 use std::io;
+
+// Helper struct for host CPUID
+#[derive(Debug, Clone)]
+pub struct NvmmCpuidEntry {
+    pub leaf: u32,
+    pub sub_leaf: Option<u32>,
+    pub eax: u32,
+    pub ebx: u32,
+    pub ecx: u32,
+    pub edx: u32,
+}
 
 /// Trait to abstract NVMM hypervisor calls.
 pub trait HypervisorBackend: Send + Sync {
@@ -126,6 +138,9 @@ pub trait HypervisorBackend: Send + Sync {
     /// # Safety
     /// Dereferences raw pointers.
     unsafe fn vcpu_dump(&self, mach: &mut Self::MachineHandle, vcpu: &mut Self::VcpuHandle);
+
+    /// Get Host CPUID entries supported/available.
+    fn get_host_cpuids(&self) -> Result<Vec<NvmmCpuidEntry>>;
 }
 
 /// Real NVMM backend implementation.
@@ -228,6 +243,24 @@ fn parse_nvmm_exit(
         }
         NVMM_EXIT_SHUTDOWN => VmExit::Shutdown,
         NVMM_EXIT_HALTED => VmExit::Halted,
+        NVMM_EXIT_MONITOR => {
+            if let Some(s) = state {
+                VmExit::Monitor {
+                    npc: s.gprs[regs::GPR_RIP],
+                }
+            } else {
+                VmExit::Unknown(NVMM_EXIT_MONITOR)
+            }
+        }
+        NVMM_EXIT_MWAIT => {
+            if let Some(s) = state {
+                VmExit::Mwait {
+                    npc: s.gprs[regs::GPR_RIP],
+                }
+            } else {
+                VmExit::Unknown(NVMM_EXIT_MWAIT)
+            }
+        }
         0xffff_ffff_ffff_ffff => {
             let hw = unsafe { exit.u.inv.hwcode };
             debug!("NVMM_EXIT_INVALID: hwcode={hw:#x}");
@@ -416,11 +449,118 @@ impl HypervisorBackend for NvmmBackend {
             u: NvmmX64EventUnion { pad: [0; 16] },
         };
         unsafe { *event_ptr = event };
-        unsafe { nvmm_vcpu_inject(&raw mut *mach.0, &raw mut *vcpu.0) }
+        let ret = unsafe { nvmm_vcpu_inject(&raw mut *mach.0, &raw mut *vcpu.0) };
+        if ret != 0 {
+            eprintln!("VMM: nvmm_vcpu_inject failed: {ret}");
+        }
+        ret
     }
 
     unsafe fn vcpu_dump(&self, mach: &mut Self::MachineHandle, vcpu: &mut Self::VcpuHandle) {
         unsafe { nvmm_vcpu_dump(&raw mut *mach.0, &raw mut *vcpu.0) }
+    }
+
+    fn get_host_cpuids(&self) -> Result<Vec<NvmmCpuidEntry>> {
+        let mut entries = Vec::new();
+
+        // Standard Leaves
+        // Get max basic leaf
+        let max_basic = raw_cpuid::native_cpuid::cpuid_count(0, 0).eax;
+
+        for i in 0..=max_basic {
+            let res = raw_cpuid::native_cpuid::cpuid_count(i, 0);
+
+            // Skip all-zero entries (unless it's leaf 0, which shouldn't be zero anyway)
+            if i != 0 && res.eax == 0 && res.ebx == 0 && res.ecx == 0 && res.edx == 0 {
+                continue;
+            }
+
+            entries.push(NvmmCpuidEntry {
+                leaf: i,
+                sub_leaf: None, // We treat index 0 as main, potentially add sub-leaves if significant
+                eax: res.eax,
+                ebx: res.ebx,
+                ecx: res.ecx,
+                edx: res.edx,
+            });
+
+            // Handle specific leaves with sub-leaves
+            if i == 4
+                || i == 7
+                || i == 0xb
+                || i == 0xd
+                || i == 0xf
+                || i == 0x10
+                || i == 0x14
+                || i == 0x18
+                || i == 0x1f
+            {
+                // 4: Cache Params (deterministic)
+                // 7: Extended Features
+                // b: Topology
+                // d: XSAVE
+                // f: L3 Cache QoS
+                // 10: RDT
+                // 14: Processor Trace
+                // 18: Address Translation
+                // 1f: V2 Topology
+
+                // We should iterate subleaves until invalid?
+                // Loop 1..N
+                for sub in 1..64 {
+                    // Arbitrary limit
+                    let sub_res = raw_cpuid::native_cpuid::cpuid_count(i, sub);
+                    // Check validity condition (differ per leaf)
+                    // For leaf 4, type=0 means invalid
+                    if i == 4 && sub_res.eax.trailing_zeros() >= 5 {
+                        break;
+                    }
+                    if i == 7
+                        && sub > 0
+                        && sub_res.eax == 0
+                        && sub_res.ebx == 0
+                        && sub_res.ecx == 0
+                        && sub_res.edx == 0
+                    {
+                        break;
+                    }
+                    // For others, all-zero is usually a good stop indicator or matching leaf 0
+
+                    entries.push(NvmmCpuidEntry {
+                        leaf: i,
+                        sub_leaf: Some(sub),
+                        eax: sub_res.eax,
+                        ebx: sub_res.ebx,
+                        ecx: sub_res.ecx,
+                        edx: sub_res.edx,
+                    });
+                }
+            }
+        }
+
+        // Extended Leaves
+        let max_ext = raw_cpuid::native_cpuid::cpuid_count(0x80000000, 0).eax;
+        if max_ext >= 0x80000000 {
+            for i in 0x80000000..=max_ext {
+                let res = raw_cpuid::native_cpuid::cpuid_count(i, 0);
+
+                // Skip all-zero entries
+                if res.eax == 0 && res.ebx == 0 && res.ecx == 0 && res.edx == 0 {
+                    continue;
+                }
+
+                entries.push(NvmmCpuidEntry {
+                    leaf: i,
+                    sub_leaf: None,
+                    eax: res.eax,
+                    ebx: res.ebx,
+                    ecx: res.ecx,
+                    edx: res.edx,
+                });
+            }
+        }
+
+        Ok(entries)
     }
 }
 
@@ -572,4 +712,7 @@ impl HypervisorBackend for MockBackend {
         0
     }
     unsafe fn vcpu_dump(&self, _mach: &mut Self::MachineHandle, _vcpu: &mut Self::VcpuHandle) {}
+    fn get_host_cpuids(&self) -> Result<Vec<NvmmCpuidEntry>> {
+        Ok(vec![])
+    }
 }

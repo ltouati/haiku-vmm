@@ -150,10 +150,10 @@ impl IsaBridge {
         // 0x61 (PIRQB) -> 0x0B (IRQ 11)
         // 0x62 (PIRQC) -> 0x0A (IRQ 10)
         // 0x63 (PIRQD) -> 0x0B (IRQ 11)
-        config[0x60] = 0x0A;
-        config[0x61] = 0x0B;
-        config[0x62] = 0x0A;
-        config[0x63] = 0x0B;
+        config[0x60] = 0x0A; // PIRQ A -> IRQ 10
+        config[0x61] = 0x05; // PIRQ B -> IRQ 5  (Console)
+        config[0x62] = 0x0A; // PIRQ C -> IRQ 10 (RNG)
+        config[0x63] = 0x09; // PIRQ D -> IRQ 9  (Block)
 
         Self { config }
     }

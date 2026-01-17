@@ -39,6 +39,32 @@ struct Args {
     /// Enable Debug TUI
     #[arg(long)]
     debug: bool,
+
+    /// Enable GDB Stub on specified port
+    #[arg(long)]
+    gdb_port: Option<u16>,
+
+    /// Wait for GDB connection before starting VCPU
+    #[arg(long)]
+    wait_for_gdb: bool,
+}
+
+struct TuiLogger {
+    tx: mpsc::Sender<UiEvent>,
+}
+
+impl log::Log for TuiLogger {
+    fn enabled(&self, _metadata: &log::Metadata) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) {
+            let _ = self.tx.send(UiEvent::Log(format!("{}", record.args())));
+        }
+    }
+
+    fn flush(&self) {}
 }
 
 struct ConsoleWriter {
@@ -48,46 +74,27 @@ struct ConsoleWriter {
 
 impl Write for ConsoleWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let s = String::from_utf8_lossy(buf);
-
-        for c in s.chars() {
-            if c == '\n' {
-                let line = std::mem::take(&mut self.local_buffer);
-                // Ignore send errors (if UI thread died, we just drop logs)
-                let _ = self.tx.send(UiEvent::Log(line));
-            } else if c == '\r' {
-                // Ignore carriage return to avoid overwriting line in TUI
-            } else if c == '\t' {
-                self.local_buffer.push(' '); // Replace tab with space for alignment
+        for &b in buf {
+            if b == b'\n' {
+                let _ = self.tx.send(UiEvent::Log(self.local_buffer.clone()));
+                self.local_buffer.clear();
             } else {
-                self.local_buffer.push(c);
+                self.local_buffer.push(b as char);
             }
         }
         Ok(buf.len())
     }
+
     fn flush(&mut self) -> std::io::Result<()> {
+        if !self.local_buffer.is_empty() {
+            let _ = self.tx.send(UiEvent::Log(self.local_buffer.clone()));
+            self.local_buffer.clear();
+        }
         Ok(())
     }
 }
-struct TuiLogger {
-    tx: mpsc::Sender<UiEvent>,
-}
 
-impl log::Log for TuiLogger {
-    fn enabled(&self, metadata: &log::Metadata) -> bool {
-        metadata.level() <= log::Level::Debug
-    }
-
-    fn log(&self, record: &log::Record) {
-        if self.enabled(record.metadata()) {
-            let msg = format!("[{}] {}", record.level(), record.args());
-            let _ = self.tx.send(UiEvent::Log(msg));
-        }
-    }
-
-    fn flush(&self) {}
-}
-
+#[allow(clippy::too_many_lines)]
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
@@ -131,6 +138,16 @@ fn main() -> anyhow::Result<()> {
     });
 
     println!("SIGHUP handler registered. PID: {}", std::process::id());
+
+    // Setup GDB Connection
+    // Setup GDB Listener
+    let gdb_listener = if let Some(port) = args.gdb_port {
+        let listener = std::net::TcpListener::bind(format!("0.0.0.0:{port}"))?;
+        println!("GDB Stub listening on port {port}");
+        Some(listener)
+    } else {
+        None
+    };
 
     // START THE GUEST
     if args.debug {
@@ -203,6 +220,8 @@ fn main() -> anyhow::Result<()> {
             Some(stats_cb),
             Some(console_writer),
             Some(rx_input),
+            gdb_listener,
+            args.wait_for_gdb,
         ) {
             // Can't log easily if we don't have tx here readily available (moved into writers)
             // But guest.run failing is fatal anyway.
@@ -210,7 +229,15 @@ fn main() -> anyhow::Result<()> {
         }
     } else {
         println!("VMM-CLI: Calling guest.run()...");
-        if let Err(e) = guest.run(&mut vcpu, &guest_mem, None, None, None) {
+        if let Err(e) = guest.run(
+            &mut vcpu,
+            &guest_mem,
+            None,
+            None,
+            None,
+            gdb_listener,
+            args.wait_for_gdb,
+        ) {
             error!("Guest exited with error: {e}");
         }
     }

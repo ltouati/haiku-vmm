@@ -35,7 +35,7 @@ pub struct Channel {
 impl Channel {
     fn new() -> Self {
         Self {
-            count: 0, // Default 0x10000 effectively
+            count: 0x10000, // Default to 65536 (18.2 Hz)
             latched_count: 0,
             count_latched: 0,
             status_latched: false,
