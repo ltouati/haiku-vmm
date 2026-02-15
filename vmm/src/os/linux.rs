@@ -16,7 +16,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -637,13 +637,14 @@ impl Linux64Guest {
             0,              // Don't override EDX
         )?;
 
-        // Initialize PICs (Moved up for Serial Dependency)
-        let interrupt_evt = Arc::new((Mutex::new(false), Condvar::new()));
+        // Initialize IRQ Chips (Kernel-backed)
+        let mach_ptr = &raw mut vcpu.machine.raw;
         let ioapic = Arc::new(Mutex::new(crate::devices::ioapic::Ioapic::new(
-            interrupt_evt.clone(),
+            mach_ptr,
+            vcpu.machine.backend.clone(),
         )));
         ioapic.lock().expect("Poisoned").set_id(2); // Match MP Table ID
-        let pic = Arc::new(Mutex::new(Pic::new(Some(ioapic.clone()))));
+        let pic = Arc::new(Mutex::new(Pic::new(mach_ptr, vcpu.machine.backend.clone())));
 
         // Initialize Devices (Thread-Safe)
         let pit = Arc::new(Mutex::new(Pit::new()));
@@ -661,7 +662,12 @@ impl Linux64Guest {
         let mem_below_4g = 512 * 1024 * 1024; // 512 MB
         let mem_above_4g = 0;
         let cmos = Arc::new(Mutex::new(Cmos::new(mem_below_4g, mem_above_4g)));
-        let lapic = Arc::new(Mutex::new(Lapic::new(Some(ioapic.clone()))));
+        let lapic = Arc::new(Mutex::new(Lapic::new(
+            mach_ptr,
+            &raw mut vcpu.raw,
+            vcpu.machine.backend.clone(),
+            Some(ioapic.clone()),
+        )));
 
         let debug_port = Arc::new(Mutex::new(DebugPort));
         let reset_evt = Arc::new(AtomicBool::new(false));

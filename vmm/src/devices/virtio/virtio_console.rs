@@ -28,10 +28,10 @@ pub struct VirtioConsoleConfig {
 }
 
 /// Shared state for Console device.
-struct SharedState {
+struct SharedState<B: HypervisorBackend> {
     config: VirtioConfig<Queue>,
     guest_mem: Option<GuestMemoryMmap>,
-    pic: Option<Arc<Mutex<Pic>>>,
+    pic: Option<Arc<Mutex<Pic<B>>>>,
     irq_line: u8,
     level_trigger: bool,
     rx_buffer: VecDeque<u8>,
@@ -40,7 +40,7 @@ struct SharedState {
 
 /// `VirtIO` Console Device with synchronous TX.
 pub struct ConsoleDevice<B: HypervisorBackend> {
-    state: Arc<Mutex<SharedState>>,
+    state: Arc<Mutex<SharedState<B>>>,
     injector: Option<VcpuInjector<B>>,
 }
 
@@ -95,7 +95,7 @@ impl<B: HypervisorBackend> ConsoleDevice<B> {
         self.state.lock().expect("Poisoned lock").guest_mem = Some(mem);
     }
 
-    pub fn set_injector(&mut self, injector: VcpuInjector<B>, pic: Arc<Mutex<Pic>>, line: u8) {
+    pub fn set_injector(&mut self, injector: VcpuInjector<B>, pic: Arc<Mutex<Pic<B>>>, line: u8) {
         self.injector = Some(injector);
         let mut state = self.state.lock().expect("Poisoned lock");
         state.pic = Some(pic);
@@ -124,7 +124,7 @@ impl<B: HypervisorBackend> ConsoleDevice<B> {
     }
 
     /// Process RX queue synchronously.
-    fn process_rx_inner(state: &mut SharedState, mem: &GuestMemoryMmap) -> bool {
+    fn process_rx_inner(state: &mut SharedState<B>, mem: &GuestMemoryMmap) -> bool {
         let queue = match state.config.queues.first_mut() {
             Some(q) => q,
             None => return false,

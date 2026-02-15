@@ -1,4 +1,5 @@
 use crate::devices::pic::Pic;
+use crate::system::backend::HypervisorBackend;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 use vm_device::MutDevicePio;
@@ -17,12 +18,12 @@ impl Trigger for NoOpTrigger {
 }
 
 /// Trigger that signals a PIC IRQ.
-struct PicTrigger {
-    pic: Arc<Mutex<Pic>>,
+struct PicTrigger<B: HypervisorBackend> {
+    pic: Arc<Mutex<Pic<B>>>,
     irq: u8,
 }
 
-impl Trigger for PicTrigger {
+impl<B: HypervisorBackend> Trigger for PicTrigger<B> {
     type E = io::Error;
     fn trigger(&self) -> Result<(), Self::E> {
         let mut p = self
@@ -37,16 +38,16 @@ impl Trigger for PicTrigger {
 }
 
 /// Trigger that wraps either a `NoOp` or a PIC IRQ.
-struct SerialTrigger {
-    inner: TriggerType,
+struct SerialTrigger<B: HypervisorBackend> {
+    inner: TriggerType<B>,
 }
 
-enum TriggerType {
+enum TriggerType<B: HypervisorBackend> {
     NoOp(NoOpTrigger),
-    Pic(PicTrigger),
+    Pic(PicTrigger<B>),
 }
 
-impl Trigger for SerialTrigger {
+impl<B: HypervisorBackend> Trigger for SerialTrigger<B> {
     type E = io::Error;
     fn trigger(&self) -> Result<(), Self::E> {
         match &self.inner {
@@ -57,14 +58,14 @@ impl Trigger for SerialTrigger {
 }
 
 /// Serial Console Wrapper using vm-superio.
-pub struct SerialConsole {
-    device: Serial<SerialTrigger, NoEvents, Box<dyn Write + Send>>,
+pub struct SerialConsole<B: HypervisorBackend> {
+    device: Serial<SerialTrigger<B>, NoEvents, Box<dyn Write + Send>>,
 }
 
-impl SerialConsole {
+impl<B: HypervisorBackend> SerialConsole<B> {
     /// Create a new `SerialConsole` instance.
     #[must_use]
-    pub fn new(pic: Option<Arc<Mutex<Pic>>>, output: Option<Box<dyn Write + Send>>) -> Self {
+    pub fn new(pic: Option<Arc<Mutex<Pic<B>>>>, output: Option<Box<dyn Write + Send>>) -> Self {
         // Output to stdout or provided writer
         let out: Box<dyn Write + Send> = output.unwrap_or_else(|| Box::new(io::stdout()));
 
@@ -90,7 +91,7 @@ impl SerialConsole {
     }
 }
 
-impl MutDevicePio for SerialConsole {
+impl<B: HypervisorBackend> MutDevicePio for SerialConsole<B> {
     fn pio_read(&mut self, _base: PioAddress, offset: PioAddressOffset, data: &mut [u8]) {
         if data.len() != 1 {
             return;
@@ -131,11 +132,12 @@ impl MutDevicePio for SerialConsole {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::system::backend::MockBackend;
 
     #[test]
     fn test_serial_creation() {
         // SerialConsole ignores Pic in Polled mode
-        let mut serial = SerialConsole::new(None, None);
+        let mut serial = SerialConsole::<MockBackend>::new(None, None);
 
         // Basic read test (LSR)
         let mut data = [0u8; 1];

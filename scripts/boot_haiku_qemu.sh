@@ -147,7 +147,7 @@ tmux new-session -d -s "$SESSION" -n "Haiku-VMM" "
         $QEMU_ACCEL_ARGS \
         $QEMU_CPU_ARGS \
         -m 4G \
-        -smp 1 \
+        -smp 4 \
         -drive file='$BOOT_RAW',format=raw,index=0,media=disk,if=virtio \
         -netdev user,id=net0,hostfwd=tcp::10022-:22 \
         -device virtio-net-pci,netdev=net0 \

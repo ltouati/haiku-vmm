@@ -150,6 +150,88 @@ pub trait HypervisorBackend: Send + Sync {
         mach: &mut Self::MachineHandle,
         vcpu: &mut Self::VcpuHandle,
     ) -> Result<()>;
+
+    /// Read vLAPIC register.
+    ///
+    /// # Safety
+    ///
+    /// Dereferences raw pointers.
+    unsafe fn vlapic_read(
+        &self,
+        mach: &mut Self::MachineHandle,
+        vcpu: &mut Self::VcpuHandle,
+        reg: u64,
+    ) -> Result<u64>;
+
+    /// Write vLAPIC register.
+    ///
+    /// # Safety
+    ///
+    /// Dereferences raw pointers.
+    unsafe fn vlapic_write(
+        &self,
+        mach: &mut Self::MachineHandle,
+        vcpu: &mut Self::VcpuHandle,
+        reg: u64,
+        val: u64,
+    ) -> Result<()>;
+
+    /// Read vIOAPIC register.
+    ///
+    /// # Safety
+    ///
+    /// Dereferences raw pointers.
+    unsafe fn vioapic_read(&self, mach: &mut Self::MachineHandle, reg: u32) -> Result<u64>;
+
+    /// Write vIOAPIC register.
+    ///
+    /// # Safety
+    ///
+    /// Dereferences raw pointers.
+    unsafe fn vioapic_write(
+        &self,
+        mach: &mut Self::MachineHandle,
+        reg: u32,
+        val: u64,
+    ) -> Result<()>;
+
+    /// Read vPIC register.
+    ///
+    /// # Safety
+    ///
+    /// Dereferences raw pointers.
+    unsafe fn vpic_read(&self, mach: &mut Self::MachineHandle, port: u32) -> Result<u8>;
+
+    /// Write vPIC register.
+    ///
+    /// # Safety
+    ///
+    /// Dereferences raw pointers.
+    unsafe fn vpic_write(&self, mach: &mut Self::MachineHandle, port: u32, val: u8) -> Result<()>;
+
+    /// Set IOAPIC IRQ line level.
+    ///
+    /// # Safety
+    ///
+    /// Dereferences raw pointers.
+    unsafe fn vioapic_set_irq(
+        &self,
+        mach: &mut Self::MachineHandle,
+        irq: i32,
+        level: bool,
+    ) -> Result<()>;
+
+    /// Set PIC IRQ line level.
+    ///
+    /// # Safety
+    ///
+    /// Dereferences raw pointers.
+    unsafe fn vpic_set_irq(
+        &self,
+        mach: &mut Self::MachineHandle,
+        irq: i32,
+        level: bool,
+    ) -> Result<()>;
 }
 
 /// Real NVMM backend implementation.
@@ -601,6 +683,115 @@ impl HypervisorBackend for NvmmBackend {
             Err(anyhow::anyhow!("Failed to request interrupt window"))
         }
     }
+
+    unsafe fn vlapic_read(
+        &self,
+        mach: &mut Self::MachineHandle,
+        vcpu: &mut Self::VcpuHandle,
+        reg: u64,
+    ) -> Result<u64> {
+        use crate::system::nvmm::sys::nvmm_vlapic_read;
+        let mut val = 0;
+        let ret = unsafe { nvmm_vlapic_read(&raw mut *mach.0, &raw mut *vcpu.0, reg, &raw mut val) };
+        if ret == 0 {
+            Ok(val)
+        } else {
+            Err(io::Error::last_os_error().into())
+        }
+    }
+
+    unsafe fn vlapic_write(
+        &self,
+        mach: &mut Self::MachineHandle,
+        vcpu: &mut Self::VcpuHandle,
+        reg: u64,
+        val: u64,
+    ) -> Result<()> {
+        use crate::system::nvmm::sys::nvmm_vlapic_write;
+        let ret = unsafe { nvmm_vlapic_write(&raw mut *mach.0, &raw mut *vcpu.0, reg, val) };
+        if ret == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error().into())
+        }
+    }
+
+    unsafe fn vioapic_read(&self, mach: &mut Self::MachineHandle, reg: u32) -> Result<u64> {
+        use crate::system::nvmm::sys::nvmm_vioapic_read;
+        let mut val = 0;
+        let ret = unsafe { nvmm_vioapic_read(&raw mut *mach.0, reg, &raw mut val) };
+        if ret == 0 {
+            Ok(val)
+        } else {
+            Err(io::Error::last_os_error().into())
+        }
+    }
+
+    unsafe fn vioapic_write(
+        &self,
+        mach: &mut Self::MachineHandle,
+        reg: u32,
+        val: u64,
+    ) -> Result<()> {
+        use crate::system::nvmm::sys::nvmm_vioapic_write;
+        let ret = unsafe { nvmm_vioapic_write(&raw mut *mach.0, reg, val) };
+        if ret == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error().into())
+        }
+    }
+
+    unsafe fn vpic_read(&self, mach: &mut Self::MachineHandle, port: u32) -> Result<u8> {
+        use crate::system::nvmm::sys::nvmm_vpic_read;
+        let mut val = 0;
+        let ret = unsafe { nvmm_vpic_read(&raw mut *mach.0, port, &raw mut val) };
+        if ret == 0 {
+            Ok(val)
+        } else {
+            Err(io::Error::last_os_error().into())
+        }
+    }
+
+    unsafe fn vpic_write(&self, mach: &mut Self::MachineHandle, port: u32, val: u8) -> Result<()> {
+        use crate::system::nvmm::sys::nvmm_vpic_write;
+        let ret = unsafe { nvmm_vpic_write(&raw mut *mach.0, port, val) };
+        if ret == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error().into())
+        }
+    }
+
+    unsafe fn vioapic_set_irq(
+        &self,
+        mach: &mut Self::MachineHandle,
+        irq: i32,
+        level: bool,
+    ) -> Result<()> {
+        use crate::system::nvmm::sys::nvmm_vioapic_set_irq;
+        let ret = unsafe { nvmm_vioapic_set_irq(&raw mut *mach.0, irq, level) };
+        if ret == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error().into())
+        }
+    }
+
+    unsafe fn vpic_set_irq(
+        &self,
+        mach: &mut Self::MachineHandle,
+        irq: i32,
+        level: bool,
+    ) -> Result<()> {
+        use crate::system::nvmm::sys::nvmm_vpic_set_irq;
+        let ret = unsafe { nvmm_vpic_set_irq(&raw mut *mach.0, irq, level) };
+        if ret == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error().into())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -759,6 +950,69 @@ impl HypervisorBackend for MockBackend {
         &self,
         _mach: &mut Self::MachineHandle,
         _vcpu: &mut Self::VcpuHandle,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    unsafe fn vlapic_read(
+        &self,
+        _mach: &mut Self::MachineHandle,
+        _vcpu: &mut Self::VcpuHandle,
+        _reg: u64,
+    ) -> Result<u64> {
+        Ok(0)
+    }
+
+    unsafe fn vlapic_write(
+        &self,
+        _mach: &mut Self::MachineHandle,
+        _vcpu: &mut Self::VcpuHandle,
+        _reg: u64,
+        _val: u64,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    unsafe fn vioapic_read(&self, _mach: &mut Self::MachineHandle, _reg: u32) -> Result<u64> {
+        Ok(0)
+    }
+
+    unsafe fn vioapic_write(
+        &self,
+        _mach: &mut Self::MachineHandle,
+        _reg: u32,
+        _val: u64,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    unsafe fn vpic_read(&self, _mach: &mut Self::MachineHandle, _port: u32) -> Result<u8> {
+        Ok(0)
+    }
+
+    unsafe fn vpic_write(
+        &self,
+        _mach: &mut Self::MachineHandle,
+        _port: u32,
+        _val: u8,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    unsafe fn vioapic_set_irq(
+        &self,
+        _mach: &mut Self::MachineHandle,
+        _irq: i32,
+        _level: bool,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    unsafe fn vpic_set_irq(
+        &self,
+        _mach: &mut Self::MachineHandle,
+        _irq: i32,
+        _level: bool,
     ) -> Result<()> {
         Ok(())
     }

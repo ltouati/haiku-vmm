@@ -419,6 +419,24 @@ unsafe extern "C" {
     pub fn nvmm_vcpu_inject(mach: *mut NvmmMachine, vcpu: *mut NvmmVcpu) -> c_int;
     pub fn nvmm_vcpu_intwin(mach: *mut NvmmMachine, vcpu: *mut NvmmVcpu, flags: u32) -> c_int;
     pub fn nvmm_vcpu_dump(mach: *mut NvmmMachine, vcpu: *mut NvmmVcpu);
+    pub fn nvmm_vlapic_read(
+        mach: *mut NvmmMachine,
+        vcpu: *mut NvmmVcpu,
+        reg: u64,
+        val: *mut u64,
+    ) -> c_int;
+    pub fn nvmm_vlapic_write(
+        mach: *mut NvmmMachine,
+        vcpu: *mut NvmmVcpu,
+        reg: u64,
+        val: u64,
+    ) -> c_int;
+    pub fn nvmm_vioapic_read(mach: *mut NvmmMachine, reg: u32, val: *mut u64) -> c_int;
+    pub fn nvmm_vioapic_write(mach: *mut NvmmMachine, reg: u32, val: u64) -> c_int;
+    pub fn nvmm_vpic_read(mach: *mut NvmmMachine, port: u32, val: *mut u8) -> c_int;
+    pub fn nvmm_vpic_write(mach: *mut NvmmMachine, port: u32, val: u8) -> c_int;
+    pub fn nvmm_vioapic_set_irq(mach: *mut NvmmMachine, irq: c_int, level: bool) -> c_int;
+    pub fn nvmm_vpic_set_irq(mach: *mut NvmmMachine, irq: c_int, level: bool) -> c_int;
 }
 
 #[cfg(not(any(target_os = "netbsd", target_os = "haiku")))]
@@ -503,3 +521,45 @@ pub unsafe fn nvmm_vcpu_intwin(
 }
 #[cfg(not(any(target_os = "netbsd", target_os = "haiku")))]
 pub unsafe fn nvmm_vcpu_dump(_mach: *mut NvmmMachine, _vcpu: *mut NvmmVcpu) {}
+#[cfg(not(any(target_os = "netbsd", target_os = "haiku")))]
+pub unsafe fn nvmm_vlapic_read(
+    _mach: *mut NvmmMachine,
+    _vcpu: *mut NvmmVcpu,
+    _reg: u64,
+    _val: *mut u64,
+) -> c_int {
+    -1
+}
+#[cfg(not(any(target_os = "netbsd", target_os = "haiku")))]
+pub unsafe fn nvmm_vlapic_write(
+    _mach: *mut NvmmMachine,
+    _vcpu: *mut NvmmVcpu,
+    _reg: u64,
+    _val: u64,
+) -> c_int {
+    -1
+}
+#[cfg(not(any(target_os = "netbsd", target_os = "haiku")))]
+pub unsafe fn nvmm_vioapic_read(_mach: *mut NvmmMachine, _reg: u32, _val: *mut u64) -> c_int {
+    -1
+}
+#[cfg(not(any(target_os = "netbsd", target_os = "haiku")))]
+pub unsafe fn nvmm_vioapic_write(_mach: *mut NvmmMachine, _reg: u32, _val: u64) -> c_int {
+    -1
+}
+#[cfg(not(any(target_os = "netbsd", target_os = "haiku")))]
+pub unsafe fn nvmm_vpic_read(_mach: *mut NvmmMachine, _port: u32, _val: *mut u8) -> c_int {
+    -1
+}
+#[cfg(not(any(target_os = "netbsd", target_os = "haiku")))]
+pub unsafe fn nvmm_vpic_write(_mach: *mut NvmmMachine, _port: u32, _val: u8) -> c_int {
+    -1
+}
+#[cfg(not(any(target_os = "netbsd", target_os = "haiku")))]
+pub unsafe fn nvmm_vioapic_set_irq(_mach: *mut NvmmMachine, _irq: c_int, _level: bool) -> c_int {
+    -1
+}
+#[cfg(not(any(target_os = "netbsd", target_os = "haiku")))]
+pub unsafe fn nvmm_vpic_set_irq(_mach: *mut NvmmMachine, _irq: c_int, _level: bool) -> c_int {
+    -1
+}

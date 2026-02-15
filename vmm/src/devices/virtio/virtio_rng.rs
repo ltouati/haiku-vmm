@@ -17,17 +17,17 @@ use rand::{RngCore, SeedableRng};
 const CHUNK_SIZE: usize = 64;
 
 /// Shared state for RNG device.
-struct SharedState {
+struct SharedState<B: HypervisorBackend> {
     config: VirtioConfig<Queue>,
     guest_mem: Option<GuestMemoryMmap>,
-    pic: Option<Arc<Mutex<Pic>>>,
+    pic: Option<Arc<Mutex<Pic<B>>>>,
     irq_line: u8,
     level_trigger: bool,
 }
 
 /// `VirtIO` RNG Device with synchronous execution.
 pub struct RngDevice<B: HypervisorBackend> {
-    state: Arc<Mutex<SharedState>>,
+    state: Arc<Mutex<SharedState<B>>>,
     injector: Option<VcpuInjector<B>>,
 }
 
@@ -58,7 +58,7 @@ impl<B: HypervisorBackend> RngDevice<B> {
         self.state.lock().expect("Poisoned lock").guest_mem = Some(mem);
     }
 
-    pub fn set_injector(&mut self, injector: VcpuInjector<B>, pic: Arc<Mutex<Pic>>, line: u8) {
+    pub fn set_injector(&mut self, injector: VcpuInjector<B>, pic: Arc<Mutex<Pic<B>>>, line: u8) {
         self.injector = Some(injector);
         let mut state = self.state.lock().expect("Poisoned lock");
         state.pic = Some(pic);

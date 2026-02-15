@@ -188,9 +188,13 @@ pub(crate) enum StoppedWorker<Q> {
     /// reset this is fine since the next activation will replace the queues.
     MissingQueues,
 }
-pub fn signal_guest_interrupt(
+use crate::system::backend::HypervisorBackend;
+
+// ... (base_features etc)
+
+pub fn signal_guest_interrupt<B: HypervisorBackend>(
     config: &mut VirtioConfig<Queue>,
-    pic: Option<&Arc<Mutex<Pic>>>,
+    pic: Option<&Arc<Mutex<Pic<B>>>>,
     irq_line: u8,
     level_trigger: bool,
 ) {
@@ -214,17 +218,17 @@ pub fn signal_guest_interrupt(
     }
 }
 
-pub fn default_signal_interrupt(
+pub fn default_signal_interrupt<B: HypervisorBackend>(
     config: &mut VirtioConfig<Queue>,
-    pic: Option<&Arc<Mutex<Pic>>>,
+    pic: Option<&Arc<Mutex<Pic<B>>>>,
     irq_line: u8,
 ) {
     signal_guest_interrupt(config, pic, irq_line, false);
 }
 
-pub fn signal_level_interrupt(
+pub fn signal_level_interrupt<B: HypervisorBackend>(
     config: &mut VirtioConfig<Queue>,
-    pic: Option<&Arc<Mutex<Pic>>>,
+    pic: Option<&Arc<Mutex<Pic<B>>>>,
     irq_line: u8,
 ) {
     signal_guest_interrupt(config, pic, irq_line, true);

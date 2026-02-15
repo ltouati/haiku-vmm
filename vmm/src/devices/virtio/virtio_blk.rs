@@ -34,9 +34,9 @@ enum DataSegment {
 }
 
 /// Shared state for Block device.
-struct SharedState {
+struct SharedState<B: HypervisorBackend> {
     config: VirtioConfig<Queue>,
-    pic: Option<Arc<Mutex<Pic>>>,
+    pic: Option<Arc<Mutex<Pic<B>>>>,
     irq_line: u8,
     level_trigger: bool,
     guest_mem: Option<GuestMemoryMmap>,
@@ -44,7 +44,7 @@ struct SharedState {
 
 /// `VirtIO` Block Device with synchronous I/O.
 pub struct BlockDevice<B: HypervisorBackend> {
-    state: Arc<Mutex<SharedState>>,
+    state: Arc<Mutex<SharedState<B>>>,
     disk_file: Arc<Mutex<File>>,
     injector: Option<VcpuInjector<B>>,
 }
@@ -100,7 +100,7 @@ impl<B: HypervisorBackend> BlockDevice<B> {
         self.state.lock().expect("Poisoned lock").guest_mem = Some(mem);
     }
 
-    pub fn set_injector(&mut self, _injector: VcpuInjector<B>, pic: Arc<Mutex<Pic>>, line: u8) {
+    pub fn set_injector(&mut self, _injector: VcpuInjector<B>, pic: Arc<Mutex<Pic<B>>>, line: u8) {
         self.injector = Some(_injector);
         let mut state = self.state.lock().expect("Poisoned lock");
         state.pic = Some(pic);
