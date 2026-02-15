@@ -236,6 +236,16 @@ impl MutDevicePio for PciHost {
                 let val_shifted = dword_val >> (port_offset * 8);
                 let bytes = val_shifted.to_le_bytes();
 
+                if (self.config_addr & 0x8000_0000) != 0 {
+                    let bus = ((self.config_addr >> 16) & 0xFF) as u8;
+                    let dev = ((self.config_addr >> 11) & 0x1F) as u8;
+                    if dev >= 2 {
+                        log::error!(
+                            "PCI Config READ: Bus={bus} Dev={dev} Off={aligned_offset:#x} Val={dword_val:#x}"
+                        );
+                    }
+                }
+
                 // Copy requested length
                 if data.len() <= bytes.len() {
                     data.copy_from_slice(&bytes[0..data.len()]);
@@ -276,7 +286,7 @@ impl MutDevicePio for PciHost {
                 // if((this.pci_addr[1] & 0x06) === 0x02 && (out_byte & 0x06) === 0x06)
                 if (old_byte1 & 0x06) == 0x02 && (val & 0x06) == 0x06 {
                     // Trigger Reboot (Hard Reset)
-                    eprintln!("PCI: CPU reboot via 0xCF9");
+                    log::debug!("PCI: CPU reboot via 0xCF9");
                     std::process::exit(0); // For now, exit VM. Or panic?
                 }
 

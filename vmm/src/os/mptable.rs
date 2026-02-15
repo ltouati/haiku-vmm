@@ -186,7 +186,13 @@ pub fn write_mp_table(mem: &GuestMemoryMmap, base_addr: u64, cpus: u8) -> anyhow
         let entry = MpIrqEntry {
             type_: 3,    // IO INT
             irq_type: 0, // INT
-            po_el: 0,    // Default (Edge/High for ISA)
+            po_el: if i == 0 {
+                0b0101 // IRQ 0: Edge (01) | High (01) = 0x5
+            } else if i == 5 || i == 9 || i == 11 {
+                0b1101 // IRQ 5,9,11: Level (11) | High (01) = 0xD
+            } else {
+                0 // Default (Edge | High for ISA)
+            },
             source_bus_id: isa_bus_id,
             source_bus_irq: i,
             dest_ioapic_id: ioapic_id,
@@ -215,9 +221,9 @@ pub fn write_mp_table(mem: &GuestMemoryMmap, base_addr: u64, cpus: u8) -> anyhow
         };
 
         let entry = MpIrqEntry {
-            type_: 3,    // IO INT
-            irq_type: 0, // INT
-            po_el: 0,    // Bus Default (Level/Low for PCI)
+            type_: 3,      // IO INT
+            irq_type: 0,   // INT
+            po_el: 0b1101, // Active High (01) | Level (11) = 0xD. VMM uses High Active.
             source_bus_id: pci_bus_id,
             source_bus_irq: src_irq,
             dest_ioapic_id: ioapic_id,

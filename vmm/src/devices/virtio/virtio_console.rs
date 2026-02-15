@@ -1,10 +1,7 @@
 use std::borrow::{Borrow, BorrowMut};
 use std::collections::VecDeque;
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
 
 use virtio_bindings::virtio_config::VIRTIO_F_VERSION_1;
 use virtio_bindings::virtio_ring::VRING_DESC_F_WRITE;
@@ -17,6 +14,7 @@ use crate::devices::pic::Pic;
 use crate::devices::virtio::{DeviceType, default_signal_interrupt, signal_level_interrupt};
 use crate::system::backend::HypervisorBackend;
 use crate::system::vmachine::vcpu::VcpuInjector;
+
 const VIRTIO_CONSOLE_F_SIZE: u64 = 0;
 const VIRTIO_CONSOLE_F_MULTIPORT: u64 = 1;
 
@@ -27,16 +25,6 @@ pub struct VirtioConsoleConfig {
     pub rows: u16,
     pub max_nr_ports: u32,
     pub emerg_wr: u32,
-}
-
-/// TX request: data to write to stdout.
-struct TxRequest {
-    head_index: u16,
-    data: Vec<u8>,
-}
-
-enum WorkerMessage {
-    Tx(TxRequest),
 }
 
 /// Shared state for Console device.
@@ -50,13 +38,10 @@ struct SharedState {
     output: Arc<Mutex<Box<dyn Write + Send>>>,
 }
 
-/// `VirtIO` Console Device with worker thread for TX.
+/// `VirtIO` Console Device with synchronous TX.
 pub struct ConsoleDevice<B: HypervisorBackend> {
     state: Arc<Mutex<SharedState>>,
     injector: Option<VcpuInjector<B>>,
-    tx_sender: Option<Sender<WorkerMessage>>,
-    worker_thread: Option<JoinHandle<()>>,
-    worker_stop: Arc<AtomicBool>,
 }
 
 impl<B: HypervisorBackend> ConsoleDevice<B> {
@@ -103,9 +88,6 @@ impl<B: HypervisorBackend> ConsoleDevice<B> {
         Ok(Self {
             state: Arc::new(Mutex::new(state)),
             injector: None,
-            tx_sender: None,
-            worker_thread: None,
-            worker_stop: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -138,82 +120,6 @@ impl<B: HypervisorBackend> ConsoleDevice<B> {
             } else {
                 default_signal_interrupt(&mut state.config, pic.as_ref(), irq_line);
             }
-        }
-    }
-
-    fn spawn_worker(&mut self) {
-        let (tx, rx) = mpsc::channel::<WorkerMessage>();
-        self.tx_sender = Some(tx);
-        self.worker_stop.store(false, Ordering::SeqCst);
-
-        let state = Arc::clone(&self.state);
-        let stop_flag = Arc::clone(&self.worker_stop);
-
-        let handle = thread::spawn(move || {
-            log::info!("VirtIO Console Worker: Started");
-
-            loop {
-                let Ok(msg) = rx.recv() else {
-                    log::info!("VirtIO Console Worker: Channel closed, exiting");
-                    break;
-                };
-
-                if stop_flag.load(Ordering::SeqCst) {
-                    log::info!("VirtIO Console Worker: Stop flag set, exiting");
-                    break;
-                }
-
-                match msg {
-                    WorkerMessage::Tx(req) => {
-                        // Phase 1: Write to output
-                        {
-                            let guard = state.lock().expect("Poisoned lock");
-                            let mut out = guard.output.lock().expect("Poisoned output lock");
-                            let _ = out.write_all(&req.data);
-                            let _ = out.flush();
-                        }
-
-                        // Update used ring (TX used.len = 0)
-                        let mut state_guard = state.lock().expect("Poisoned lock");
-                        let mem_opt = state_guard.guest_mem.clone();
-                        let pic = state_guard.pic.clone();
-                        let irq_line = state_guard.irq_line;
-
-                        if mem_opt.is_some_and(|mem| {
-                            state_guard.config.queues.get_mut(1).is_some_and(|queue| {
-                                queue.add_used(&mem, req.head_index, 0).is_ok()
-                                    && queue.needs_notification(&mem).unwrap_or(true)
-                            })
-                        }) {
-                            if state_guard.level_trigger {
-                                signal_level_interrupt(
-                                    &mut state_guard.config,
-                                    pic.as_ref(),
-                                    irq_line,
-                                );
-                            } else {
-                                default_signal_interrupt(
-                                    &mut state_guard.config,
-                                    pic.as_ref(),
-                                    irq_line,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-
-            log::info!("VirtIO Console Worker: Exited");
-        });
-
-        self.worker_thread = Some(handle);
-    }
-
-    fn stop_worker(&mut self) {
-        self.worker_stop.store(true, Ordering::SeqCst);
-        self.tx_sender = None;
-        if let Some(handle) = self.worker_thread.take() {
-            let _ = handle.join();
         }
     }
 
@@ -264,6 +170,7 @@ impl<B: HypervisorBackend> ConsoleDevice<B> {
             }
 
             if total_written > 0 {
+                log::debug!("VirtIO Console: Received {total_written} bytes from host");
                 let _ = queue.add_used(mem, head_index, total_written as u32);
                 used_any = true;
             }
@@ -295,14 +202,12 @@ impl<B: HypervisorBackend> VirtioDeviceActions for ConsoleDevice<B> {
     type E = anyhow::Error;
 
     fn activate(&mut self) -> anyhow::Result<()> {
-        log::debug!("VirtIO Console Activated - spawning worker");
-        self.spawn_worker();
+        log::error!("VirtIO Console Activated (Synchronous Mode)");
         Ok(())
     }
 
     fn reset(&mut self) -> anyhow::Result<()> {
-        log::debug!("VirtIO Console Reset - stopping worker");
-        self.stop_worker();
+        log::error!("VirtIO Console Reset");
         self.state.lock().expect("Poisoned lock").rx_buffer.clear();
         Ok(())
     }
@@ -330,7 +235,7 @@ impl<B: HypervisorBackend> BorrowMut<VirtioConfig<Queue>> for ConsoleDevice<B> {
 
 impl<B: HypervisorBackend> VirtioMmioDevice for ConsoleDevice<B> {
     fn queue_notify(&mut self, val: u32) {
-        log::debug!("VirtIO Console Notify: queue={val}");
+        log::error!("VirtIO Console Notify: queue={val}");
 
         let mut state = self.state.lock().expect("Poisoned lock");
         let Some(mem) = state.guest_mem.clone() else {
@@ -353,56 +258,57 @@ impl<B: HypervisorBackend> VirtioMmioDevice for ConsoleDevice<B> {
                 }
             }
             1 => {
-                // TX: Send to worker for async stdout writes
+                // TX: Process synchronously
                 let out_shared = state.output.clone();
-                let Some(queue) = state.config.queues.get_mut(1) else {
-                    return;
-                };
+                if let Some(queue) = state.config.queues.get_mut(1) {
+                    let mut potential_interrupt = false;
+                    let mut completions = Vec::new();
 
-                while let Some(chain) = queue.iter(&mem).ok().and_then(|mut i| i.next()) {
-                    let head_index = chain.head_index();
-                    let mut data = Vec::new();
+                    crate::devices::virtio::consume_queue_iterator(queue, &mem, |chain| {
+                        let head_index = chain.head_index();
+                        let mut data = Vec::new();
 
-                    for desc in chain {
-                        if (desc.flags() & VRING_DESC_F_WRITE as u16) != 0 {
-                            continue;
+                        for desc in chain {
+                            if (desc.flags()
+                                & virtio_bindings::virtio_ring::VRING_DESC_F_WRITE as u16)
+                                != 0
+                            {
+                                continue;
+                            }
+
+                            let len = desc.len() as usize;
+                            let mut buf = vec![0u8; len];
+                            if mem.read_slice(&mut buf, desc.addr()).is_ok() {
+                                data.extend(buf);
+                            }
                         }
 
-                        let len = desc.len() as usize;
-                        let mut buf = vec![0u8; len];
-                        if mem.read_slice(&mut buf, desc.addr()).is_ok() {
-                            data.extend(buf);
-                        }
-                    }
-
-                    if let Some(sender) = &self.tx_sender {
-                        let msg = WorkerMessage::Tx(TxRequest { head_index, data });
-                        if sender.send(msg).is_err() {
-                            log::error!("Failed to send to console worker");
-                        }
-                    } else {
-                        // Fallback: write synchronously
+                        // Synchronous Write
                         {
                             let mut out = out_shared.lock().expect("Poisoned output lock");
                             let _ = out.write_all(&data);
                             let _ = out.flush();
                         }
+
+                        log::error!("VirtIO Console TX: Sent {} bytes to host", data.len());
+                        potential_interrupt = true;
+                        completions.push(head_index);
+                    });
+
+                    for head_index in completions {
                         let _ = queue.add_used(&mem, head_index, 0);
                     }
-                }
 
-                // Signal interrupt if needed (for sync fallback path)
-                if self.tx_sender.is_none()
-                    && state
-                        .config
-                        .queues
-                        .get_mut(1)
-                        .is_some_and(|queue| queue.needs_notification(&mem).unwrap_or(true))
-                {
-                    if state.level_trigger {
-                        signal_level_interrupt(&mut state.config, pic.as_ref(), irq_line);
-                    } else {
-                        default_signal_interrupt(&mut state.config, pic.as_ref(), irq_line);
+                    if !potential_interrupt {
+                        potential_interrupt = queue.needs_notification(&mem).unwrap_or(true);
+                    }
+
+                    if potential_interrupt {
+                        if state.level_trigger {
+                            signal_level_interrupt(&mut state.config, pic.as_ref(), irq_line);
+                        } else {
+                            default_signal_interrupt(&mut state.config, pic.as_ref(), irq_line);
+                        }
                     }
                 }
             }

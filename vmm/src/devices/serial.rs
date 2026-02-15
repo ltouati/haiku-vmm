@@ -96,6 +96,17 @@ impl MutDevicePio for SerialConsole {
             return;
         }
         data[0] = self.device.read(offset as u8);
+        if offset == 5 && (data[0] & 0x20) == 0 {
+            // Bit 5 (THRE) is 0 => Transmit Holding Register NOT Empty => Busy
+            // Limit logging to avoid explosion
+            static mut LOG_COUNT: usize = 0;
+            unsafe {
+                if LOG_COUNT < 20 {
+                    log::debug!("SERIAL: Read LSR=0x{:x} (BUSY) - Guest Waiting...", data[0]);
+                    LOG_COUNT += 1;
+                }
+            }
+        }
     }
 
     fn pio_write(&mut self, _base: PioAddress, offset: PioAddressOffset, data: &[u8]) {

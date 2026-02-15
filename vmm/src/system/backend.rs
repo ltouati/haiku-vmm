@@ -1,6 +1,6 @@
 use crate::system::nvmm::sys::{
-    NVMM_EXIT_HALTED, NVMM_EXIT_IO, NVMM_EXIT_MEMORY, NVMM_EXIT_MONITOR, NVMM_EXIT_MWAIT,
-    NVMM_EXIT_RDMSR, NVMM_EXIT_SHUTDOWN, NVMM_EXIT_WRMSR, NVMM_VCPU_CONF_CPUID,
+    NVMM_EXIT_HALTED, NVMM_EXIT_INT_READY, NVMM_EXIT_IO, NVMM_EXIT_MEMORY, NVMM_EXIT_MONITOR,
+    NVMM_EXIT_MWAIT, NVMM_EXIT_RDMSR, NVMM_EXIT_SHUTDOWN, NVMM_EXIT_WRMSR, NVMM_VCPU_CONF_CPUID,
     NVMM_VCPU_EVENT_INTR, NvmmCpuid, NvmmCpuidSet, NvmmMachine, NvmmVcpu, NvmmVcpuConfCpuid,
     NvmmVcpuConfCpuidMask, NvmmVcpuConfCpuidUnion, NvmmX64Event, NvmmX64EventUnion, NvmmX64State,
     nvmm_gpa_map, nvmm_hva_map, nvmm_machine_destroy, nvmm_vcpu_configure, nvmm_vcpu_create,
@@ -11,7 +11,7 @@ use crate::system::vmachine::regs;
 use crate::types::VmExit;
 use anyhow::{Result, anyhow};
 use iced_x86::{Decoder, DecoderOptions, OpKind, Register};
-use log::debug;
+
 use std::ffi::c_void;
 use std::io;
 
@@ -141,6 +141,15 @@ pub trait HypervisorBackend: Send + Sync {
 
     /// Get Host CPUID entries supported/available.
     fn get_host_cpuids(&self) -> Result<Vec<NvmmCpuidEntry>>;
+
+    /// Request an exit when the VCPU is ready for interrupts (IF=1).
+    /// # Safety
+    /// Dereferences raw pointers.
+    unsafe fn request_interrupt_window(
+        &self,
+        mach: &mut Self::MachineHandle,
+        vcpu: &mut Self::VcpuHandle,
+    ) -> Result<()>;
 }
 
 /// Real NVMM backend implementation.
@@ -242,7 +251,16 @@ fn parse_nvmm_exit(
             }
         }
         NVMM_EXIT_SHUTDOWN => VmExit::Shutdown,
-        NVMM_EXIT_HALTED => VmExit::Halted,
+        NVMM_EXIT_INT_READY => VmExit::InterruptWindow,
+        NVMM_EXIT_HALTED => {
+            // We can't easily access vcpu here as `parse_nvmm_exit` is static/helper
+            // But we can return Halted and `runner.rs` can log it.
+            // Wait, where is `runner.rs` logging it?
+            // `runner.rs` calls `vcpu.run()` which calls `backend.vcpu_run`.
+            // `vcpu_run` returns `VmExit::Halted`.
+            // `runner.rs` handles the loop.
+            VmExit::Halted
+        }
         NVMM_EXIT_MONITOR => {
             if let Some(s) = state {
                 VmExit::Monitor {
@@ -263,7 +281,7 @@ fn parse_nvmm_exit(
         }
         0xffff_ffff_ffff_ffff => {
             let hw = unsafe { exit.u.inv.hwcode };
-            debug!("NVMM_EXIT_INVALID: hwcode={hw:#x}");
+            log::error!("NVMM: Hardware error or unhandled exit (hwcode={hw:#x})");
             VmExit::Unknown(0xffff_ffff_ffff_ffff)
         }
         r => VmExit::Unknown(r),
@@ -322,10 +340,13 @@ impl HypervisorBackend for NvmmBackend {
         let ret = unsafe { nvmm_vcpu_run(&raw mut *mach.0, &raw mut *vcpu.0) };
         if ret != 0 {
             let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(4) {
-                // EINTR
+            let raw_err = err.raw_os_error().unwrap_or(0);
+            if raw_err == 4 || raw_err == -2147483638 {
+                // EINTR (4) or B_INTERRUPTED (-2147483638)
+                log::debug!("VMM: nvmm_vcpu_run interrupted (raw error {raw_err})");
                 return Ok(VmExit::Interrupted);
             }
+            log::error!("VMM: nvmm_vcpu_run failed: {err} (raw error {raw_err})");
             return Err(err.into());
         }
 
@@ -451,7 +472,9 @@ impl HypervisorBackend for NvmmBackend {
         unsafe { *event_ptr = event };
         let ret = unsafe { nvmm_vcpu_inject(&raw mut *mach.0, &raw mut *vcpu.0) };
         if ret != 0 {
-            eprintln!("VMM: nvmm_vcpu_inject failed: {ret}");
+            log::debug!("VMM: nvmm_vcpu_inject failed: {ret}");
+        } else {
+            log::debug!("VMM: Backend Injected Vector {vector} (type=INTR)");
         }
         ret
     }
@@ -561,6 +584,22 @@ impl HypervisorBackend for NvmmBackend {
         }
 
         Ok(entries)
+    }
+
+    unsafe fn request_interrupt_window(
+        &self,
+        mach: &mut Self::MachineHandle,
+        vcpu: &mut Self::VcpuHandle,
+    ) -> Result<()> {
+        use crate::system::nvmm::sys::{NVMM_INTWIN_INT, nvmm_vcpu_intwin};
+        let ret = unsafe { nvmm_vcpu_intwin(&raw mut *mach.0, &raw mut *vcpu.0, NVMM_INTWIN_INT) };
+        if ret == 0 {
+            log::debug!("VMM: Backend requested interrupt window (type=INT)");
+            Ok(())
+        } else {
+            log::debug!("VMM: nvmm_vcpu_intwin failed: {ret}");
+            Err(anyhow::anyhow!("Failed to request interrupt window"))
+        }
     }
 }
 
@@ -714,5 +753,13 @@ impl HypervisorBackend for MockBackend {
     unsafe fn vcpu_dump(&self, _mach: &mut Self::MachineHandle, _vcpu: &mut Self::VcpuHandle) {}
     fn get_host_cpuids(&self) -> Result<Vec<NvmmCpuidEntry>> {
         Ok(vec![])
+    }
+
+    unsafe fn request_interrupt_window(
+        &self,
+        _mach: &mut Self::MachineHandle,
+        _vcpu: &mut Self::VcpuHandle,
+    ) -> Result<()> {
+        Ok(())
     }
 }

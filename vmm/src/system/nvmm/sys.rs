@@ -93,6 +93,19 @@ pub const NVMM_X64_NCR: usize = 6;
 pub const NVMM_X64_NDR: usize = 6;
 pub const NVMM_X64_NMSR: usize = 11;
 
+// MSR Indices
+pub const NVMM_X64_MSR_EFER: usize = 0;
+pub const NVMM_X64_MSR_STAR: usize = 1;
+pub const NVMM_X64_MSR_LSTAR: usize = 2;
+pub const NVMM_X64_MSR_CSTAR: usize = 3;
+pub const NVMM_X64_MSR_SFMASK: usize = 4;
+pub const NVMM_X64_MSR_KERNELGSBASE: usize = 5;
+pub const NVMM_X64_MSR_SYSENTER_CS: usize = 6;
+pub const NVMM_X64_MSR_SYSENTER_ESP: usize = 7;
+pub const NVMM_X64_MSR_SYSENTER_EIP: usize = 8;
+pub const NVMM_X64_MSR_PAT: usize = 9;
+pub const NVMM_X64_MSR_TSC: usize = 10;
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NvmmX64StateSeg {
@@ -105,7 +118,59 @@ pub struct NvmmX64StateSeg {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NvmmX64StateIntr {
-    pub int_shadow: u64,
+    /// Bitfield: bit `0=int_shadow`, bit `1=int_window_exiting`, bit `2=nmi_window_exiting`, bit `3=evt_pending`
+    pub flags: u64,
+}
+
+impl NvmmX64StateIntr {
+    #[must_use]
+    pub fn new() -> Self {
+        Self { flags: 0 }
+    }
+
+    #[must_use]
+    pub fn int_shadow(&self) -> bool {
+        (self.flags & 1) != 0
+    }
+
+    pub fn set_int_shadow(&mut self, val: bool) {
+        if val {
+            self.flags |= 1;
+        } else {
+            self.flags &= !1;
+        }
+    }
+
+    #[must_use]
+    pub fn int_window_exiting(&self) -> bool {
+        (self.flags & 2) != 0
+    }
+
+    pub fn set_int_window_exiting(&mut self, val: bool) {
+        if val {
+            self.flags |= 2;
+        } else {
+            self.flags &= !2;
+        }
+    }
+
+    #[must_use]
+    pub fn nmi_window_exiting(&self) -> bool {
+        (self.flags & 4) != 0
+    }
+
+    pub fn set_nmi_window_exiting(&mut self, val: bool) {
+        if val {
+            self.flags |= 4;
+        } else {
+            self.flags &= !4;
+        }
+    }
+
+    #[must_use]
+    pub fn evt_pending(&self) -> bool {
+        (self.flags & 8) != 0
+    }
 }
 
 #[repr(C)]
@@ -144,7 +209,7 @@ pub struct NvmmX64State {
     pub crs: [u64; NVMM_X64_NCR],
     pub drs: [u64; NVMM_X64_NDR],
     pub msrs: [u64; NVMM_X64_NMSR],
-    pub intr: u64,
+    pub intr: NvmmX64StateIntr,
     pub fpu: NvmmX64StateFpu,
 }
 
@@ -285,6 +350,7 @@ pub struct NvmmCpuidSet {
 }
 
 pub const NVMM_VCPU_CONF_CPUID: u64 = 200;
+pub const NVMM_VCPU_CONF_INTR: u64 = 1;
 
 // --- Constants ---
 pub const NVMM_VCPU_EVENT_EXCP: u32 = 0;
@@ -294,11 +360,13 @@ pub const NVMM_EXIT_NONE: u64 = 0x00;
 pub const NVMM_EXIT_MEMORY: u64 = 0x01;
 pub const NVMM_EXIT_IO: u64 = 0x02;
 pub const NVMM_EXIT_SHUTDOWN: u64 = 0x1000;
+pub const NVMM_EXIT_INT_READY: u64 = 0x1001;
+pub const NVMM_EXIT_NMI_READY: u64 = 0x1002;
+pub const NVMM_EXIT_HALTED: u64 = 0x1003;
 pub const NVMM_EXIT_RDMSR: u64 = 0x2000;
 pub const NVMM_EXIT_WRMSR: u64 = 0x2001;
 pub const NVMM_EXIT_MONITOR: u64 = 0x2002;
 pub const NVMM_EXIT_MWAIT: u64 = 0x2003;
-pub const NVMM_EXIT_HALTED: u64 = 0x1003;
 
 // State flags
 pub const NVMM_X64_STATE_SEGS: u64 = 0x01;
@@ -315,6 +383,9 @@ pub const NVMM_X64_STATE_ALL: u64 = NVMM_X64_STATE_SEGS
     | NVMM_X64_STATE_MSRS
     | NVMM_X64_STATE_INTR
     | NVMM_X64_STATE_FPU;
+
+pub const NVMM_INTWIN_INT: u32 = 0x01;
+pub const NVMM_INTWIN_NMI: u32 = 0x02;
 
 #[cfg(any(target_os = "netbsd", target_os = "haiku"))]
 #[link(name = "nvmm")]
@@ -346,6 +417,7 @@ unsafe extern "C" {
     pub fn nvmm_vcpu_getstate(mach: *mut NvmmMachine, vcpu: *mut NvmmVcpu, flags: u64) -> c_int;
     pub fn nvmm_vcpu_setstate(mach: *mut NvmmMachine, vcpu: *mut NvmmVcpu, flags: u64) -> c_int;
     pub fn nvmm_vcpu_inject(mach: *mut NvmmMachine, vcpu: *mut NvmmVcpu) -> c_int;
+    pub fn nvmm_vcpu_intwin(mach: *mut NvmmMachine, vcpu: *mut NvmmVcpu, flags: u32) -> c_int;
     pub fn nvmm_vcpu_dump(mach: *mut NvmmMachine, vcpu: *mut NvmmVcpu);
 }
 
@@ -419,6 +491,14 @@ pub unsafe fn nvmm_vcpu_setstate(
 }
 #[cfg(not(any(target_os = "netbsd", target_os = "haiku")))]
 pub unsafe fn nvmm_vcpu_inject(_mach: *mut NvmmMachine, _vcpu: *mut NvmmVcpu) -> c_int {
+    -1
+}
+#[cfg(not(any(target_os = "netbsd", target_os = "haiku")))]
+pub unsafe fn nvmm_vcpu_intwin(
+    _mach: *mut NvmmMachine,
+    _vcpu: *mut NvmmVcpu,
+    _flags: u32,
+) -> c_int {
     -1
 }
 #[cfg(not(any(target_os = "netbsd", target_os = "haiku")))]

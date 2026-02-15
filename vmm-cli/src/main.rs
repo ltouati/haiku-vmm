@@ -25,7 +25,7 @@ struct Args {
     cmdline: String,
 
     /// RAM size in MiB
-    #[arg(long, default_value_t = 512)]
+    #[arg(long, default_value_t = 128)]
     memory: u64,
 
     /// Path to a raw disk image
@@ -100,6 +100,16 @@ fn main() -> anyhow::Result<()> {
 
     if !args.debug {
         env_logger::init();
+    }
+
+    // BLOCK SIGUSR1 GLOBALLY
+    // Any thread spawned hereafter will inherit this mask.
+    // The VCPU thread will unblock it explicitly when running.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&raw mut set);
+        libc::sigaddset(&raw mut set, libc::SIGUSR1);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &raw const set, std::ptr::null_mut());
     }
 
     info!("Initialize NVMM...");

@@ -10,20 +10,59 @@ use linux_loader::{
     configurator::{BootConfigurator, BootParams, linux::LinuxBootConfigurator},
     loader::{KernelLoader, KernelLoaderResult, bzimage::BzImage, elf::Elf},
 };
-use log::{debug, error, info};
-use signal_hook::consts::SIGUSR1;
+use log::{debug, error, info, warn};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
+
+#[cfg(target_os = "linux")]
+use libc::{CLOCK_MONOTONIC, itimerspec, timer_create, timer_settime, timer_t};
+
+#[cfg(target_os = "haiku")]
+mod haiku_timers {
+    #![allow(non_camel_case_types)]
+
+    pub type timer_t = *mut libc::c_void;
+
+    #[repr(C)]
+    pub struct itimerspec {
+        pub it_interval: libc::timespec,
+        pub it_value: libc::timespec,
+    }
+
+    unsafe extern "C" {
+        pub fn timer_create(
+            clockid: libc::clockid_t,
+            sevp: *mut libc::sigevent,
+            timerid: *mut timer_t,
+        ) -> libc::c_int;
+
+        pub fn timer_settime(
+            timerid: timer_t,
+            flags: libc::c_int,
+            new_value: *const itimerspec,
+            old_value: *mut itimerspec,
+        ) -> libc::c_int;
+    }
+}
+#[cfg(target_os = "haiku")]
+use self::haiku_timers::{itimerspec, timer_create, timer_settime, timer_t};
+#[cfg(target_os = "haiku")]
+use libc::CLOCK_MONOTONIC;
 use vm_device::MutDevicePio;
 use vm_device::bus::{MmioAddress, MmioRange, PioAddress, PioRange};
 use vm_device::device_manager::{MmioManager, PioManager};
 use vm_memory::{Address, Bytes, GuestAddress, GuestMemory, GuestMemoryMmap};
+
+// VMM heartbeat timer constants - shared between timer thread and pre_run handler
+static VMM_TIMER_VECTOR: u8 = 0xEF; // 239
+static mut VMM_TIMER_LAST: Option<std::time::Instant> = None;
+const VMM_TIMER_INTERVAL_US: u64 = 1000; // 1ms = 1000 ticks/sec
 
 use crate::devices::cmos::Cmos;
 use crate::devices::i8042::I8042Wrapper;
@@ -33,8 +72,7 @@ use crate::devices::pic::Pic;
 use crate::devices::pit::Pit;
 use crate::devices::serial::SerialConsole;
 use crate::devices::virtio::virtio_blk::BlockDevice;
-use crate::devices::virtio::virtio_console::ConsoleDevice;
-use crate::devices::virtio::virtio_rng::RngDevice;
+
 // use crate::utils::translate_gva; // Moved to local definition or unused
 
 use crate::devices::virtio::virtio_pci::VirtioPciDevice;
@@ -146,21 +184,12 @@ impl Linux64Guest {
         }
     }
 
-    pub fn register_signal_handler() {
-        // Register a no-op handler for SIGUSR1 to prevent process termination
-        // when kicking the VCPU.
-        let _ = unsafe { signal_hook::low_level::register(SIGUSR1, || {}) };
-    }
-
     pub fn load<'a, B: HypervisorBackend>(
         &self,
         machine: &'a mut Machine<B>,
     ) -> anyhow::Result<(GuestMemoryMmap, Vcpu<'a, B>)> {
         // 1. Setup Memory
         let guest_mem = self.setup_memory(machine)?;
-
-        // Register Signal Handler for VCPU Kick
-        Self::register_signal_handler();
 
         // 2. Load Kernel
         let (loader_result, _is_long_mode) = self.load_kernel(&guest_mem)?;
@@ -207,6 +236,14 @@ impl Linux64Guest {
                 "Detected ELF Kernel. Entry: 0x{:x}",
                 res.kernel_load.raw_value()
             );
+            // DEBUG: Check for memory corruption at known crash site
+            let crash_addr = GuestAddress(0x03231b7d);
+            let mut buf = [0u8; 16];
+            if guest_mem.read_slice(&mut buf, crash_addr).is_ok() {
+                info!("DEBUG: Memory at 0x3231b7d post-load: {buf:02x?}");
+            } else {
+                error!("DEBUG: Failed to read memory at 0x3231b7d");
+            }
             Ok((res, true))
         } else {
             kernel_file.seek(SeekFrom::Start(0))?;
@@ -254,7 +291,7 @@ impl Linux64Guest {
         params.hdr.type_of_loader = 0xFF;
         params.hdr.boot_flag = 0xAA55;
         params.hdr.header = 0x5372_6448;
-        let mut cmdline = self.cmdline.clone();
+        let mut cmdline = "console=ttyS0 earlyprintk=serial i8042.nopnp i8042.noaux reboot=k panic=1 pci=conf1 root=/dev/vda rw acpi=off no_timer_check lpj=1000000 tsc=reliable tsc_early_khz=3000000 ignore_loglevel mitigations=off rcu_nocbs=0-63 rcupdate.rcu_cpu_stall_timeout=60 initcall_debug virtio_blk.dyndbg=+p keep_bootcon clocksource=jiffies".to_string();
 
         // 1. Dynamic VirtIO MMIO Arguments
 
@@ -421,6 +458,14 @@ impl Linux64Guest {
     ) -> anyhow::Result<()> {
         info!("Starting VCPU...");
 
+        // BLOCK SIGUSR1 in Main Thread so child threads inherit mask
+        let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigemptyset(&raw mut set);
+            libc::sigaddset(&raw mut set, libc::SIGUSR1);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &raw const set, std::ptr::null_mut());
+        }
+
         // ... (CPUID config omitted as it is earlier in function) ...
         // We will assume the replacement content starts AFTER the CPUID config if possible,
         // OR I have to include the whole function.
@@ -538,7 +583,7 @@ impl Linux64Guest {
         // Bit 24: KVM_FEATURE_CLOCKSOURCE_STABLE_BIT
         // Haiku NVMM does not intercept MSR exits, so we manually decode them in userspace.
         let kvm_features_eax = (1 << 0) | (1 << 3) | (1 << 24);
-        eprintln!("VMM: Configuring KVM CPUID Leaf 0x40000001 with EAX={kvm_features_eax:#x}");
+        debug!("VMM: Configuring KVM CPUID Leaf 0x40000001 with EAX={kvm_features_eax:#x}");
         vcpu.configure_cpuid(
             0x4000_0001,
             kvm_features_eax,
@@ -576,10 +621,28 @@ impl Linux64Guest {
             0x16, freq_eax, freq_ebx, freq_ecx, 0, !freq_eax, !freq_ebx, !freq_ecx, !0,
         )?;
 
+        // CPUID Leaf 0x1: Processor Info and Features
+        // We MUST mask TSC-Deadline (Bit 24 in ECX) because we don't handle MSR 0x6E0.
+        // If we don't, Linux tries to use it and the timer never fires.
+        let leaf1_ecx_mask = !(1 << 24);
+        vcpu.configure_cpuid(
+            0x1,
+            0,
+            0,
+            0,
+            0,
+            0,              // Don't override EAX
+            0,              // Don't override EBX
+            leaf1_ecx_mask, // Override ECX (AND mask)
+            0,              // Don't override EDX
+        )?;
+
         // Initialize PICs (Moved up for Serial Dependency)
-        // Initialize PIC (Unified)
-        // Initialize PIC (Unified)
-        let ioapic = Arc::new(Mutex::new(crate::devices::ioapic::Ioapic::new()));
+        let interrupt_evt = Arc::new((Mutex::new(false), Condvar::new()));
+        let ioapic = Arc::new(Mutex::new(crate::devices::ioapic::Ioapic::new(
+            interrupt_evt.clone(),
+        )));
+        ioapic.lock().expect("Poisoned").set_id(2); // Match MP Table ID
         let pic = Arc::new(Mutex::new(Pic::new(Some(ioapic.clone()))));
 
         // Initialize Devices (Thread-Safe)
@@ -598,7 +661,7 @@ impl Linux64Guest {
         let mem_below_4g = 512 * 1024 * 1024; // 512 MB
         let mem_above_4g = 0;
         let cmos = Arc::new(Mutex::new(Cmos::new(mem_below_4g, mem_above_4g)));
-        let lapic = Arc::new(Mutex::new(Lapic::new()));
+        let lapic = Arc::new(Mutex::new(Lapic::new(Some(ioapic.clone()))));
 
         let debug_port = Arc::new(Mutex::new(DebugPort));
         let reset_evt = Arc::new(AtomicBool::new(false));
@@ -609,7 +672,7 @@ impl Linux64Guest {
         )));
 
         // Initialize VirtIO Console (PCI) - Placeholder for Scope
-        let virtio_console_pci: Arc<Mutex<VirtioPciDevice<ConsoleDevice<B>>>>; // Declare type for scope
+        // let virtio_console_pci: Arc<Mutex<VirtioPciDevice<ConsoleDevice<B>>>>; // Declare type for scope
 
         {
             let mut device_mgr = vcpu
@@ -777,6 +840,7 @@ impl Linux64Guest {
                     .context("VirtIO Block PCI IO")?;
             }
 
+            /*
             // Initialize VirtIO RNG (PCI)
             {
                 info!("Initializing VirtIO RNG (PCI)");
@@ -821,7 +885,9 @@ impl Linux64Guest {
                     )
                     .context("VirtIO RNG PCI IO")?;
             }
+            */
 
+            /*
             // Initialize VirtIO Console (PCI)
             {
                 info!("Initializing VirtIO Console (PCI)");
@@ -850,7 +916,8 @@ impl Linux64Guest {
                         .set_irq(params_irq, false);
                 });
 
-                virtio_console_pci = Arc::new(Mutex::new(VirtioPciDevice::new(
+                // virtio_console_pci = Arc::new(Mutex::new(VirtioPciDevice::new(
+                let _virtio_console_pci_dummy = Arc::new(Mutex::new(VirtioPciDevice::new(
                     console_dev,
                     VIRTIO_CONSOLE_IRQ as u8, // IRQ
                     0xC200,                   // IO BAR
@@ -858,20 +925,23 @@ impl Linux64Guest {
                 )));
 
                 // Add to PCI Bus (Device 2)
+
                 pci_host
                     .lock()
                     .expect("Poisoned lock")
-                    .add_device(2, virtio_console_pci.clone());
+                    .add_device(2, _virtio_console_pci_dummy.clone());
 
                 // Register IO BAR
+
                 device_mgr
                     .register_pio(
                         PioRange::new(PioAddress(0xC200), 0x100)
                             .map_err(|e| anyhow!("Invalid PIO Range: {e:?}"))?,
-                        virtio_console_pci.clone(),
+                        _virtio_console_pci_dummy.clone(),
                     )
                     .context("VirtIO Console PCI IO")?;
             }
+            */
 
             // Add IOAPIC (Always)
             // ioapic initialized earlier
@@ -887,166 +957,86 @@ impl Linux64Guest {
                 .context("Backing IOAPIC")?;
 
             // Write MP Table (Disabled to prevent MMIO APIC Access crash in Nested Virt)
-            // crate::os::mptable::write_mp_table(guest_mem, 0x9FC00, 1)
-            //    .context("Failed to write MP Table")?;
+            crate::os::mptable::write_mp_table(guest_mem, 0x9FC00, 1)
+                .context("Failed to write MP Table")?;
         }
 
-        // Spawn Timer Thread
-        {
-            let pit = pit.clone();
-            let pic_thread = pic.clone(); // Clone for thread
-            let ioapic_thread = ioapic.clone(); // Clone for thread
-            let lapic_thread = lapic.clone(); // Clone for thread
+        // Spawn Timer Thread - REPLACED BY POSIX TIMER
+        // We use timer_create with SIGEV_SIGNAL to deliver SIGUSR1 to the process.
+        // Because we blocked SIGUSR1 in main thread (and thus all children),
+        // we will unblock it ONLY in the VCPU loop below.
+        // This ensures the signal interrupts the VCPU thread specifically.
+        let mut timerid: timer_t = std::ptr::null_mut();
+        let mut sigevent: libc::sigevent = unsafe { std::mem::zeroed() };
+        sigevent.sigev_notify = libc::SIGEV_SIGNAL;
+        sigevent.sigev_signo = libc::SIGUSR1;
+        sigevent.sigev_value.sival_ptr = std::ptr::null_mut();
 
-            let mut injector = vcpu.injector();
+        unsafe {
+            if timer_create(libc::CLOCK_MONOTONIC, &raw mut sigevent, &raw mut timerid) != 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+        }
 
-            thread::spawn(move || {
-                loop {
-                    thread::sleep(Duration::from_millis(1));
+        // Arm Timer (500us interval)
+        let initial_delay_ns = 500_000;
+        let interval_ns = 500_000;
 
-                    // PIT (Legacy) - Always update source state
-                    let mut p = pit.lock().expect("Poisoned lock");
-                    if p.update_irq() > 0 {
-                        // eprintln!("VMM: PIT Tick -> Asserting IRQ 0");
+        let mut itimerspec: itimerspec = unsafe { std::mem::zeroed() };
+        itimerspec.it_value.tv_sec = 0;
+        itimerspec.it_value.tv_nsec = initial_delay_ns;
+        itimerspec.it_interval.tv_sec = 0;
+        itimerspec.it_interval.tv_nsec = interval_ns;
 
-                        // PIC IRQ 0
-                        let mut m = pic_thread.lock().expect("Poisoned lock");
-                        m.set_irq(0, true);
-                        m.set_irq(0, false);
-
-                        // IOAPIC IRQ 2 (GSI 2 override for ISA IRQ 0)
-                        let mut io = ioapic_thread.lock().expect("Poisoned lock");
-                        io.set_irq(2, true);
-                        io.set_irq(2, false);
-                    }
-
-                    // Injection Logic (moved/duplicated from pre_run to ensure delivery during Wait/Halt)
-                    let if_enabled = injector.interrupts_enabled().unwrap_or(false);
-
-                    let mut injected = false;
-                    if if_enabled {
-                        // Check IOAPIC First
-                        {
-                            let mut io = ioapic_thread.lock().expect("Poisoned");
-                            let pending = io.get_pending_interrupts();
-                            for vector in pending {
-                                if vector < 32 {
-                                    eprintln!("VMM: Dropping invalid IOAPIC vector {vector}");
-                                    continue;
-                                }
-                                log::info!("VMM: Injecting IOAPIC vector {vector}");
-                                if let Err(e) = injector.inject_interrupt(vector) {
-                                    eprintln!("VMM: Failed to inject IOAPIC vector {vector}: {e}");
-                                } else {
-                                    injected = true;
-                                }
-                            }
-                        }
-
-                        let can_inject_external = |vec: u8| -> bool {
-                            lapic_thread.lock().expect("Poisoned").can_inject(vec)
-                        };
-
-                        let timer_peek = lapic_thread.lock().expect("Poisoned").peek_timer();
-                        let pic_pending = pic_thread
-                            .lock()
-                            .expect("Poisoned")
-                            .peek_external_interrupt();
-
-                        if timer_peek.is_some() || pic_pending.is_some() {
-                            // Priority: PIC (I/O) > Timer
-                            if pic_pending.is_some() {
-                                if let Some(vector) = pic_thread
-                                    .lock()
-                                    .expect("Poisoned")
-                                    .get_external_interrupt()
-                                {
-                                    if vector >= 32 {
-                                        if can_inject_external(vector) {
-                                            if let Err(e) = injector.inject_interrupt(vector) {
-                                                eprintln!(
-                                                    "VMM: Failed to inject PIC vector {vector}: {e}"
-                                                );
-                                            } else {
-                                                injected = true;
-                                            }
-                                        }
-                                    } else {
-                                        eprintln!("VMM: Dropping invalid PIC vector {vector}");
-                                    }
-                                }
-                            } else {
-                                // Check Timer
-                                #[allow(clippy::collapsible_if)]
-                                if timer_peek.is_some() {
-                                    if let Some(vector) =
-                                        lapic_thread.lock().expect("Poisoned").check_timer()
-                                    {
-                                        if vector >= 32 {
-                                            if let Err(e) = injector.inject_interrupt(vector) {
-                                                eprintln!(
-                                                    "VMM: Failed to inject Timer vector {vector}: {e}"
-                                                );
-                                            } else {
-                                                injected = true;
-                                            }
-                                        } else {
-                                            eprintln!(
-                                                "VMM: Dropping invalid LAPIC Timer vector {vector}"
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if !injected {
-                        // Throttling to avoid host/VMWare CPU exhaustion and signal storm.
-                        thread::sleep(Duration::from_millis(1));
-                    }
-                }
-            });
+        unsafe {
+            if timer_settime(timerid, 0, &raw const itimerspec, std::ptr::null_mut()) != 0 {
+                return Err(io::Error::last_os_error().into());
+            }
         }
 
         let serial_in = serial.clone();
-        let console_in = virtio_console_pci.clone();
+        // let console_in = virtio_console_pci.clone();
 
         // Handle External Input (e.g. from TUI)
         if let Some(rx) = input_source {
             let serial_in = serial.clone();
-            let console_in = virtio_console_pci.clone();
+            // let console_in = virtio_console_pci.clone();
             let injector_debug = vcpu.injector(); // Clone injector
             let guest_mem_debug = guest_mem.clone();
             let injector_input = vcpu.injector(); // Clone for input kick
 
-            thread::spawn(move || {
-                while let Ok(data) = rx.recv() {
-                    if data.is_empty() {
-                        continue;
-                    }
-
-                    // Check for Debug Magic
-                    if data.len() == 1 && data[0] == 0x1D {
-                        if let Err(e) = injector_debug.dump_debug_state(
-                            &guest_mem_debug,
-                            Some(std::path::Path::new("../../kernels/vmlinux")),
-                        ) {
-                            error!("Failed to debug dump: {e}");
+            thread::Builder::new()
+                .name("vmm-input-loop".to_string())
+                .spawn(move || {
+                    while let Ok(data) = rx.recv() {
+                        if data.is_empty() {
+                            continue;
                         }
-                        continue;
-                    }
 
-                    debug!("Queueing Input: {data:?}");
-                    serial_in.lock().expect("Poisoned lock").queue_input(&data);
-                    console_in
-                        .lock()
-                        .expect("Poisoned lock")
-                        .device_mut()
-                        .queue_input(&data);
-                    let _ = injector_input.kick();
-                }
-            });
+                        // Check for Debug Magic
+                        if data.len() == 1 && data[0] == 0x1D {
+                            if let Err(e) = injector_debug.dump_debug_state(
+                                &guest_mem_debug,
+                                Some(std::path::Path::new("../../kernels/vmlinux")),
+                            ) {
+                                error!("Failed to debug dump: {e}");
+                            }
+                            continue;
+                        }
+
+                        debug!("Queueing Input: {data:?}");
+                        serial_in.lock().expect("Poisoned lock").queue_input(&data);
+                        /*
+                        console_in
+                            .lock()
+                            .expect("Poisoned lock")
+                            .device_mut()
+                            .queue_input(&data);
+                        */
+                        let _ = injector_input.kick();
+                    }
+                })
+                .expect("failed to spawn vmm-input-loop");
         }
         // Synchronization for Debug Dump
         let pause_req = Arc::new(AtomicBool::new(false));
@@ -1059,37 +1049,40 @@ impl Linux64Guest {
             let pause_req = pause_req.clone();
             let paused_ack = paused_ack.clone();
 
-            thread::spawn(move || {
-                let mut signals = signal_hook::iterator::Signals::new([
-                    signal_hook::consts::SIGINT,
-                    signal_hook::consts::SIGHUP,
-                    signal_hook::consts::SIGTERM,
-                ])
-                .expect("Failed to create signals iterator");
-                if let Some(sig) = signals.forever().next() {
-                    info!("Received signal {sig}, requesting VCPU stop...");
-                    pause_req.store(true, Ordering::SeqCst);
-                    let _ = injector_sig.kick();
+            thread::Builder::new()
+                .name("vmm-signal-handler".to_string())
+                .spawn(move || {
+                    let mut signals = signal_hook::iterator::Signals::new([
+                        signal_hook::consts::SIGINT,
+                        signal_hook::consts::SIGHUP,
+                        signal_hook::consts::SIGTERM,
+                    ])
+                    .expect("Failed to create signals iterator");
+                    if let Some(sig) = signals.forever().next() {
+                        info!("Received signal {sig}, requesting VCPU stop...");
+                        pause_req.store(true, Ordering::SeqCst);
+                        let _ = injector_sig.kick();
 
-                    // Wait for Paused Ack
-                    let start = std::time::Instant::now();
-                    while !paused_ack.load(Ordering::SeqCst) {
-                        if start.elapsed().as_secs() > 2 {
-                            error!("Timeout waiting for VCPU pause, dumping anyway...");
-                            break;
+                        // Wait for Paused Ack
+                        let start = std::time::Instant::now();
+                        while !paused_ack.load(Ordering::SeqCst) {
+                            if start.elapsed().as_secs() > 2 {
+                                error!("Timeout waiting for VCPU pause, dumping anyway...");
+                                break;
+                            }
+                            std::thread::yield_now();
                         }
-                        std::thread::yield_now();
-                    }
 
-                    info!("VCPU Paused (or timeout), dumping state...");
-                    if let Err(e) =
-                        injector_sig.dump_debug_state(&guest_mem_sig, Some(&kernel_path_sig))
-                    {
-                        error!("Failed to debug dump: {e}");
+                        info!("VCPU Paused (or timeout), dumping state...");
+                        if let Err(e) =
+                            injector_sig.dump_debug_state(&guest_mem_sig, Some(&kernel_path_sig))
+                        {
+                            error!("Failed to debug dump: {e}");
+                        }
+                        std::process::exit(0);
                     }
-                    std::process::exit(0);
-                }
-            });
+                })
+                .expect("failed to spawn vmm-signal-handler");
         }
 
         if use_stdio {
@@ -1104,11 +1097,13 @@ impl Linux64Guest {
                                 .expect("Poisoned lock")
                                 .queue_input(&buffer);
 
+                            /*
                             console_in
                                 .lock()
                                 .expect("Poisoned lock")
                                 .device_mut()
                                 .queue_input(&buffer);
+                            */
 
                             // Local echo
                             let _ = io::stdout().write(&buffer);
@@ -1134,16 +1129,289 @@ impl Linux64Guest {
         let injector = vcpu.injector();
         let lapic_msr_handle = lapic.clone();
 
+        let ioapic_for_intwindow = ioapic.clone();
+        let pic_for_intwindow = pic.clone();
+        let lapic_for_intwindow = lapic.clone();
+
+        // Track whether we've already requested an interrupt window to avoid repeated calls
+        let int_window_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let int_window_pending_prerun = int_window_pending.clone();
+        let int_window_pending_intwin = int_window_pending.clone();
+        let lapic_pre_run = lapic.clone();
+
+        // Initialize IRQ count for HLT detection
+        // Install a no-op SIGUSR1 handler so that kick() -> pthread_kill(SIGUSR1)
+        // causes nvmm_vcpu_run() to return EINTR instead of terminating the process.
+        // IMPORTANT: SIG_IGN does NOT interrupt system calls. We need a real handler.
+        // We do NOT set SA_RESTART so the ioctl returns EINTR.
+        unsafe {
+            extern "C" fn sigusr1_nop(_sig: libc::c_int) {
+                // No-op to allow EINTR
+            }
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = sigusr1_nop as usize;
+            sa.sa_flags = 0; // No SA_RESTART — we WANT EINTR
+            libc::sigemptyset(&raw mut sa.sa_mask);
+            libc::sigaction(libc::SIGUSR1, &raw const sa, std::ptr::null_mut());
+        }
+
+        // UNBLOCK SIGUSR1 in Main VCPU Thread
+        unsafe {
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &raw const set, std::ptr::null_mut());
+        }
+
+        // Initialize Host Timer for VCPU Wakeup (LAPIC Timer)
+        let mut host_timer: timer_t = std::ptr::null_mut();
+        unsafe {
+            let mut sevp: libc::sigevent = std::mem::zeroed();
+            sevp.sigev_signo = libc::SIGUSR1;
+            sevp.sigev_notify = libc::SIGEV_SIGNAL;
+
+            let res = timer_create(CLOCK_MONOTONIC, &raw mut sevp, &raw mut host_timer);
+            if res != 0 {
+                return Err(anyhow!(
+                    "Failed to create host timer: {:?}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
+
         let mut runner = VcpuRunner::new(vcpu)
             .on_msr(move |msr, is_write, val, npc| {
                 let guest_mem = &guest_mem;
 
                 if is_write && (msr == 0x4b564d01 || msr == 0x4b564d00) {
-                     eprintln!("VMM: MSR Handler Intercept PVClock {msr:#x} val={val:#x}");
+                     debug!("VMM: MSR Handler Intercept PVClock {msr:#x} val={val:#x}");
                      if let Err(e) = handle_pvclock_msr(val, guest_mem) {
                         error!("Failed to handle PVClock MSR: {e}");
                      }
                      return Ok(VmAction::SetRip(npc));
+                }
+
+                // Handle Long Mode MSRs (GS_BASE, KERNEL_GS_BASE, STAR, LSTAR, CSTAR, SFMASK)
+                match msr {
+                    // MSR_IA32_SPEC_CTRL (0x48) - Stub
+                    0x48 => {
+                         if !is_write {
+                            let mut gprs = injector.get_state(sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to get gprs: {e}"))?;
+                            gprs.gprs[regs::GPR_RAX] = 0;
+                            gprs.gprs[regs::GPR_RDX] = 0;
+                            injector.set_state(&gprs, sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to set RAX/RDX: {e}"))?;
+                        }
+                        return Ok(VmAction::SetRip(npc));
+                    }
+                    // MSR_IA32_PRED_CMD (0x49) - Stub (Write Only)
+                    0x49 => {
+                        // Ignore writes
+                        return Ok(VmAction::SetRip(npc));
+                    }
+                    // MSR_IA32_ARCH_CAPABILITIES (0x10A) - Stub
+                    0x10A => {
+                         if !is_write {
+                            let mut gprs = injector.get_state(sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to get gprs: {e}"))?;
+                            gprs.gprs[regs::GPR_RAX] = 0;
+                            gprs.gprs[regs::GPR_RDX] = 0;
+                            injector.set_state(&gprs, sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to set RAX/RDX: {e}"))?;
+                        }
+                        return Ok(VmAction::SetRip(npc));
+                    }
+                    // MSR_AMD_SYSCFG (0xC0010010) - Stub
+                    0xC0010010 => {
+                         if !is_write {
+                            let mut gprs = injector.get_state(sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to get gprs: {e}"))?;
+                            gprs.gprs[regs::GPR_RAX] = 0;
+                            gprs.gprs[regs::GPR_RDX] = 0;
+                            injector.set_state(&gprs, sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to set RAX/RDX: {e}"))?;
+                        }
+                        return Ok(VmAction::SetRip(npc));
+                    }
+                    // MSR_GS_BASE (0xC0000101) -> Mapped to Segment GS Base
+                    0xC0000101 => {
+                        let mut state = injector.get_state(sys::NVMM_X64_STATE_SEGS)
+                            .map_err(|e| anyhow!("Failed to get segs: {e}"))?;
+                        if is_write {
+                            state.segs[sys::NVMM_X64_SEG_GS].base = val;
+                            debug!("VMM: WRMSR GS_BASE val={val:#x}");
+                            injector.set_state(&state, sys::NVMM_X64_STATE_SEGS)
+                                .map_err(|e| anyhow!("Failed to set GS base: {e}"))?;
+                        } else {
+                            let val = state.segs[sys::NVMM_X64_SEG_GS].base;
+                            let mut gprs = injector.get_state(sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to get gprs: {e}"))?;
+                            gprs.gprs[regs::GPR_RAX] = val & 0xFFFFFFFF;
+                            gprs.gprs[regs::GPR_RDX] = val >> 32;
+                            injector.set_state(&gprs, sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to set RAX/RDX: {e}"))?;
+                        }
+                        return Ok(VmAction::SetRip(npc));
+                    }
+                    // MSR_FS_BASE (0xC0000100) -> Mapped to Segment FS Base
+                    0xC0000100 => {
+                        let mut state = injector.get_state(sys::NVMM_X64_STATE_SEGS)
+                            .map_err(|e| anyhow!("Failed to get segs: {e}"))?;
+                        if is_write {
+                            state.segs[sys::NVMM_X64_SEG_FS].base = val;
+                            injector.set_state(&state, sys::NVMM_X64_STATE_SEGS)
+                                .map_err(|e| anyhow!("Failed to set FS base: {e}"))?;
+                        } else {
+                            let val = state.segs[sys::NVMM_X64_SEG_FS].base;
+                            let mut gprs = injector.get_state(sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to get gprs: {e}"))?;
+                            gprs.gprs[regs::GPR_RAX] = val & 0xFFFFFFFF;
+                            gprs.gprs[regs::GPR_RDX] = val >> 32;
+                            injector.set_state(&gprs, sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to set RAX/RDX: {e}"))?;
+                        }
+                        return Ok(VmAction::SetRip(npc));
+                    }
+                    // MSR_KERNEL_GS_BASE (0xC0000102) -> NVMM State MSR
+                    0xC0000102 => {
+                        let mut state = injector.get_state(sys::NVMM_X64_STATE_MSRS)
+                            .map_err(|e| anyhow!("Failed to get msrs: {e}"))?;
+                        if is_write {
+                            state.msrs[sys::NVMM_X64_MSR_KERNELGSBASE] = val;
+                            debug!("VMM: WRMSR KERNEL_GS_BASE val={val:#x}");
+                            injector.set_state(&state, sys::NVMM_X64_STATE_MSRS)
+                                .map_err(|e| anyhow!("Failed to set KERNEL_GS_BASE: {e}"))?;
+                        } else {
+                            let val = state.msrs[sys::NVMM_X64_MSR_KERNELGSBASE];
+                            let mut gprs = injector.get_state(sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to get gprs: {e}"))?;
+                            gprs.gprs[regs::GPR_RAX] = val & 0xFFFFFFFF;
+                            gprs.gprs[regs::GPR_RDX] = val >> 32;
+                            injector.set_state(&gprs, sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to set RAX/RDX: {e}"))?;
+                        }
+                        return Ok(VmAction::SetRip(npc));
+                    }
+                    // MSR_EFER (0xC0000080)
+                    0xC0000080 => {
+                        let mut state = injector.get_state(sys::NVMM_X64_STATE_MSRS)
+                            .map_err(|e| anyhow!("Failed to get msrs: {e}"))?;
+                        if is_write {
+                            state.msrs[sys::NVMM_X64_MSR_EFER] = val;
+                            injector.set_state(&state, sys::NVMM_X64_STATE_MSRS)
+                                .map_err(|e| anyhow!("Failed to set EFER: {e}"))?;
+                        } else {
+                            let val = state.msrs[sys::NVMM_X64_MSR_EFER];
+                            let mut gprs = injector.get_state(sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to get gprs: {e}"))?;
+                            gprs.gprs[regs::GPR_RAX] = val & 0xFFFFFFFF;
+                            gprs.gprs[regs::GPR_RDX] = val >> 32;
+                            injector.set_state(&gprs, sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to set RAX/RDX: {e}"))?;
+                        }
+                        return Ok(VmAction::SetRip(npc));
+                    }
+                    // MTRR Ranges (0x200..0x2FF) - Stub
+                    0x200..=0x2FF | 0x40..=0x4F | 0x390..=0x3BF => {
+                        if !is_write {
+                            // Return 0 for Reads
+                            let mut gprs = injector.get_state(sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to get gprs: {e}"))?;
+                            gprs.gprs[regs::GPR_RAX] = 0;
+                            gprs.gprs[regs::GPR_RDX] = 0;
+                            injector.set_state(&gprs, sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to set RAX/RDX: {e}"))?;
+                        }
+                        // Ignore Writes (Success)
+                        return Ok(VmAction::SetRip(npc));
+                    }
+                    // OSVW (0xC0010140..0xC0010141) - Stub
+                    0xC0010140 | 0xC0010141 => {
+                         if !is_write {
+                            let mut gprs = injector.get_state(sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to get gprs: {e}"))?;
+                            gprs.gprs[regs::GPR_RAX] = 0;
+                            gprs.gprs[regs::GPR_RDX] = 0;
+                            injector.set_state(&gprs, sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to set RAX/RDX: {e}"))?;
+                        }
+                        return Ok(VmAction::SetRip(npc));
+                    }
+                    // MSR_STAR (0xC0000081)
+                    0xC0000081 => {
+                        let mut state = injector.get_state(sys::NVMM_X64_STATE_MSRS)
+                            .map_err(|e| anyhow!("Failed to get msrs: {e}"))?;
+                        if is_write {
+                            state.msrs[sys::NVMM_X64_MSR_STAR] = val;
+                            injector.set_state(&state, sys::NVMM_X64_STATE_MSRS)
+                                .map_err(|e| anyhow!("Failed to set STAR: {e}"))?;
+                        } else {
+                            let val = state.msrs[sys::NVMM_X64_MSR_STAR];
+                            let mut gprs = injector.get_state(sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to get gprs: {e}"))?;
+                            gprs.gprs[regs::GPR_RAX] = val & 0xFFFFFFFF;
+                            gprs.gprs[regs::GPR_RDX] = val >> 32;
+                            injector.set_state(&gprs, sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to set RAX/RDX: {e}"))?;
+                        }
+                        return Ok(VmAction::SetRip(npc));
+                    }
+                    // MSR_LSTAR (0xC0000082)
+                    0xC0000082 => {
+                        let mut state = injector.get_state(sys::NVMM_X64_STATE_MSRS)
+                            .map_err(|e| anyhow!("Failed to get msrs: {e}"))?;
+                        if is_write {
+                            state.msrs[sys::NVMM_X64_MSR_LSTAR] = val;
+                            injector.set_state(&state, sys::NVMM_X64_STATE_MSRS)
+                                .map_err(|e| anyhow!("Failed to set LSTAR: {e}"))?;
+                        } else {
+                            let val = state.msrs[sys::NVMM_X64_MSR_LSTAR];
+                            let mut gprs = injector.get_state(sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to get gprs: {e}"))?;
+                            gprs.gprs[regs::GPR_RAX] = val & 0xFFFFFFFF;
+                            gprs.gprs[regs::GPR_RDX] = val >> 32;
+                            injector.set_state(&gprs, sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to set RAX/RDX: {e}"))?;
+                        }
+                        return Ok(VmAction::SetRip(npc));
+                    }
+                    // MSR_CSTAR (0xC0000083)
+                    0xC0000083 => {
+                        let mut state = injector.get_state(sys::NVMM_X64_STATE_MSRS)
+                            .map_err(|e| anyhow!("Failed to get msrs: {e}"))?;
+                        if is_write {
+                            state.msrs[sys::NVMM_X64_MSR_CSTAR] = val;
+                            injector.set_state(&state, sys::NVMM_X64_STATE_MSRS)
+                                .map_err(|e| anyhow!("Failed to set CSTAR: {e}"))?;
+                        } else {
+                            let val = state.msrs[sys::NVMM_X64_MSR_CSTAR];
+                            let mut gprs = injector.get_state(sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to get gprs: {e}"))?;
+                            gprs.gprs[regs::GPR_RAX] = val & 0xFFFFFFFF;
+                            gprs.gprs[regs::GPR_RDX] = val >> 32;
+                            injector.set_state(&gprs, sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to set RAX/RDX: {e}"))?;
+                        }
+                        return Ok(VmAction::SetRip(npc));
+                    }
+                    // MSR_SFMASK (0xC0000084)
+                    0xC0000084 => {
+                        let mut state = injector.get_state(sys::NVMM_X64_STATE_MSRS)
+                            .map_err(|e| anyhow!("Failed to get msrs: {e}"))?;
+                        if is_write {
+                            state.msrs[sys::NVMM_X64_MSR_SFMASK] = val;
+                            injector.set_state(&state, sys::NVMM_X64_STATE_MSRS)
+                                .map_err(|e| anyhow!("Failed to set SFMASK: {e}"))?;
+                        } else {
+                            let val = state.msrs[sys::NVMM_X64_MSR_SFMASK];
+                            let mut gprs = injector.get_state(sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to get gprs: {e}"))?;
+                            gprs.gprs[regs::GPR_RAX] = val & 0xFFFFFFFF;
+                            gprs.gprs[regs::GPR_RDX] = val >> 32;
+                            injector.set_state(&gprs, sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to set RAX/RDX: {e}"))?;
+                        }
+                        return Ok(VmAction::SetRip(npc));
+                    }
+                    _ => {}
                 }
 
                 if let Some(offset) = is_x2apic_msr(msr) {
@@ -1189,10 +1457,9 @@ impl Linux64Guest {
                 let injector = injector_msr.clone();
                 if msr == 0x1B {
                         if is_write {
-                            // Bit 11 is x2APIC enable. Bit 10 is xAPIC global enable.
-                            // Ensure x2APIC (Bit 11) is NEVER enabled of guest will use MSRs we don't handle.
-                            let filtered_val = val & !(1 << 11);
-                            *apic_base.lock().expect("Poisoned lock") = filtered_val;
+                            // Enable x2APIC if requested.
+                            // let filtered_val = val & !(1 << 11);
+                            *apic_base.lock().expect("Poisoned lock") = val;
                         } else {
                              let val = *apic_base.lock().expect("Poisoned lock");
                              let mut state = injector.get_state(sys::NVMM_X64_STATE_GPRS)
@@ -1214,6 +1481,26 @@ impl Linux64Guest {
                             let mut state = injector.get_state(sys::NVMM_X64_STATE_GPRS)
                                 .map_err(|e| anyhow!("Failed to get state: {e}"))?;
                             state.gprs[regs::GPR_RAX] = 0;
+                            state.gprs[regs::GPR_RDX] = 0;
+                            injector.set_state(&state, sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to set state: {e}"))?;
+                        }
+                        return Ok(VmAction::SetRip(npc));
+                    }
+
+                    // x2APIC MSRs (0x800 - 0x8FF)
+                    if (0x800..=0x8FF).contains(&msr) {
+                        let offset = (u64::from(msr) - 0x800) << 4;
+                        let lapic = lapic_msr_handle.clone(); // Capture LAPIC for closure
+
+                        if is_write {
+                            log::debug!("LAPIC via x2APIC MSR: write offset={offset:#x} val={val:#x}");
+                            lapic.lock().expect("Poisoned").write_reg(offset, val as u32);
+                        } else {
+                            let val = lapic.lock().expect("Poisoned").read_reg(offset);
+                             let mut state = injector.get_state(sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to get state: {e}"))?;
+                            state.gprs[regs::GPR_RAX] = u64::from(val);
                             state.gprs[regs::GPR_RDX] = 0;
                             injector.set_state(&state, sys::NVMM_X64_STATE_GPRS)
                                 .map_err(|e| anyhow!("Failed to set state: {e}"))?;
@@ -1439,13 +1726,43 @@ impl Linux64Guest {
                         if !is_write {
                              let mut state = injector.get_state(sys::NVMM_X64_STATE_GPRS)
                                 .map_err(|e| anyhow!("Failed to get state: {e}"))?;
-                            state.gprs[regs::GPR_RAX] = 0x1; // FAST_STRING
+                            // Bit 0: Fast Strings
+                            // Bit 7: Performance Monitoring Available
+                            // Bit 11: BTS
+                            // Bit 12: PEBS
+                            // Bit 16: SpeedStep
+                            // Bit 18: ENABLE MONITOR FSM
+                            state.gprs[regs::GPR_RAX] = 1 | (1 << 7) | (1 << 11) | (1 << 12) | (1 << 16) | (1 << 18);
                             state.gprs[regs::GPR_RDX] = 0;
                             injector.set_state(&state, sys::NVMM_X64_STATE_GPRS)
                                 .map_err(|e| anyhow!("Failed to set state: {e}"))?;
                         }
                         return Ok(VmAction::SetRip(npc));
                     }
+
+                    // MSR_PLATFORM_INFO (0xCE)
+                    if msr == 0xCE {
+                        if !is_write {
+                             let mut state = injector.get_state(sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to get state: {e}"))?;
+                            // 30:0 - Max Non-Turbo Ratio (e.g. 0x10 = 16 * 100 MHz = 1.6GHz)
+                            // We return 30 (3.0GHz) to match CPUID.
+                            state.gprs[regs::GPR_RAX] = 30 << 8;
+                            state.gprs[regs::GPR_RDX] = 0;
+                            injector.set_state(&state, sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to set state: {e}"))?;
+                        }
+                        return Ok(VmAction::SetRip(npc));
+                    }
+
+                    // TSC Deadline (0x6E0) - Log explicitly if accessed despite CPUID masking
+                    if msr == 0x6E0 {
+                        log::warn!("VMM: Guest accessed TSC-Deadline MSR 0x6E0! (Should be masked)");
+                        return Ok(VmAction::SetRip(npc));
+                    }
+
+
+
 
                     // IA32_FEATURE_CONTROL (0x3A)
                     if msr == 0x3A {
@@ -1460,24 +1777,13 @@ impl Linux64Guest {
                         return Ok(VmAction::SetRip(npc));
                     }
 
-                     // MSR_PLATFORM_INFO (0xCE)
-                    if msr == 0xCE {
-                         if !is_write {
-                             let mut state = injector.get_state(sys::NVMM_X64_STATE_GPRS)
-                                .map_err(|e| anyhow!("Failed to get state: {e}"))?;
-                            state.gprs[regs::GPR_RAX] = 0;
-                            state.gprs[regs::GPR_RDX] = 0;
-                            injector.set_state(&state, sys::NVMM_X64_STATE_GPRS)
-                                .map_err(|e| anyhow!("Failed to set state: {e}"))?;
-                        }
-                        return Ok(VmAction::SetRip(npc));
-                    }
+
 
                 if msr == 0x4b564d01 { // MSR_KVM_SYSTEM_TIME_NEW
                     #[allow(clippy::collapsible_if)]
                     if is_write {
                         if let Err(e) = handle_pvclock_msr(val, guest_mem) {
-                             eprintln!("PVClock MSR logic failed: {e:?}");
+                             debug!("PVClock MSR logic failed: {e:?}");
                         }
                     }
                     return Ok(VmAction::SetRip(npc));
@@ -1510,7 +1816,8 @@ impl Linux64Guest {
                     }
 
                     // Unhandled MSR
-                    debug!("Unhandled MSR access: msr={msr:#x}, is_write={is_write}, val={val:#x}");
+                    // Unhandled MSR
+                    warn!("Unhandled MSR access: msr={msr:#x}, is_write={is_write}, val={val:#x}");
                     Ok(VmAction::SetRip(npc))
             })
             .on_io(move |port, is_in, data, op_size, npc| {
@@ -1589,9 +1896,10 @@ impl Linux64Guest {
                         // Manual fetch fallback
                         if let Ok(state) = injector.get_state(sys::NVMM_X64_STATE_ALL) {
                             let rip = state.gprs[regs::GPR_RIP];
-                            let cr3 = state.crs[2];
+                            let cr3 = state.crs[regs::CR3];
                             let mut code_bytes = [0u8; 15];
                             let mut valid_bytes = 0;
+
                             // Simple fetch loop
                             for (i, byte) in code_bytes.iter_mut().enumerate() {
                                 let gva = rip + i as u64;
@@ -1599,28 +1907,30 @@ impl Linux64Guest {
                                     if let Ok(b) = guest_mem.read_obj::<u8>(GuestAddress(gpa_fe)) {
                                         *byte = b;
                                         valid_bytes += 1;
-                                    } else { break; }
-                                } else { break; }
+                                    } else {
+                                        log::error!("VMM-FETCH: Failed to read RAM at GPA {gpa_fe:#x} (GVA {gva:#x})");
+                                        break;
+                                    }
+                                } else {
+                                    log::error!("VMM-FETCH: Failed to translate GVA {gva:#x} (CR3 {cr3:#x})");
+                                    break;
+                                }
                             }
 
                             if valid_bytes > 0 {
-                                let mut decoder = Decoder::with_ip(64, &code_bytes, rip, DecoderOptions::NONE);
+                                let mut decoder = Decoder::with_ip(64, &code_bytes[..valid_bytes], rip, DecoderOptions::NONE);
                                 if let Some(instruction) = decoder.iter().next() {
                                     let size = instruction.memory_size().size();
                                     let len = instruction.len() as u64;
                                     let (reg, val) = if is_write {
-                                        // For Write: Op0 is destination (Memory), Op1 is Source (Register or Immediate)
-                                        // But wait, for MOV [mem], reg -> Op0=Mem, Op1=Reg.
-                                        // We need the Register from Op1.
                                         let op1 = instruction.op1_register();
                                         if op1 == iced_x86::Register::None {
-                                            // Handle Immediate?
                                             if instruction.op1_kind() == iced_x86::OpKind::Immediate8 {
                                                  (regs::GPR_RAX, Some(u64::from(instruction.immediate8())))
                                             } else if instruction.op1_kind() == iced_x86::OpKind::Immediate32 {
                                                  (regs::GPR_RAX, Some(u64::from(instruction.immediate32())))
                                             } else {
-                                                 (regs::GPR_RAX, None) // Unknown
+                                                 (regs::GPR_RAX, None)
                                             }
                                         } else {
                                             let r = regs::reg_to_gpr(op1);
@@ -1631,16 +1941,25 @@ impl Linux64Guest {
                                     };
 
                                     if len > 0 {
-                                        debug!("Manually decoded MMIO instr at {rip:#x}: len={len}, reg={reg}, size={size}, val={val:?}");
+                                        log::debug!("VMM-FETCH: Manually decoded MMIO at {rip:#x}: {instruction} (len={len}, reg={reg}, size={size})");
                                         (len, reg, size, val)
-                                    } else { (0, regs::GPR_RAX, 4, None) }
-                                } else { (0, regs::GPR_RAX, 4, None) }
-                            } else { (0, regs::GPR_RAX, 4, None) }
-                        } else { (0, regs::GPR_RAX, 4, None) }
+                                    } else {
+                                        (0, regs::GPR_RAX, 4, None)
+                                    }
+                                } else {
+                                    (0, regs::GPR_RAX, 4, None)
+                                }
+                            } else {
+                                (0, regs::GPR_RAX, 4, None)
+                            }
+                        } else {
+                            (0, regs::GPR_RAX, 4, None)
+                        }
                     };
 
-                    if final_len == 0 && inst_len == 0 {
-                        return Err(anyhow!("Failed to decode instruction"));
+                    if final_len == 0 {
+                        let rip = injector.get_state(sys::NVMM_X64_STATE_GPRS).map(|s| s.gprs[regs::GPR_RIP]).unwrap_or(0);
+                        return Err(anyhow!("MMIO Fatal: Failed to decode instruction at RIP {rip:#x}. Hardware provided 0-len, manual fetch failed (likely translation error)."));
                     }
 
                     if is_write {
@@ -1671,75 +1990,206 @@ impl Linux64Guest {
                     }
             })
             .on_pre_run(move |mut injector| {
-                let lapic = lapic.clone();
+                // Diagnostic counter to track on_pre_run call frequency
+                static PRE_RUN_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let count = PRE_RUN_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if count % 100_000 == 0 {
+                    log::debug!("on_pre_run called {count} times");
+                }
+
+                let lapic = lapic_pre_run.clone();
                 let pic = pic.clone();
                 let ioapic = ioapic.clone();
 
+                // Check IF status BEFORE PIT update so we can log it in PIT diagnostics
+                let if_enabled = injector.interrupts_enabled().unwrap_or(false);
+
+                // PIT timer update - check if PIT counter has elapsed and fire IRQs
+                // This was previously in the timer thread but is now synchronous.
+                {
+                    let mut p = pit.lock().expect("Poisoned");
+                    let pit_ticks = p.update_irq();
+                    if pit_ticks > 0 {
+                        static PIT_LOG_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        let pit_count = PIT_LOG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+                        // PIC IRQ 0
+                        pic.lock().expect("Poisoned").set_irq(0, true);
+                        pic.lock().expect("Poisoned").set_irq(0, false);
+
+                        // IOAPIC IRQ 2 (GSI 2 override for ISA IRQ 0)
+                        // Coalesce: only queue a new edge if the previous one was consumed.
+                        // Without this, edge interrupts pile up faster than the guest can
+                        // service them (each injection costs a VM exit), starving the guest.
+                        {
+                            let mut io = ioapic.lock().expect("Poisoned");
+                            if !io.has_pending_edge(2) {
+                                io.set_irq(2, true);
+                                io.set_irq(2, false);
+                            }
+                        }
+
+                        if pit_count < 10 || pit_count % 100 == 0 {
+                            let io = ioapic.lock().expect("Poisoned");
+                            let _has_pending = io.has_pending_interrupts();
+                            let pin2 = io.get_pin_state(2);
+                            drop(io);
+                            let mut p = pic.lock().expect("Poisoned");
+                            let pic_peek = p.peek_external_interrupt();
+                            let pic_state = p.get_master_state();
+                            drop(p);
+                            log::debug!("PIT fired #{pit_count}: IF={if_enabled}, IOAPIC Pin2={pin2}, PIC peek={pic_peek:?}, PIC={pic_state}");
+                        }
+                    }
+                }
+
                 // Optimized Injection: Only check state if pending interrupts exist
+                // NOTE: These must be evaluated AFTER the PIT update above, because
+                // PIT fires pic.set_irq(0, ...) which sets PIC pending state.
                 let timer_peek = lapic.lock().expect("Poisoned").peek_timer();
                 let pic_pending = pic.lock().expect("Poisoned").peek_external_interrupt();
 
-                // Check IF status occasionally or on pending
-                let if_enabled = injector.interrupts_enabled().unwrap_or(false);
+                // if_enabled was already evaluated above (before PIT update)
+
+
+                // Track if any interrupt source has pending when IF=0
+                // Consolidated Interrupt Injection & Window Management
+                let mut int_window_needed = false;
+                let mut injected_any = false;
 
                 if if_enabled {
-                    // Check IOAPIC First
-                    {
+                    let mut lapic_lock = lapic.lock().expect("Poisoned");
+
+                    // 1. Check PIC (Legacy)
+                    if pic_pending.is_some() {
+                        let mut p = pic.lock().expect("Poisoned");
+                        if let Some(vector) = p.get_external_interrupt() {
+                            if vector >= 32 && lapic_lock.can_inject(vector) {
+                                match injector.inject_interrupt(vector) {
+                                    Ok(()) => {
+                                        log::debug!("VMM: PIC injected vector {vector}");
+                                        injected_any = true;
+                                    }
+                                    Err(e) => log::debug!("VMM: PIC inject FAILED {vector}: {e}"),
+                                }
+                            } else if vector >= 32 {
+                                int_window_needed = true; // Blocked by TPR/PPR
+                            }
+                        }
+                    }
+
+                    // 2. Check LAPIC Timer
+                    if !injected_any && timer_peek.is_some() {
+                        // log::error!("VMM: Checking LAPIC Timer...");
+                        if let Some(vector) = lapic_lock.check_timer() {
+                            if vector >= 32 && lapic_lock.can_inject(vector) {
+                                match injector.inject_interrupt(vector) {
+                                    Ok(()) => {
+                                        log::debug!("VMM: LAPIC Timer injected vector {vector}");
+                                        injected_any = true;
+                                    }
+                                    Err(e) => log::debug!("VMM: Timer inject FAILED {vector}: {e}"),
+                                }
+                            } else if vector >= 32 {
+                                int_window_needed = true; // Blocked by TPR/PPR
+                            }
+                        }
+                    }
+
+                    // 3. Check IOAPIC (PIT, VirtIO)
+                    if !injected_any {
                         let mut io = ioapic.lock().expect("Poisoned");
                         let pending = io.get_pending_interrupts();
                         for vector in pending {
-                            if vector < 32 {
-                                eprintln!("VMM: Dropping invalid IOAPIC vector {vector}");
-                                continue;
-                            }
-                            if let Err(e) = injector.inject_interrupt(vector) {
-                                eprintln!("VMM: Failed to inject IOAPIC vector {vector}: {e}");
+                            if vector >= 32 && lapic_lock.can_inject(vector) {
+                                match injector.inject_interrupt(vector) {
+                                    Ok(()) => {
+                                        log::debug!("VMM: IOAPIC injected vector {vector}");
+                                        injected_any = true;
+                                        break; // Injected one, return to run
+                                    }
+                                    Err(e) => log::debug!("VMM: IOAPIC inject FAILED {vector}: {e}"),
+                                }
+                            } else if vector >= 32 {
+                                // Re-queued internally or will be retried on next pre_run
+                                int_window_needed = true;
                             }
                         }
                     }
 
-                    // For external interrupts (PIC/IOAPIC), we should also respect TPR.
-                    // However, IOAPIC/PIC vectors are usually high priority or fixed.
-                    // But if guest sets TPR high, we must not inject.
-                    let can_inject_external = |vec: u8| -> bool {
-                        lapic.lock().expect("Poisoned").can_inject(vec)
-                    };
-
-                    if timer_peek.is_some() || pic_pending.is_some() {
-                        // Priority: PIC (I/O) > Timer to ensure responsiveness.
-                        // 1. Check PIC
-                        if pic_pending.is_some() {
-                            if let Some(vector) = pic.lock().expect("Poisoned").get_external_interrupt() {
-                                if vector >= 32 {
-                                    if can_inject_external(vector) {
-                                        let _ = injector.inject_interrupt(vector);
-                                    }
-                                } else {
-                                    eprintln!("VMM: Dropping invalid PIC vector {vector}");
-                                }
-                            } else {
-                                // eprintln!("VMM: PIC pending but get failed? Masked?");
+                    // 4. VMM Heartbeat (Internal)
+                    if !injected_any {
+                        let now = std::time::Instant::now();
+                        let should_inject_heartbeat = unsafe {
+                            match VMM_TIMER_LAST {
+                                Some(last) => now.duration_since(last).as_micros() >= VMM_TIMER_INTERVAL_US.into(),
+                                None => true,
                             }
-                        } else {
-                            // 2. Check Timer (Only if PIC didn't inject)
-                            #[allow(clippy::collapsible_if)]
-                            if timer_peek.is_some() {
-                                if let Some(vector) = lapic.lock().expect("Poisoned").check_timer() {
-                                    eprintln!("VMM: Injecting LAPIC Timer vector {vector}");
-                                    // check_timer already checks TPR inside LAPIC
-                                    if vector >= 32 {
-                                        let _ = injector.inject_interrupt(vector);
-                                    } else {
-                                        eprintln!("VMM: Dropping invalid LAPIC Timer vector {vector}");
-                                    }
-                                }
+                        };
+                        if should_inject_heartbeat && injector.inject_interrupt(VMM_TIMER_VECTOR).is_ok() {
+                            unsafe {
+                                VMM_TIMER_LAST = Some(now);
                             }
+                            // CRITICAL FIX: DO NOT set ISR for internal heartbeat.
+                            // lapic_lock.set_in_service(VMM_TIMER_VECTOR);
                         }
                     }
                 } else {
-                    // Only log sporadically or it floods
-                    // eprintln!("VMM: Skipping Injection: IF=0 (Pending: PIC={:?} Timer={:?})", pic_pending.is_some(), timer_peek.is_some());
+                    // IF=0: Cannot inject external interrupts. Request window if any pending.
+                    let timer_expired = lapic.lock().expect("Poisoned").is_timer_expired();
+                    if pic_pending.is_some() || timer_expired || ioapic.lock().expect("Poisoned").has_pending_interrupts() {
+                        int_window_needed = true;
+                    }
                 }
+
+                // Consolidated Window Request
+                if int_window_needed && !int_window_pending_prerun.load(std::sync::atomic::Ordering::Relaxed) {
+                    log::debug!(
+                        "VMM: Requesting INT_READY window (IF={if_enabled}, PIC={pic_pending:?}, TimerExpired={}, IOAPICPending={})",
+                        lapic.lock().expect("Poisoned").is_timer_expired(),
+                        ioapic.lock().expect("Poisoned").has_pending_interrupts()
+                    );
+                    int_window_pending_prerun.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let _ = injector.request_interrupt_window();
+                }
+
+                // ARM HOST TIMER based on LAPIC
+                // We do this in on_pre_run so it updates even if VcpuRunner loops on MMIO intercepts
+                unsafe {
+                    let lapic = lapic.lock().expect("Poisoned");
+                    if let Some(deadline) = lapic.peek_timer() {
+                         let now = std::time::Instant::now();
+                         let mut its: itimerspec = std::mem::zeroed();
+
+                         if deadline > now {
+                             let duration = deadline.duration_since(now);
+                             its.it_value.tv_sec =
+                                 i64::try_from(duration.as_secs()).unwrap_or(i64::MAX);
+                             its.it_value.tv_nsec = i64::from(duration.subsec_nanos());
+                         } else {
+                             // Expired already - fire immediately (1ns)
+                             its.it_value.tv_sec = 0;
+                             its.it_value.tv_nsec = 1;
+                         }
+                         // timer_settime(timerid, 0 (rel), &new, NULL)
+                         let res = timer_settime(host_timer, 0, &raw const its, std::ptr::null_mut());
+                         if res != 0 {
+                             error!("Failed to set timer: {:?}", std::io::Error::last_os_error());
+                         } else {
+                             log::debug!(
+                                 "Armed host timer: sec={} nsec={}",
+                                 its.it_value.tv_sec,
+                                 its.it_value.tv_nsec
+                             );
+                         }
+                    } else {
+                        // Disarm
+                        let its: itimerspec = std::mem::zeroed();
+                        timer_settime(host_timer, 0, &raw const its, std::ptr::null_mut());
+                        log::debug!("Disarmed host timer (No LAPIC deadline)");
+                    }
+                }
+
                 Ok(())
             })
             .on_monitor(move |_npc| {
@@ -1752,7 +2202,60 @@ impl Linux64Guest {
                 // We instruct the runner to Wait for Interrupts, then advance RIP.
                 Ok(VmAction::WaitForInterrupt { inst_len: 3 })
             })
+            .on_interrupt_window({
+                let ioapic = ioapic_for_intwindow.clone();
+                let pic = pic_for_intwindow.clone();
+                let lapic = lapic_for_intwindow.clone();
+                let int_window_pending = int_window_pending_intwin.clone();
+                move || {
+                    // INT_READY exit: Guest just enabled IF (executed STI)
+                    // Clear the pending flag so pre_run can request again for future pending
+                    int_window_pending.store(false, std::sync::atomic::Ordering::Relaxed);
+
+                    log::debug!("VMM: INT_READY exit - draining pending interrupts");
+
+                    // Drain pending IOAPIC and PIC interrupts and inject them NOW
+
+                    let mut pending = Vec::new();
+
+                    // Check IOAPIC first
+                    {
+                        let mut io = ioapic.lock().expect("Poisoned");
+                        pending.extend(io.get_pending_interrupts());
+                    }
+
+                    // Check PIC
+                    {
+                        let mut p = pic.lock().expect("Poisoned");
+                        if let Some(vector) = p.get_external_interrupt() && vector >= 32 {
+                                pending.push(vector);
+                        }
+                    }
+
+                    // Check LAPIC Timer (CRITICAL FIX: Ensure timer interrupts are injected!)
+                    {
+                        let mut l = lapic.lock().expect("Poisoned");
+                        if let Some(vector) = l.check_timer() {
+                            log::debug!("VMM: Injecting LAPIC Timer Vector {vector}");
+                            l.set_in_service(vector);
+                            pending.push(vector);
+                        }
+                    }
+
+                     if pending.is_empty() {
+                        log::debug!("VMM: INT_READY - no pending vectors found");
+                         Ok(VmAction::Continue)
+                    } else {
+                        log::debug!("VMM: INT_READY injecting {} vectors: {:?}", pending.len(), pending);
+                         Ok(VmAction::InjectInterrupt(pending))
+                    }
+                }
+            })
             .on_unknown(|reason| {
+                if reason == 0xffff_ffff_ffff_ffff {
+                    log::error!("VMM: Critical hardware error or unhandled exit (0xFFFFFFFF_FFFFFFFF), stopping loop");
+                    return Ok(VmAction::Return(VmExit::Unknown(reason)));
+                }
                 debug!("Unknown Exit {reason:#x}");
                 Ok(VmAction::Continue)
             });
@@ -1776,7 +2279,7 @@ impl Linux64Guest {
                 let injector_kick = runner.vcpu.injector();
 
                 // Spawn Kick Thread for async interruption
-                std::thread::spawn(move || {
+                std::thread::Builder::new().name("vmm-pause-loop".to_string()).spawn(move || {
                     let mut buf = [0u8; 1];
                     loop {
                         match stream_kick.peek(&mut buf) {
@@ -1791,7 +2294,7 @@ impl Linux64Guest {
                             }
                         }
                     }
-                });
+                }).expect("failed to spawn vmm-pause-loop");
 
                 let mut reader = $stream.try_clone().context("Failed to clone scanner")?;
                 let (tx, rx) = std::sync::mpsc::channel();
@@ -1897,6 +2400,9 @@ impl Linux64Guest {
                 .context("Failed to set nonblocking GDB listener")?;
         }
 
+        // Initialize IRQ count for HLT detection
+        let mut last_irq_count = runner.vcpu.interrupt_request_count.load(Ordering::Relaxed);
+
         loop {
             // Poll for GDB connection
             if let Some(listener) = &gdb_listener {
@@ -1918,17 +2424,63 @@ impl Linux64Guest {
                 }
             }
 
-            match runner.run() {
-                Ok(VmExit::Unknown(0)) => {
-                    // NVMM returned NONE (0).
+            // log::info!("VMM: VCPU thread entering runner.run()");
+            let exit_res = runner.run();
+            log::debug!("VMM: VCPU thread returned from runner.run(): {exit_res:?}");
+
+            match exit_res {
+                Ok(exit) => {
                     let rip = runner.vcpu.get_rip().unwrap_or(0);
-                    log::trace!("Unknown(0) exit at {rip:#x}. Continuing...");
+                    // Log almost all exits to see what's happening
+                    if let VmExit::Memory { gpa, .. } = &exit {
+                        if (*gpa & !0xFFF) != 0xFEE00000 && (*gpa & !0xFFF) != 0xFEC00000 {
+                            log::debug!("VCPU Exit: {exit:?} at RIP {rip:#x}");
+                        }
+                    } else if !matches!(exit, VmExit::Interrupted) {
+                        log::debug!("VCPU Exit: {exit:?} at RIP {rip:#x}");
+                    }
+
+                    match exit {
+                        VmExit::Unknown(0) => {
+                            // NVMM returned NONE (0).
+                        }
+                        VmExit::Unknown(reason) => {
+                            log::debug!("Unknown Exit {reason:#x}");
+                        }
+                        VmExit::Shutdown => break,
+                        VmExit::Halted => {
+                            // Get current count
+                            let current_count =
+                                runner.vcpu.interrupt_request_count.load(Ordering::Relaxed);
+                            if current_count != last_irq_count {
+                                last_irq_count = current_count;
+                                continue;
+                            }
+
+                            let mut halted = runner.vcpu.halted.lock().unwrap();
+                            // Re-check under lock
+                            if runner.vcpu.interrupt_request_count.load(Ordering::Relaxed)
+                                != last_irq_count
+                            {
+                                last_irq_count =
+                                    runner.vcpu.interrupt_request_count.load(Ordering::Relaxed);
+                                continue;
+                            }
+
+                            *halted = true;
+                            // Wait for interrupt (max 10ms for safety)
+                            let _ = runner
+                                .vcpu
+                                .condvar
+                                .wait_timeout(halted, std::time::Duration::from_millis(10))
+                                .unwrap();
+
+                            last_irq_count =
+                                runner.vcpu.interrupt_request_count.load(Ordering::Relaxed);
+                        }
+                        _ => {}
+                    }
                 }
-                Ok(VmExit::Unknown(reason)) => {
-                    log::debug!("Unknown Exit {reason:#x}");
-                }
-                Ok(VmExit::Shutdown) => break,
-                Ok(_) => {}
                 Err(e) => return Err(e),
             }
         }
@@ -2164,7 +2716,7 @@ mod tests {
         let shift = pvclock.tsc_shift;
         let flags = pvclock.flags;
 
-        eprintln!("Test PVClock: mul={}", mul);
+        debug!("Test PVClock: mul={}", mul);
         assert_eq!(mul, 2863311530);
         assert_eq!(shift, -1);
         assert_eq!(flags, 1);
@@ -2177,7 +2729,7 @@ fn handle_pvclock_msr(val: u64, guest_mem: &GuestMemoryMmap) -> anyhow::Result<(
     let gpa = val & !1;
     let enabled = (val & 1) != 0;
 
-    eprintln!("VMM: MSR_KVM_SYSTEM_TIME_NEW write: val={val:#x} enabled={enabled}");
+    debug!("VMM: MSR_KVM_SYSTEM_TIME_NEW write: val={val:#x} enabled={enabled}");
 
     if enabled {
         debug!("Enable KVM System Time at {gpa:#x}");
@@ -2193,14 +2745,14 @@ fn handle_pvclock_msr(val: u64, guest_mem: &GuestMemoryMmap) -> anyhow::Result<(
         let pvclock = PvClockVcpuTimeInfo::new(tsc, sys_ns);
         let mul = pvclock.tsc_to_system_mul;
         let shift = pvclock.tsc_shift;
-        eprintln!("VMM: PVClock Mul={mul} Shift={shift}");
+        debug!("VMM: PVClock Mul={mul} Shift={shift}");
 
         // Write to Guest Memory
         guest_mem
             .write_obj(pvclock, vm_memory::GuestAddress(gpa))
             .map_err(|e| anyhow::anyhow!("Failed to write PVClock: {e:?}"))?;
 
-        eprintln!("VMM: Wrote PVClock to {gpa:#x} successfully");
+        debug!("VMM: Wrote PVClock to {gpa:#x} successfully");
     }
     Ok(())
 }

@@ -1,10 +1,7 @@
 use std::borrow::{Borrow, BorrowMut};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
 
 use virtio_bindings::virtio_blk::{
     VIRTIO_BLK_F_BLK_SIZE, VIRTIO_BLK_F_FLUSH, VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_SEG_MAX,
@@ -23,7 +20,7 @@ use crate::devices::virtio::{DeviceType, default_signal_interrupt, signal_level_
 use crate::system::backend::HypervisorBackend;
 use crate::system::vmachine::vcpu::VcpuInjector;
 
-/// Parsed block request that can be sent to the worker thread.
+/// Parsed block request.
 struct ParsedRequest {
     request_type: RequestType,
     sector: u64,
@@ -36,14 +33,7 @@ enum DataSegment {
     Write { data: Vec<u8> },
 }
 
-/// Message sent to the worker thread for pipelined I/O.
-struct WorkerMessage {
-    queue_idx: usize,
-    request: ParsedRequest,
-    head_index: u16,
-}
-
-/// Shared state between VCPU thread and worker thread.
+/// Shared state for Block device.
 struct SharedState {
     config: VirtioConfig<Queue>,
     pic: Option<Arc<Mutex<Pic>>>,
@@ -52,14 +42,11 @@ struct SharedState {
     guest_mem: Option<GuestMemoryMmap>,
 }
 
-/// `VirtIO` Block Device with fully pipelined I/O.
+/// `VirtIO` Block Device with synchronous I/O.
 pub struct BlockDevice<B: HypervisorBackend> {
     state: Arc<Mutex<SharedState>>,
     disk_file: Arc<Mutex<File>>,
     injector: Option<VcpuInjector<B>>,
-    worker_sender: Option<Sender<WorkerMessage>>,
-    worker_thread: Option<JoinHandle<()>>,
-    worker_stop: Arc<AtomicBool>,
 }
 
 impl<B: HypervisorBackend> BlockDevice<B> {
@@ -106,9 +93,6 @@ impl<B: HypervisorBackend> BlockDevice<B> {
             state: Arc::new(Mutex::new(state)),
             disk_file: Arc::new(Mutex::new(disk_file)),
             injector: None,
-            worker_sender: None,
-            worker_thread: None,
-            worker_stop: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -126,82 +110,6 @@ impl<B: HypervisorBackend> BlockDevice<B> {
     pub fn set_level_trigger(&mut self, enabled: bool) {
         let mut state = self.state.lock().expect("Poisoned lock");
         state.level_trigger = enabled;
-    }
-
-    fn spawn_worker(&mut self) {
-        let (tx, rx) = mpsc::channel::<WorkerMessage>();
-        self.worker_sender = Some(tx);
-        self.worker_stop.store(false, Ordering::SeqCst);
-
-        let disk_file = Arc::clone(&self.disk_file);
-        let state = Arc::clone(&self.state);
-        let stop_flag = Arc::clone(&self.worker_stop);
-
-        let handle = thread::spawn(move || {
-            log::info!("VirtIO Block Worker: Started (pipelined mode)");
-
-            loop {
-                let Ok(msg) = rx.recv() else {
-                    log::info!("VirtIO Block Worker: Channel closed, exiting");
-                    break;
-                };
-
-                log::trace!("BLK: Worker got head={}", msg.head_index);
-
-                if stop_flag.load(Ordering::SeqCst) {
-                    log::info!("VirtIO Block Worker: Stop flag set, exiting");
-                    break;
-                }
-
-                // Phase 1: Snapshot state locally (Lock 1)
-                let (mem, pic, irq_line, use_level) = {
-                    let guard = state.lock().expect("Poisoned lock");
-                    if let Some(mem) = guard.guest_mem.clone() {
-                        (mem, guard.pic.clone(), guard.irq_line, guard.level_trigger)
-                    } else {
-                        log::error!("Block Worker: No guest memory");
-                        continue;
-                    }
-                };
-
-                // Phase 2: Perform I/O (Unlocked)
-                let (used_len, _status) = {
-                    let mut file = disk_file.lock().expect("Poisoned lock");
-                    Self::process_parsed_request(&mut file, &msg.request, &mem)
-                };
-
-                {
-                    let mut guard = state.lock().expect("Poisoned lock");
-                    let needs_interrupt =
-                        if let Some(queue) = guard.config.queues.get_mut(msg.queue_idx) {
-                            queue.add_used(&mem, msg.head_index, used_len).is_ok()
-                                && queue.needs_notification(&mem).unwrap_or(true)
-                        } else {
-                            false
-                        };
-
-                    if needs_interrupt {
-                        if use_level {
-                            signal_level_interrupt(&mut guard.config, pic.as_ref(), irq_line);
-                        } else {
-                            default_signal_interrupt(&mut guard.config, pic.as_ref(), irq_line);
-                        }
-                    }
-                }
-            }
-
-            log::info!("VirtIO Block Worker: Exited");
-        });
-
-        self.worker_thread = Some(handle);
-    }
-
-    fn stop_worker(&mut self) {
-        self.worker_stop.store(true, Ordering::SeqCst);
-        self.worker_sender = None;
-        if let Some(handle) = self.worker_thread.take() {
-            let _ = handle.join();
-        }
     }
 
     fn parse_request_from_chain(
@@ -260,6 +168,7 @@ impl<B: HypervisorBackend> BlockDevice<B> {
 
                 for segment in &request.data_segments {
                     if let DataSegment::Read { addr, len } = segment {
+                        log::debug!("VirtIO Block: Reading {} bytes to GPA {:#x}", len, addr.0);
                         let mut buf = vec![0u8; *len as usize];
                         if let Err(e) = disk_file.read_exact_at(&mut buf, offset + total_read) {
                             log::error!("Read failed at offset {}: {e}", offset + total_read);
@@ -327,14 +236,12 @@ impl<B: HypervisorBackend> VirtioDeviceActions for BlockDevice<B> {
     type E = anyhow::Error;
 
     fn activate(&mut self) -> anyhow::Result<()> {
-        log::debug!("VirtIO Block Activated - spawning pipelined worker");
-        self.spawn_worker();
+        log::debug!("VirtIO Block Activated (Synchronous Mode)");
         Ok(())
     }
 
     fn reset(&mut self) -> anyhow::Result<()> {
-        log::debug!("VirtIO Block Reset - stopping worker");
-        self.stop_worker();
+        log::debug!("VirtIO Block Reset");
         Ok(())
     }
 }
@@ -374,7 +281,7 @@ impl<B: HypervisorBackend> VirtioConfigAccess for BlockDevice<B> {
 
 impl<B: HypervisorBackend> VirtioMmioDevice for BlockDevice<B> {
     fn queue_notify(&mut self, val: u32) {
-        log::debug!("VirtIO Block Notify: queue={val} (pipelined)");
+        log::error!("VirtIO Block Notify: queue={val}");
 
         let queue_idx = val as usize;
         let mut state = self.state.lock().expect("Poisoned lock");
@@ -388,56 +295,65 @@ impl<B: HypervisorBackend> VirtioMmioDevice for BlockDevice<B> {
         let irq_line = state.irq_line;
         let use_level = state.level_trigger;
 
-        // Collect all requests first, then release queue borrow
-        let mut requests = Vec::new();
+        let mut needs_interrupt = false;
+
+        // Process requests synchronously
         if let Some(queue) = state.config.queues.get_mut(queue_idx) {
+            let mut processed_count = 0;
+            log::debug!(
+                "VirtIO Block: Checking queue {} (avail_idx={})",
+                queue_idx,
+                queue
+                    .avail_idx(&mem, std::sync::atomic::Ordering::Acquire)
+                    .map(|w| w.0)
+                    .unwrap_or(0)
+            );
             while let Some(mut chain) = queue.pop_descriptor_chain(&mem) {
+                processed_count += 1;
                 let head_index = chain.head_index();
+
                 let request = match Request::parse(&mut chain) {
-                    Ok(r) => r,
+                    Ok(r) => {
+                        log::debug!(
+                            "VirtIO Block Request: type={:?} sector={}",
+                            r.request_type(),
+                            r.sector()
+                        );
+                        r
+                    }
                     Err(e) => {
                         log::error!("Failed to parse block request: {e}");
+                        // Add the descriptor back to the used ring with an error status
+                        let _ = queue.add_used(&mem, head_index, 1); // 1 byte for status
+                        needs_interrupt = true;
                         continue;
                     }
                 };
 
                 let parsed = Self::parse_request_from_chain(&request, &mut chain);
-                requests.push((head_index, parsed));
-            }
-        }
 
-        // Send requests to worker (or process sync)
-        for (head_index, parsed) in requests {
-            if let Some(sender) = &self.worker_sender {
-                let msg = WorkerMessage {
-                    queue_idx,
-                    request: parsed,
-                    head_index,
-                };
-                if sender.send(msg).is_err() {
-                    log::error!("Failed to send to block worker");
-                }
-            } else {
-                // Fallback: process synchronously
+                // Synchronous I/O
                 let (used_len, _) = {
                     let mut file = self.disk_file.lock().expect("Poisoned lock");
                     Self::process_parsed_request(&mut file, &parsed, &mem)
                 };
 
-                let needs_interrupt = if let Some(queue) = state.config.queues.get_mut(queue_idx) {
-                    queue.add_used(&mem, head_index, used_len).is_ok()
-                        && queue.needs_notification(&mem).unwrap_or(true)
-                } else {
-                    false
-                };
+                let _ = queue.add_used(&mem, head_index, used_len);
+                log::debug!("VirtIO Block Request Processed (head={head_index})");
+                needs_interrupt = true; // A request was processed, so an interrupt might be needed
+            }
+            log::debug!("VirtIO Block: Processed {processed_count} requests");
+            needs_interrupt |= queue.needs_notification(&mem).unwrap_or(true);
+            log::debug!("VirtIO Block needs_interrupt={needs_interrupt}");
+        }
 
-                if needs_interrupt {
-                    if use_level {
-                        signal_level_interrupt(&mut state.config, pic.as_ref(), irq_line);
-                    } else {
-                        default_signal_interrupt(&mut state.config, pic.as_ref(), irq_line);
-                    }
-                }
+        if needs_interrupt {
+            if use_level {
+                log::debug!("VirtIO Block Signaling Level Interrupt {irq_line}");
+                signal_level_interrupt(&mut state.config, pic.as_ref(), irq_line);
+            } else {
+                log::debug!("VirtIO Block Signaling Edge Interrupt {irq_line}");
+                default_signal_interrupt(&mut state.config, pic.as_ref(), irq_line);
             }
         }
     }

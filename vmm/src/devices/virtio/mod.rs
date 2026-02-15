@@ -16,7 +16,7 @@ use virtio_bindings::virtio_config::{VIRTIO_F_ACCESS_PLATFORM, VIRTIO_F_VERSION_
 use virtio_bindings::virtio_ids;
 use virtio_bindings::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
 use virtio_device::VirtioConfig;
-use virtio_queue::Queue;
+use virtio_queue::{Queue, QueueOwnedT};
 
 const DEVICE_RESET: u32 = 0x0;
 
@@ -24,6 +24,8 @@ const INTERRUPT_STATUS_USED_RING: u32 = 0x1;
 const INTERRUPT_STATUS_CONFIG_CHANGED: u32 = 0x2;
 
 const VIRTIO_MSI_NO_VECTOR: u16 = 0xffff;
+#[cfg(test)]
+mod console_test;
 pub mod virtio_blk;
 pub mod virtio_console;
 
@@ -186,21 +188,38 @@ pub(crate) enum StoppedWorker<Q> {
     /// reset this is fine since the next activation will replace the queues.
     MissingQueues,
 }
+pub fn signal_guest_interrupt(
+    config: &mut VirtioConfig<Queue>,
+    pic: Option<&Arc<Mutex<Pic>>>,
+    irq_line: u8,
+    level_trigger: bool,
+) {
+    if level_trigger {
+        config
+            .interrupt_status
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(pic) = &pic {
+            let mut p = pic.lock().unwrap();
+            p.set_irq(irq_line, true);
+        }
+    } else {
+        config
+            .interrupt_status
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(pic) = &pic {
+            let mut p = pic.lock().unwrap();
+            p.set_irq(irq_line, true);
+            p.set_irq(irq_line, false);
+        }
+    }
+}
+
 pub fn default_signal_interrupt(
     config: &mut VirtioConfig<Queue>,
     pic: Option<&Arc<Mutex<Pic>>>,
     irq_line: u8,
 ) {
-    config
-        .interrupt_status
-        .store(1, std::sync::atomic::Ordering::SeqCst);
-
-    // Route through PIC (Pulse - Edge Triggered)
-    if let Some(pic) = &pic {
-        let mut p = pic.lock().unwrap();
-        p.set_irq(irq_line, true);
-        p.set_irq(irq_line, false);
-    }
+    signal_guest_interrupt(config, pic, irq_line, false);
 }
 
 pub fn signal_level_interrupt(
@@ -208,14 +227,21 @@ pub fn signal_level_interrupt(
     pic: Option<&Arc<Mutex<Pic>>>,
     irq_line: u8,
 ) {
-    config
-        .interrupt_status
-        .store(1, std::sync::atomic::Ordering::SeqCst);
+    signal_guest_interrupt(config, pic, irq_line, true);
+}
 
-    // Route through PIC (Assert Only - Level Triggered)
-    if let Some(pic) = &pic {
-        let mut p = pic.lock().unwrap();
-        p.set_irq(irq_line, true);
-        // Do NOT de-assert. The ISR read handler will do it.
+/// Safely consumes all available descriptor chains from the queue.
+/// This helper ensures the iterator is created once and consumed fully,
+/// preventing infinite loops where the iterator is recreated in a loop.
+pub fn consume_queue_iterator<F>(queue: &mut Queue, mem: &vm_memory::GuestMemoryMmap, mut f: F)
+where
+    F: FnMut(virtio_queue::DescriptorChain<&vm_memory::GuestMemoryMmap>),
+{
+    if let Ok(iter) = queue.iter(mem) {
+        for chain in iter {
+            f(chain);
+        }
+    } else {
+        // Log error or ignore
     }
 }

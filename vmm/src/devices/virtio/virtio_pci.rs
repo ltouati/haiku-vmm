@@ -64,16 +64,9 @@ where
 {
     fn read_config(&mut self, offset: u32, _len: usize) -> u32 {
         let device_type = self.device.device_type();
-        let device_id = match device_type {
-            1 => 0x1000, // Net
-            2 => 0x1001, // Block
-            3 => 0x1003, // Console
-            4 => 0x1005, // RNG (Legacy ID 0x1005, Modern 4)
-            9 => 0x1009, // 9P
-            _ => 0x1000 + u16::try_from(device_type).unwrap_or(0),
-        };
+        let device_id = 0x1000 + u16::try_from(device_type).unwrap_or(0);
 
-        match offset {
+        let val = match offset {
             0x00 => (u32::from(device_id) << 16) | u32::from(VENDOR_ID), // Vendor/Device
             0x04 => (u32::from(self.status) << 16) | u32::from(self.command),
             0x08 => {
@@ -91,11 +84,15 @@ where
             0x2C => (u32::from(device_type as u16) << 16) | u32::from(VENDOR_ID), // Subsystem ID | Subsystem Vendor ID
             0x3C => 0x00000100 | u32::from(self.interrupt_line), // Interrupt Pin (1) | Interrupt Line
             _ => 0,
-        }
+        };
+        log::debug!(
+            "VirtIO PCI Config READ: offset={offset:#x} val={val:#x} (DevType={device_type})"
+        );
+        val
     }
 
     fn write_config(&mut self, offset: u32, val: u32, _len: usize, _io_mgr: &Mutex<IoManager>) {
-        // println!("VirtIO PCI Config WRITE: offset={:#x}, val={:#x}", offset, val);
+        log::debug!("VirtIO PCI Config WRITE: offset={offset:#x}, val={val:#x}");
         match offset {
             0x04 => {
                 self.command = (val & 0xFFFF) as u16;
@@ -178,11 +175,13 @@ where
             u32::from(data[0])
         } else if data.len() == 4 {
             u32::from_le_bytes([data[0], data[1], data[2], data[3]])
+        } else if data.len() == 2 {
+            u32::from(u16::from_le_bytes([data[0], data[1]]))
         } else {
             u32::from(data[0])
         };
 
-        debug!(
+        log::debug!(
             "VirtIO PCI BAR READ: offset={:#x} len={} val={:#x}",
             offset,
             data.len(),
@@ -199,7 +198,7 @@ where
         } else {
             u32::from(data[0])
         };
-        debug!(
+        log::debug!(
             "VirtIO PCI BAR WRITE: offset={:#x} len={} val={:#x}",
             offset,
             data.len(),
@@ -268,9 +267,14 @@ where
                 current &= !(mask << shift);
                 current |= val << shift;
                 self.selected_queue = current as u16;
+                log::debug!(
+                    "VirtIO PCI Selected Queue: {queue}",
+                    queue = self.selected_queue
+                );
             }
             16..=17 => {
                 // Queue Notify is usually 16-bit
+                log::debug!("VirtIO PCI Queue Notify: {val}");
                 self.device.queue_notify(val);
             }
             18 => {

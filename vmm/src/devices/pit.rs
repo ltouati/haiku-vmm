@@ -122,7 +122,7 @@ impl Channel {
         }
 
         let total_irqs = match self.mode {
-            0 | 1 => u64::from(d >= count),
+            0 | 1 | 4 | 5 => u64::from(d >= count),
             2 | 3 => {
                 if d > 0 {
                     d / count
@@ -280,6 +280,7 @@ impl Pit {
     }
 
     pub fn write(&mut self, port: u16, val: u8) {
+        log::debug!("PIT Write Port {port:#x} Val {val:#x}");
         if port == 0x61 {
             // Speaker control
             self.port61 = val;

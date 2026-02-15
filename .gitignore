@@ -1,3 +1,16 @@
 target/
 .idea/
 kernels/
+*.o
+*.so
+*.a
+*.xz
+*.tar.xz
+*.ext4
+vmlinux*
+initrd*
+initramfs*
+scripts/vm_build/
+*.log
+*.rc
+bzimage

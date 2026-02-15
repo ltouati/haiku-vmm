@@ -204,6 +204,9 @@ impl Pic {
     pub fn set_irq(&mut self, irq: u8, level: bool) {
         // Forward to IOAPIC if present (Legacy IRQ 0-15 -> GSI 0-15)
         if irq < 16 {
+            if irq == 9 {
+                log::debug!("PIC: set_irq(9, level={level}) called, forwarding to IOAPIC");
+            }
             if let Some(ioapic) = &self.ioapic {
                 if let Ok(mut guard) = ioapic.lock() {
                     guard.set_irq(irq as usize, level);
@@ -336,6 +339,16 @@ impl Pic {
         } else {
             Some(master.irq_base.wrapping_add(irq))
         }
+    }
+
+    /// Diagnostic: Get human-readable state of the Master PIC.
+    #[must_use]
+    pub fn get_master_state(&self) -> String {
+        let m = &self.pics[0];
+        format!(
+            "irr={:#04x} imr={:#04x} isr={:#04x} base={:#04x} elcr={:#04x}",
+            m.irr, m.imr, m.isr, m.irq_base, m.elcr
+        )
     }
 
     pub fn get_external_interrupt(&mut self) -> Option<u8> {
@@ -472,12 +485,12 @@ impl Pic {
                     // Non-specific EOI
                     // Clear highest priority ISR bit
                     if let Some(irq) = pic.get_highest_isr() {
-                        eprintln!("PIC {select:?} EOI for IRQ {irq}");
+                        log::debug!("PIC {select:?} EOI for IRQ {irq}");
                         // self.clear_isr(irq, select); // This line was not in the original, but in the diff.
                         // self.update_irq(); // This line was not in the original, but in the diff.
                         pic.isr &= !(1 << irq);
                     } else {
-                        eprintln!("PIC {select:?} EOI Spurious (No ISR)");
+                        log::debug!("PIC {select:?} EOI Spurious (No ISR)");
                     }
                 }
                 0x60 => {
@@ -507,9 +520,11 @@ impl Pic {
             PicInitState::Icw2 => {
                 pic.irq_base = val & 0xF8;
                 pic.init_state = PicInitState::Icw3;
-                eprintln!(
+                log::debug!(
                     "PIC {:?} Base update: {:#x} (Raw val: {:#x})",
-                    select, pic.irq_base, val
+                    select,
+                    pic.irq_base,
+                    val
                 );
             }
             PicInitState::Icw3 => {

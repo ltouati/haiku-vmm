@@ -16,6 +16,7 @@ pub type MsrHandler<'b> = dyn FnMut(u32, bool, u64, u64) -> Result<VmAction> + '
 pub type UnknownHandler<'b> = dyn FnMut(u64) -> Result<VmAction> + 'b;
 pub type MonitorHandler<'b> = dyn FnMut(u64) -> Result<VmAction> + 'b;
 pub type MwaitHandler<'b> = dyn FnMut(u64) -> Result<VmAction> + 'b;
+pub type InterruptWindowHandler<'b> = dyn FnMut() -> Result<VmAction> + 'b;
 pub type PreRunHandler<'b, B> = dyn FnMut(VcpuInjector<B>) -> Result<()> + 'b;
 pub type StatsHandler<'b> = dyn FnMut(VmStatsEvent) + 'b;
 
@@ -34,6 +35,7 @@ pub struct VcpuRunner<'a, 'b, B: HypervisorBackend> {
     unknown_handler: Box<UnknownHandler<'b>>,
     monitor_handler: Box<MonitorHandler<'b>>,
     mwait_handler: Box<MwaitHandler<'b>>,
+    interrupt_window_handler: Box<InterruptWindowHandler<'b>>,
     pre_run_handler: Box<PreRunHandler<'b, B>>,
     stats_handler: Box<StatsHandler<'b>>,
     last_unknown_rip: u64,
@@ -54,6 +56,7 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
             unknown_handler: Self::create_unknown_handler(),
             monitor_handler: Box::new(|_| Ok(VmAction::Continue)),
             mwait_handler: Box::new(|_| Ok(VmAction::Continue)),
+            interrupt_window_handler: Box::new(|| Ok(VmAction::Continue)),
             pre_run_handler: Box::new(|_| Ok(())),
             stats_handler: Box::new(|_| {}),
             last_unknown_rip: 0,
@@ -316,6 +319,15 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
         self
     }
 
+    #[must_use]
+    pub fn on_interrupt_window<F>(mut self, handler: F) -> Self
+    where
+        F: FnMut() -> Result<VmAction> + 'b,
+    {
+        self.interrupt_window_handler = Box::new(handler);
+        self
+    }
+
     pub fn run(&mut self) -> Result<VmExit> {
         loop {
             if let Some(exit) = self.step()? {
@@ -336,6 +348,22 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
             .load(std::sync::atomic::Ordering::Relaxed);
 
         let exit = self.vcpu.run()?;
+        if let VmExit::Io { port: _port, .. } = exit {
+            // TEMP: Log ALL IO, even serial, to catch the panic message byte-by-byte
+            if true {
+                let rflags = self
+                    .vcpu
+                    .get_state(crate::system::vmachine::regs::STATE_GPRS)
+                    .unwrap()
+                    .gprs[crate::system::vmachine::regs::GPR_RFLAGS];
+                log::debug!(
+                    "VCPU Exit: {exit:?} (RFLAGS={rflags:#x}, IF={})",
+                    (rflags & 0x200) != 0
+                );
+            }
+        } else {
+            log::debug!("VCPU Exit: {exit:?}");
+        }
         (self.stats_handler)(VmStatsEvent::Exit(format!("{exit:?}")));
 
         let action = match exit {
@@ -384,6 +412,7 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
             VmExit::WrMsr { msr, val, npc } => (self.msr_handler)(msr, true, val, npc)?,
             VmExit::Monitor { npc } => (self.monitor_handler)(npc)?,
             VmExit::Mwait { npc } => (self.mwait_handler)(npc)?,
+            VmExit::InterruptWindow => (self.interrupt_window_handler)()?,
             VmExit::Halted => {
                 let mut halted = self.vcpu.halted.lock().unwrap();
 
@@ -441,11 +470,17 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
                 mask,
                 advance_rip,
             } => {
-                let mut state = self.vcpu.get_state(NVMM_X64_STATE_ALL)?;
+                let mut state = self.vcpu.get_state(regs::STATE_GPRS)?;
                 let old_val = state.gprs[reg];
                 state.gprs[reg] = (old_val & !mask) | (val & mask);
-                state.gprs[regs::GPR_RIP] = state.gprs[regs::GPR_RIP].wrapping_add(advance_rip);
-                self.vcpu.set_state(&state, NVMM_X64_STATE_ALL)?;
+                let old_rip = state.gprs[regs::GPR_RIP];
+                state.gprs[regs::GPR_RIP] = old_rip.wrapping_add(advance_rip);
+                log::debug!(
+                    "WriteRegAndContinue: Reg[{reg}] {old_val:#x}->{:#x}, RIP {old_rip:#x}->{:#x}",
+                    state.gprs[reg],
+                    state.gprs[regs::GPR_RIP]
+                );
+                self.vcpu.set_state(&state, regs::STATE_GPRS)?;
                 Ok(None)
             }
             VmAction::WriteRegMasked {
@@ -454,11 +489,11 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
                 mask,
                 next_rip,
             } => {
-                let mut state = self.vcpu.get_state(NVMM_X64_STATE_ALL)?;
+                let mut state = self.vcpu.get_state(regs::STATE_GPRS)?;
                 let old_val = state.gprs[reg];
                 state.gprs[reg] = (old_val & !mask) | (val & mask);
                 state.gprs[regs::GPR_RIP] = next_rip;
-                self.vcpu.set_state(&state, NVMM_X64_STATE_ALL)?;
+                self.vcpu.set_state(&state, regs::STATE_GPRS)?;
                 Ok(None)
             }
             VmAction::WaitForInterrupt { inst_len } => {
@@ -495,6 +530,17 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
                 self.vcpu.advance_rip(inst_len)?;
                 Ok(None)
             }
+            VmAction::InjectInterrupt(vectors) => {
+                let mut injector = self.vcpu.injector();
+                for vector in vectors {
+                    if let Err(e) = injector.inject_interrupt(vector) {
+                        error!("InjectInterrupt: Failed to inject vector {vector}: {e}");
+                    } else {
+                        log::debug!("VMM: InjectInterrupt - injected vector {vector}");
+                    }
+                }
+                Ok(None)
+            }
         }
     }
 
@@ -511,7 +557,7 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
 
         if self.unknown_exit_count > 1 && self.unknown_exit_count % 1000 == 0 {
             log::warn!(
-                "Unknown Exit Loop detected at {rip:#x} count={}",
+                "Unknown Exit Loop detected at {rip:#x} count={} reason={reason:#x}",
                 self.unknown_exit_count
             );
         }

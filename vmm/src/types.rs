@@ -31,6 +31,7 @@ pub enum VmExit {
     Mwait {
         npc: u64,
     },
+    InterruptWindow,
     Shutdown,
     Unknown(u64),
 }
@@ -56,5 +57,7 @@ pub enum VmAction {
         inst_len: u64,
     },
     Shutdown,
+    /// Request immediate interrupt injection (used by `INT_READY` handler)
+    InjectInterrupt(Vec<u8>),
     Return(VmExit),
 }

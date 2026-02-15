@@ -7,6 +7,7 @@ use crate::types::VmExit;
 use crate::utils::translate_gva;
 use anyhow::{Result, anyhow};
 use log::debug;
+use std::fmt::Write;
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -103,6 +104,13 @@ impl<'a, B: HypervisorBackend> Vcpu<'a, B> {
             // Apply refinement
             refine(&mut entry);
 
+            // Mask FSGSBASE (Bit 0 of EBX, Leaf 7, Subleaf 0)
+            // This forces Guest to use WRMSR to set GS_BASE, which we intercept.
+            if entry.leaf == 7 && entry.sub_leaf.unwrap_or(0) == 0 {
+                entry.ebx &= !1;
+                debug!("CPUID Leaf 7: Masking FSGSBASE to force WRMSR usage");
+            }
+
             // Debug Log important leaves
             if entry.leaf == 0 || entry.leaf == 1 || entry.leaf == 0x80000000 {
                 debug!(
@@ -137,6 +145,15 @@ impl<'a, B: HypervisorBackend> Vcpu<'a, B> {
             self.machine
                 .backend
                 .set_vcpu_state(&mut self.machine.raw, &mut self.raw, state, flags)
+        }
+    }
+
+    /// Request Exit when Interrupts are enabled.
+    pub fn request_interrupt_window(&mut self) -> Result<()> {
+        unsafe {
+            self.machine
+                .backend
+                .request_interrupt_window(&mut self.machine.raw, &mut self.raw)
         }
     }
 
@@ -203,6 +220,11 @@ impl<'a, B: HypervisorBackend> Vcpu<'a, B> {
     pub fn advance_rip(&mut self, len: u64) -> Result<()> {
         let mut state = self.get_state(NVMM_X64_STATE_ALL)?;
         state.gprs[regs::GPR_RIP] += len;
+
+        // Reset flags that are normally cleared after an instruction executes successfully
+        state.gprs[regs::GPR_RFLAGS] &= !0x10000; // Clear RF (Resume Flag)
+        state.intr.set_int_shadow(false);
+
         self.set_state(&state, NVMM_X64_STATE_ALL)
     }
 }
@@ -239,6 +261,7 @@ impl<B: HypervisorBackend> VcpuInjector<B> {
     pub fn inject_interrupt(&mut self, vector: u8) -> Result<()> {
         // Increment interrupt request count to avoid race condition with HLT
         self.interrupt_request_count.fetch_add(1, Ordering::Relaxed);
+        //log::info!("VMM: Injecting Interrupt Vector {vector}");
 
         // Wake up if halted
         {
@@ -256,10 +279,6 @@ impl<B: HypervisorBackend> VcpuInjector<B> {
                 return Err(io::Error::last_os_error().into());
             }
         }
-
-        // Also kick the thread
-        self.stop()?;
-
         Ok(())
     }
 
@@ -271,11 +290,26 @@ impl<B: HypervisorBackend> VcpuInjector<B> {
             *halted = false;
             self.condvar.notify_all();
         }
-        self.stop()
+
+        // Also signal the VCPU thread to interrupt nvmm_vcpu_run() ioctl.
+        // Without this, a running VCPU (e.g. in a PAUSE spin loop) will never
+        // exit and the pre_run handler will never get to inject pending interrupts.
+        let tid = self.tid.load(Ordering::Relaxed);
+        if tid != 0 {
+            let current_tid = unsafe { usize::try_from(libc::pthread_self()).unwrap() };
+            if current_tid != tid {
+                unsafe {
+                    libc::pthread_kill(tid as libc::pthread_t, libc::SIGUSR1);
+                }
+            }
+        }
+
+        Ok(())
     }
 
     /// Stop the VCPU (signal only).
     pub fn stop(&self) -> Result<()> {
+        debug!("VMM: Stopping VCPU");
         let tid = self.tid.load(Ordering::Relaxed);
         if tid != 0 {
             // Avoid signaling ourselves if we are running on the VCPU thread
@@ -284,11 +318,8 @@ impl<B: HypervisorBackend> VcpuInjector<B> {
             if current_tid == tid {
                 return Ok(());
             }
-
-            // Send SIGUSR1 to the VCPU thread
-            unsafe {
-                libc::pthread_kill(tid as libc::pthread_t, libc::SIGUSR1);
-            }
+        } else {
+            panic!("VCPU thread not running!");
         }
         Ok(())
     }
@@ -322,6 +353,13 @@ impl<B: HypervisorBackend> VcpuInjector<B> {
         }
     }
 
+    pub fn request_interrupt_window(&self) -> Result<()> {
+        unsafe {
+            self.backend
+                .request_interrupt_window(&mut *self.machine, &mut *self.vcpu)
+        }
+    }
+
     /// Dump debug state with stack trace
     pub fn dump_debug_state<M: GuestMemory>(
         &self,
@@ -338,35 +376,35 @@ impl<B: HypervisorBackend> VcpuInjector<B> {
         let rflags = state.gprs[regs::GPR_RFLAGS];
         let if_set = (rflags & (1 << 9)) != 0;
 
-        println!("RIP: {rip:016x}");
-        println!("RBP: {rbp:016x}");
-        println!("CR3: {cr3:016x}");
-        println!("RFLAGS: {rflags:016x} (IF={if_set})");
+        debug!("RIP: {rip:016x}");
+        debug!("RBP: {rbp:016x}");
+        debug!("CR3: {cr3:016x}");
+        debug!("RFLAGS: {rflags:016x} (IF={if_set})");
 
         // Walk Stack
         let mut stack_ips = Vec::new();
         stack_ips.push(rip);
 
         let mut current_rbp_gva = rbp;
-        // Print Raw Stack (RSP)
         // Helps finding RAs when RBP chain is broken (e.g. optimized spinlocks)
-        println!("\nRaw Stack Dump (RSP: {rsp:#x}, CR3: {cr3:#x}):");
+        debug!("Raw Stack Dump (RSP: {rsp:#x}, CR3: {cr3:#x}):");
+        let mut dump = String::new();
         for i in 0..32 {
             let addr_gva = rsp.wrapping_add(i * 8);
             if let Some(addr_gpa) = translate_gva(mem, cr3, addr_gva) {
                 if let Ok(val) = mem.read_obj::<u64>(GuestAddress(addr_gpa)) {
                     if i % 4 == 0 {
-                        print!("\n{addr_gva:#018x}: ");
+                        let _ = write!(dump, "\n{addr_gva:#018x}: ");
                     }
-                    print!("{val:#018x} ");
+                    let _ = write!(dump, "{val:#018x} ");
                 } else {
-                    print!("?????????????????? ");
+                    dump.push_str("?????????????????? ");
                 }
             } else {
-                print!("UNMAPPED           ");
+                dump.push_str("UNMAPPED           ");
             }
         }
-        println!("\n");
+        debug!("{dump}");
 
         for _ in 0..20 {
             if current_rbp_gva == 0 || current_rbp_gva & 1 != 0 {
@@ -402,7 +440,7 @@ impl<B: HypervisorBackend> VcpuInjector<B> {
         if !stack_ips.is_empty() {
             // Only try addr2line if we have a kernel path
             if let Some(path) = kernel_path {
-                println!("\nStack Trace:");
+                debug!("Stack Trace:");
                 let mut cmd = std::process::Command::new("addr2line");
                 cmd.arg("-e").arg(path).arg("-f");
 
@@ -417,17 +455,17 @@ impl<B: HypervisorBackend> VcpuInjector<B> {
                         for (i, ip) in stack_ips.iter().enumerate() {
                             let func = lines.get(i * 2).unwrap_or(&"??");
                             let file = lines.get(i * 2 + 1).unwrap_or(&"??");
-                            println!("#{i:<2} {ip:#018x} in {func} at {file}");
+                            debug!("#{i:<2} {ip:#018x} in {func} at {file}");
                         }
                     }
                     Err(e) => {
-                        println!("Failed to run addr2line: {e}");
+                        debug!("Failed to run addr2line: {e}");
                     }
                 }
             } else {
-                println!("\nStack Trace (IPs only):");
+                debug!("Stack Trace (IPs only):");
                 for (i, ip) in stack_ips.iter().enumerate() {
-                    println!("#{i:<2} {ip:#018x}");
+                    debug!("#{i:<2} {ip:#018x}");
                 }
             }
         }
