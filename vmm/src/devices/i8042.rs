@@ -1,4 +1,4 @@
-use log::info;
+use log::debug;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -80,7 +80,7 @@ impl<B: HypervisorBackend> I8042Wrapper<B> {
 
         if let Some(pic) = self.pic.as_ref().filter(|_| (self.control & ctrl_bit) != 0) {
             let mut p = pic.lock().unwrap();
-            info!("I8042: Pulsing IRQ {irq} (val: {byte:#x}, aux: {is_aux})");
+            debug!("I8042: Pulsing IRQ {irq} (val: {byte:#x}, aux: {is_aux})");
             p.set_irq(irq, true);
             p.set_irq(irq, false);
         }
@@ -114,7 +114,7 @@ impl<B: HypervisorBackend> MutDevicePio for I8042Wrapper<B> {
             let val = self.pop_byte().unwrap_or(0);
             data[0] = val;
             let status = self.status;
-            info!("I8042 Read Data: {val:#x} (Status: {status:#x})");
+            debug!("I8042 Read Data: {val:#x} (Status: {status:#x})");
         }
     }
 
@@ -134,114 +134,114 @@ impl<B: HypervisorBackend> MutDevicePio for I8042Wrapper<B> {
         }
 
         if is_cmd {
-            info!("I8042 Write Command: {val:#x}");
+            debug!("I8042 Write Command: {val:#x}");
             match val {
                 CMD_RESET_CPU => {
-                    info!("I8042: CPU Reset requested");
+                    debug!("I8042: CPU Reset requested");
                     self.reset_evt.store(true, Ordering::SeqCst);
                 }
                 CMD_READ_CTR => {
                     let ctrl = self.control;
                     self.flush_buf();
                     self.push_byte(ctrl, false);
-                    info!("I8042: CMD_READ_CTR -> {ctrl:#x}");
+                    debug!("I8042: CMD_READ_CTR -> {ctrl:#x}");
                 }
                 CMD_WRITE_CTR => {
                     self.cmd = val;
-                    info!("I8042: CMD_WRITE_CTR (Expect Data)");
+                    debug!("I8042: CMD_WRITE_CTR (Expect Data)");
                 }
                 CMD_READ_OUTP => {
                     let outp = self.outp;
                     self.flush_buf();
                     self.push_byte(outp, false);
-                    info!("I8042: CMD_READ_OUTP -> {outp:#x}");
+                    debug!("I8042: CMD_READ_OUTP -> {outp:#x}");
                 }
                 CMD_WRITE_OUTP => {
                     self.cmd = val;
-                    info!("I8042: CMD_WRITE_OUTP (Expect Data)");
+                    debug!("I8042: CMD_WRITE_OUTP (Expect Data)");
                 }
                 CMD_AUX_LOOP => {
                     self.cmd = val;
-                    info!("I8042: CMD_AUX_LOOP (Expect Data)");
+                    debug!("I8042: CMD_AUX_LOOP (Expect Data)");
                 }
                 CMD_KBD_LOOP => {
                     self.cmd = val;
-                    info!("I8042: CMD_KBD_LOOP (Expect Data)");
+                    debug!("I8042: CMD_KBD_LOOP (Expect Data)");
                 }
                 CMD_AUX_WRITE => {
                     self.cmd = val;
-                    info!("I8042: CMD_AUX_WRITE (Expect Data)");
+                    debug!("I8042: CMD_AUX_WRITE (Expect Data)");
                 }
                 CMD_AUX_DISABLE => {
                     self.control |= CB_AUX_DIS;
-                    info!("I8042: Disable AUX");
+                    debug!("I8042: Disable AUX");
                 }
                 CMD_AUX_ENABLE => {
                     self.control &= !CB_AUX_DIS;
-                    info!("I8042: Enable AUX");
+                    debug!("I8042: Enable AUX");
                 }
                 CMD_AUX_TEST => {
                     self.flush_buf();
                     self.push_byte(0x00, false); // OK
-                    info!("I8042: AUX Interface Test -> 0x00");
+                    debug!("I8042: AUX Interface Test -> 0x00");
                 }
                 CMD_KBD_DISABLE => {
                     self.control |= CB_KBD_DIS;
-                    info!("I8042: Disable KBD");
+                    debug!("I8042: Disable KBD");
                 }
                 CMD_KBD_ENABLE => {
                     self.control &= !CB_KBD_DIS;
-                    info!("I8042: Enable KBD");
+                    debug!("I8042: Enable KBD");
                 }
                 CMD_SELF_TEST => {
                     self.flush_buf();
                     self.push_byte(0x55, false); // Passed
-                    info!("I8042: Self Test -> 0x55");
+                    debug!("I8042: Self Test -> 0x55");
                 }
                 CMD_INTERFACE_TEST => {
                     self.flush_buf();
                     self.push_byte(0x00, false); // OK
-                    info!("I8042: Keyboard Interface Test -> 0x00");
+                    debug!("I8042: Keyboard Interface Test -> 0x00");
                 }
                 _ => {
-                    info!("I8042: Ignored Command {val:#x}");
+                    debug!("I8042: Ignored Command {val:#x}");
                 }
             }
         } else {
             // Data Port 0x60
             let cmd = self.cmd;
-            info!("I8042 Write Data: {val:#x} (Pending Cmd: {cmd:#x})");
+            debug!("I8042 Write Data: {val:#x} (Pending Cmd: {cmd:#x})");
 
             match self.cmd {
                 CMD_WRITE_CTR => {
                     self.control = val;
-                    info!("I8042: Control set to {val:#x}");
+                    debug!("I8042: Control set to {val:#x}");
                     self.cmd = 0;
                 }
                 CMD_WRITE_OUTP => {
                     self.outp = val;
-                    info!("I8042: Output set to {val:#x}");
+                    debug!("I8042: Output set to {val:#x}");
                     self.cmd = 0;
                 }
                 CMD_AUX_LOOP => {
                     self.flush_buf();
                     // Return it as AUX data
                     self.push_byte(val, true);
-                    info!("I8042: Loopback (AUX) {val:#x}");
+                    debug!("I8042: Loopback (AUX) {val:#x}");
                     self.cmd = 0;
                 }
                 CMD_KBD_LOOP => {
                     self.flush_buf();
                     // Return it as KBD data
                     self.push_byte(val, false);
-                    info!("I8042: Loopback (KBD) {val:#x}");
+                    debug!("I8042: Loopback (KBD) {val:#x}");
                     self.cmd = 0;
                 }
                 CMD_AUX_WRITE => {
                     // Send ACK back for the parameter
                     self.flush_buf();
                     self.push_byte(0xFA, true);
-                    info!("I8042: Forwarded data to AUX: {val:#x}, sending ACK");
+                    debug!("I8042: Forwarded data to AUX: {val:#x}, sending ACK");
                     self.cmd = 0;
                 }
                 0 => {
@@ -251,14 +251,14 @@ impl<B: HypervisorBackend> MutDevicePio for I8042Wrapper<B> {
                     if (self.control & CB_KBD_DIS) == 0 {
                         self.flush_buf();
                         self.push_byte(0xFA, false);
-                        info!("I8042: Keyboard Reset/Cmd {val:#x}, sending ACK");
+                        debug!("I8042: Keyboard Reset/Cmd {val:#x}, sending ACK");
                     } else {
-                        info!("I8042: Keyboard Data {val:#x} ignored (disabled)");
+                        debug!("I8042: Keyboard Data {val:#x} ignored (disabled)");
                     }
                 }
                 _ => {
                     let cmd = self.cmd;
-                    info!("I8042: Data {val:#x} for cmd {cmd:#x} swallowed");
+                    debug!("I8042: Data {val:#x} for cmd {cmd:#x} swallowed");
                     self.cmd = 0;
                 }
             }
