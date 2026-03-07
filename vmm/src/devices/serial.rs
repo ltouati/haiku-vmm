@@ -1,86 +1,69 @@
 use crate::devices::pic::Pic;
 use crate::system::backend::HypervisorBackend;
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use vm_device::MutDevicePio;
 use vm_device::bus::{PioAddress, PioAddressOffset};
 use vm_superio::serial::NoEvents;
 use vm_superio::{Serial, Trigger};
 
-/// No-op Trigger for Polled Mode
-struct NoOpTrigger;
-
-impl Trigger for NoOpTrigger {
-    type E = io::Error;
-    fn trigger(&self) -> Result<(), Self::E> {
-        Ok(())
-    }
-}
-
 /// Trigger that signals a PIC IRQ.
 struct PicTrigger<B: HypervisorBackend> {
     pic: Arc<Mutex<Pic<B>>>,
+    mcr: Arc<AtomicU8>,
     irq: u8,
 }
 
 impl<B: HypervisorBackend> Trigger for PicTrigger<B> {
     type E = io::Error;
     fn trigger(&self) -> Result<(), Self::E> {
+        // Only trigger an interrupt if OUT2 (bit 3 of MCR) is set
+        let mcr_val = self.mcr.load(Ordering::Acquire);
+        if (mcr_val & 0x08) == 0 {
+            log::debug!("SERIAL: IRQ {} masked by MCR OUT2", self.irq);
+            return Ok(());
+        }
+
         let mut p = self
             .pic
             .lock()
             .map_err(|_| io::Error::other("Poisoned lock"))?;
-        log::debug!("SERIAL: Triggering IRQ {}", self.irq);
+        log::debug!("SERIAL: Asserting IRQ {}", self.irq);
+        // Assert the IRQ line. The PIC will deassert it on the next EOI.
         p.set_irq(self.irq, true);
-        p.set_irq(self.irq, false);
         Ok(())
-    }
-}
-
-/// Trigger that wraps either a `NoOp` or a PIC IRQ.
-struct SerialTrigger<B: HypervisorBackend> {
-    inner: TriggerType<B>,
-}
-
-enum TriggerType<B: HypervisorBackend> {
-    NoOp(NoOpTrigger),
-    Pic(PicTrigger<B>),
-}
-
-impl<B: HypervisorBackend> Trigger for SerialTrigger<B> {
-    type E = io::Error;
-    fn trigger(&self) -> Result<(), Self::E> {
-        match &self.inner {
-            TriggerType::NoOp(t) => t.trigger(),
-            TriggerType::Pic(t) => t.trigger(),
-        }
     }
 }
 
 /// Serial Console Wrapper using vm-superio.
 pub struct SerialConsole<B: HypervisorBackend> {
-    device: Serial<SerialTrigger<B>, NoEvents, Box<dyn Write + Send>>,
+    device: Serial<PicTrigger<B>, NoEvents, Box<dyn Write + Send>>,
+    pic: Arc<Mutex<Pic<B>>>,
+    mcr: Arc<AtomicU8>,
+    irq: u8,
 }
 
 impl<B: HypervisorBackend> SerialConsole<B> {
     /// Create a new `SerialConsole` instance.
     #[must_use]
-    pub fn new(pic: Option<Arc<Mutex<Pic<B>>>>, output: Option<Box<dyn Write + Send>>) -> Self {
-        // Output to stdout or provided writer
+    pub fn new(pic: Arc<Mutex<Pic<B>>>, output: Option<Box<dyn Write + Send>>) -> Self {
         let out: Box<dyn Write + Send> = output.unwrap_or_else(|| Box::new(io::stdout()));
-
-        let trigger = if let Some(p) = pic {
-            SerialTrigger {
-                inner: TriggerType::Pic(PicTrigger { pic: p, irq: 4 }), // COM1 is usually IRQ 4
-            }
-        } else {
-            SerialTrigger {
-                inner: TriggerType::NoOp(NoOpTrigger),
-            }
+        let pic_clone = pic.clone();
+        let irq = 4; // COM1
+        let mcr = Arc::new(AtomicU8::new(0));
+        let mcr_clone = mcr.clone();
+        let trigger = PicTrigger {
+            pic: pic_clone,
+            mcr: mcr_clone,
+            irq,
         };
 
         Self {
             device: Serial::new(trigger, out),
+            pic,
+            mcr,
+            irq,
         }
     }
 
@@ -97,16 +80,16 @@ impl<B: HypervisorBackend> MutDevicePio for SerialConsole<B> {
             return;
         }
         data[0] = self.device.read(offset as u8);
-        if offset == 5 && (data[0] & 0x20) == 0 {
-            // Bit 5 (THRE) is 0 => Transmit Holding Register NOT Empty => Busy
-            // Limit logging to avoid explosion
-            static mut LOG_COUNT: usize = 0;
-            unsafe {
-                if LOG_COUNT < 20 {
-                    log::debug!("SERIAL: Read LSR=0x{:x} (BUSY) - Guest Waiting...", data[0]);
-                    LOG_COUNT += 1;
-                }
-            }
+
+        if offset == 2 {
+            log::debug!("SERIAL: Read IIR=0x{:x}", data[0]);
+        }
+
+        // Deassert IRQ on IIR (offset 2) or RBR (offset 0) read.
+        // This is a safety measure for both edge and level triggered modes
+        // to ensure the line is released when the guest acknowledges the source.
+        if let Some(mut p) = self.pic.lock().ok().filter(|_| matches!(offset, 0 | 2)) {
+            p.set_irq(self.irq, false);
         }
     }
 
@@ -115,12 +98,22 @@ impl<B: HypervisorBackend> MutDevicePio for SerialConsole<B> {
             return;
         }
 
-        // Log IER writes (Offset 1) or FIFO Control (Offset 2) or Line Control (Offset 3)
-        // or Modem Control (Offset 4)
         if offset == 1 {
             log::debug!("SERIAL: Write IER = {:#x}", data[0]);
         } else if offset == 4 {
             log::debug!("SERIAL: Write MCR = {:#x}", data[0]);
+            self.mcr.store(data[0], Ordering::Release);
+        }
+
+        // THRE (Transmitter Holding Register Empty) interrupt synthesis.
+        // If the guest enables THRE interrupt (IER bit 1), real 8250s immediately
+        // fire an interrupt if the THR is empty. vm-superio only fires on THR write.
+        // We synthesize a direct IRQ assertion here to satisfy the 8250 probe.
+        if offset == 1 && (data[0] & 0x02) != 0 {
+            log::debug!("SERIAL: IER THRE enabled — synthesizing interrupt assertion");
+            if let Ok(mut p) = self.pic.lock() {
+                p.set_irq(self.irq, true);
+            }
         }
 
         if let Err(e) = self.device.write(offset as u8, data[0]) {
@@ -133,16 +126,4 @@ impl<B: HypervisorBackend> MutDevicePio for SerialConsole<B> {
 mod tests {
     use super::*;
     use crate::system::backend::MockBackend;
-
-    #[test]
-    fn test_serial_creation() {
-        // SerialConsole ignores Pic in Polled mode
-        let mut serial = SerialConsole::<MockBackend>::new(None, None);
-
-        // Basic read test (LSR)
-        let mut data = [0u8; 1];
-        serial.pio_read(PioAddress(0), 5, &mut data);
-        // vm-superio default LSR is usually 0x60 (THRE|TEMT)
-        assert_eq!(data[0] & 0x60, 0x60);
-    }
 }

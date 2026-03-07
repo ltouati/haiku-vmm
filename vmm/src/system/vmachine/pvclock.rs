@@ -21,8 +21,8 @@ impl PvClockVcpuTimeInfo {
     pub fn new(tsc_timestamp: u64, system_time_ns: u64) -> Self {
         // Calculate frequency parameters dynamically like Crosvm
         // Target: NSEC_PER_SEC (1_000_000_000)
-        // Base: 3.0 GHz (3_000_000_000) - Hardcoded for now matches earlier logic
-        let (mul, shift) = freq_scale_shift(1_000_000_000, 3_000_000_000);
+        // Base: 4.292 GHz (4_291_928_000) - Matched to Host
+        let (mul, shift) = freq_scale_shift(1_000_000_000, 4_291_928_000);
 
         Self {
             version: 0,

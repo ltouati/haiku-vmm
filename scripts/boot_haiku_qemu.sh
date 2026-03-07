@@ -57,6 +57,10 @@ for arg in "$@"; do
       NODEPLOY=true
       shift
       ;;
+    --no-attach)
+      NO_ATTACH=true
+      shift
+      ;;
   esac
 done
 
@@ -79,8 +83,6 @@ if [ "$GDB_ENABLED" = true ]; then
   QEMU_GDB_ARGS="-s -S -no-shutdown "
   # Enhanced logging for triple faults
   QEMU_LOG_ARGS="-d guest_errors,int,cpu_reset -D /tmp/qemu_host_log.txt"
-  QEMU_GDB_ARGS=""
-  QEMU_LOG_ARGS="-d guest_errors"
 fi
 
 if [ "$MONITOR_ENABLED" = true ]; then
@@ -107,7 +109,7 @@ SESSION="haiku-vmm"
 # Check if session exists
 if tmux has-session -t "$SESSION" 2>/dev/null; then
   echo "Killing existing tmux session $SESSION..."
-  tmux kill-session -t "$SESSION"
+  tmux kill-session -t "$SESSION" 2>/dev/null || true
 fi
 
 echo "Starting tmux session '$SESSION'..."
@@ -147,9 +149,9 @@ tmux new-session -d -s "$SESSION" -n "Haiku-VMM" "
         $QEMU_ACCEL_ARGS \
         $QEMU_CPU_ARGS \
         -m 4G \
-        -smp 4 \
+        -smp 1 \
         -drive file='$BOOT_RAW',format=raw,index=0,media=disk,if=virtio \
-        -netdev user,id=net0,hostfwd=tcp::10022-:22 \
+        -netdev user,id=net0,hostfwd=tcp::10022-:22,hostfwd=tcp::10023-:1235 \
         -device virtio-net-pci,netdev=net0 \
         -serial stdio \
         -no-reboot \
@@ -240,9 +242,6 @@ EOF
 elif [ "$USE_INTEL" = true ]; then
   # Intel/Bochs mode: Tail the log file in the bottom-right pane
   tmux split-window -v -t "$SESSION:0.1" "bash -c 'touch /tmp/bochsout.txt; tail -f /tmp/bochsout.txt'"
-elif [ "$MONITOR_ENABLED" = true ]; then
-  # Monitor mode: Telnet to QEMU monitor in bottom-right pane
-  tmux split-window -v -t "$SESSION:0.1" "bash -c 'until ss -lnt | grep -q :4444; do sleep 0.1; done; telnet 127.0.0.1 4444; exec bash'"
 else
   tmux split-window -v -t "$SESSION:0.1" "bash"
 fi
@@ -256,5 +255,10 @@ else
 fi
 
 # Attach to session
-echo "Attaching to tmux session..."
-exec tmux attach-session -t "$SESSION"
+# Attach to session
+if [ "$NO_ATTACH" = true ]; then
+  echo "Session '$SESSION' started in background. Use 'tmux attach -t $SESSION' to interact."
+else
+  echo "Attaching to tmux session..."
+  exec tmux attach-session -t "$SESSION"
+fi

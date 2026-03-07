@@ -11,6 +11,5 @@ vmlinux*
 initrd*
 initramfs*
 scripts/vm_build/
-*.log
 *.rc
 bzimage

@@ -692,7 +692,8 @@ impl HypervisorBackend for NvmmBackend {
     ) -> Result<u64> {
         use crate::system::nvmm::sys::nvmm_vlapic_read;
         let mut val = 0;
-        let ret = unsafe { nvmm_vlapic_read(&raw mut *mach.0, &raw mut *vcpu.0, reg, &raw mut val) };
+        let ret =
+            unsafe { nvmm_vlapic_read(&raw mut *mach.0, &raw mut *vcpu.0, reg, &raw mut val) };
         if ret == 0 {
             Ok(val)
         } else {

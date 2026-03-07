@@ -240,7 +240,7 @@ impl MutDevicePio for PciHost {
                     let bus = ((self.config_addr >> 16) & 0xFF) as u8;
                     let dev = ((self.config_addr >> 11) & 0x1F) as u8;
                     if dev >= 2 {
-                        log::error!(
+                        log::debug!(
                             "PCI Config READ: Bus={bus} Dev={dev} Off={aligned_offset:#x} Val={dword_val:#x}"
                         );
                     }

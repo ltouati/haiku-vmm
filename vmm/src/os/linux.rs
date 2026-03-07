@@ -59,11 +59,8 @@ use vm_device::bus::{MmioAddress, MmioRange, PioAddress, PioRange};
 use vm_device::device_manager::{MmioManager, PioManager};
 use vm_memory::{Address, Bytes, GuestAddress, GuestMemory, GuestMemoryMmap};
 
-// VMM heartbeat timer constants - shared between timer thread and pre_run handler
-static VMM_TIMER_VECTOR: u8 = 0xEF; // 239
-static mut VMM_TIMER_LAST: Option<std::time::Instant> = None;
-const VMM_TIMER_INTERVAL_US: u64 = 1000; // 1ms = 1000 ticks/sec
-
+// Constants removed
+use crate::devices::acpi_pm::AcpiPm;
 use crate::devices::cmos::Cmos;
 use crate::devices::i8042::I8042Wrapper;
 use crate::devices::lapic::{self, Lapic};
@@ -291,13 +288,13 @@ impl Linux64Guest {
         params.hdr.type_of_loader = 0xFF;
         params.hdr.boot_flag = 0xAA55;
         params.hdr.header = 0x5372_6448;
-        let mut cmdline = "console=ttyS0 earlyprintk=serial i8042.nopnp i8042.noaux reboot=k panic=1 pci=conf1 root=/dev/vda rw acpi=off no_timer_check lpj=1000000 tsc=reliable tsc_early_khz=3000000 ignore_loglevel mitigations=off rcu_nocbs=0-63 rcupdate.rcu_cpu_stall_timeout=60 initcall_debug virtio_blk.dyndbg=+p keep_bootcon clocksource=jiffies".to_string();
+        let mut cmdline = self.cmdline.clone();
 
         // 1. Dynamic VirtIO MMIO Arguments
 
         // 2. Other Required Flags
         if self.disk_path.is_some() {
-            let required_flags = ["root=/dev/vda", "rw", "pci=conf1", "acpi=off"];
+            let required_flags = ["root=/dev/vda", "rw", "pci=conf1"];
 
             for flag in required_flags {
                 if !cmdline.contains(flag) {
@@ -320,6 +317,11 @@ impl Linux64Guest {
         add_e820_entry(&mut params, 0, 0x9fc00, 1);
         add_e820_entry(&mut params, 0xE0000, 0x20000, 2); // BIOS/ACPI Area
         add_e820_entry(&mut params, HIMEM_START, mem_size - HIMEM_START, 1);
+
+        // Write ACPI Tables at 0xE0000 (BIOS/ACPI Area)
+        let rsdp_addr = crate::os::acpi::write_acpi_tables(guest_mem, 0xE0000, 1)
+            .map_err(|e| io::Error::other(format!("Failed to write ACPI tables: {e:?}")))?;
+        params.acpi_rsdp_addr = rsdp_addr;
 
         // Write MP Table at 0x9FC00 (Top of base memory)
         // Disabled to prevent MMIO APIC Access crash in Nested Virt (Kernel lacks x2APIC support)
@@ -560,61 +562,25 @@ impl Linux64Guest {
             }
         })?;
 
-        // Advertise KVM Signature (Leaf 0x40000000)
-        let kvm_sig_ebx = 0x4b4d_564b;
-        let kvm_sig_ecx = 0x564b_4d56;
-        let kvm_sig_edx = 0x0000_004d;
-
-        vcpu.configure_cpuid(
-            0x4000_0000,
-            0x4000_0001, // EAX for leaf 0x40000000
-            kvm_sig_ebx,
-            kvm_sig_ecx,
-            kvm_sig_edx,
-            !0x4000_0001, // Del EAX
-            !kvm_sig_ebx, // Del EBX
-            !kvm_sig_ecx, // Del ECX
-            !kvm_sig_edx, // Del EDX
-        )?;
-
-        // Advertise KVM Features (Leaf 0x40000001)
-        // Bit 0: KVM_FEATURE_CLOCKSOURCE
-        // Bit 3: KVM_FEATURE_CLOCKSOURCE2
-        // Bit 24: KVM_FEATURE_CLOCKSOURCE_STABLE_BIT
-        // Haiku NVMM does not intercept MSR exits, so we manually decode them in userspace.
-        let kvm_features_eax = (1 << 0) | (1 << 3) | (1 << 24);
-        debug!("VMM: Configuring KVM CPUID Leaf 0x40000001 with EAX={kvm_features_eax:#x}");
-        vcpu.configure_cpuid(
-            0x4000_0001,
-            kvm_features_eax,
-            0,
-            0,
-            0,
-            !kvm_features_eax,
-            !0,
-            !0,
-            !0,
-        )?;
-
         // Force TSC/Frequency Leaves (0x15/0x16) because:
         // 1. AMD Hosts generally don't provide Leaf 0x15 (Intel TSC).
         // 2. We need to provide a known frequency to avoid flaky PIT calibration (which is failing).
         // 3. This ensures "tsc: Refined TSC clocksource" works immediately.
 
         // CPUID Leaf 0x15: Time Stamp Counter and Core Crystal Clock Information
-        // Force values: EAX=1, EBX=1, ECX=3000000000 (3.0 GHz)
+        // Force values: EAX=1, EBX=1, ECX=4291928000 (4.292 GHz)
         let tsc_eax = 1;
         let tsc_ebx = 1;
-        let tsc_ecx = 3_000_000_000;
+        let tsc_ecx = 4_291_928_000;
 
         vcpu.configure_cpuid(
             0x15, tsc_eax, tsc_ebx, tsc_ecx, 0, !tsc_eax, !tsc_ebx, !tsc_ecx, !0,
         )?;
 
         // CPUID Leaf 0x16: Processor Frequency Information
-        // Force values: EAX=3000, EBX=3000, ECX=100
-        let freq_eax = 3000;
-        let freq_ebx = 3000;
+        // Force values: EAX=4292, EBX=4292, ECX=100
+        let freq_eax = 4292;
+        let freq_ebx = 4292;
         let freq_ecx = 100;
 
         vcpu.configure_cpuid(
@@ -624,17 +590,17 @@ impl Linux64Guest {
         // CPUID Leaf 0x1: Processor Info and Features
         // We MUST mask TSC-Deadline (Bit 24 in ECX) because we don't handle MSR 0x6E0.
         // If we don't, Linux tries to use it and the timer never fires.
-        let leaf1_ecx_mask = !(1 << 24);
+        let leaf1_ecx_del = 1 << 24;
         vcpu.configure_cpuid(
             0x1,
             0,
             0,
+            1 << 31, // Set Hypervisor bit
             0,
-            0,
-            0,              // Don't override EAX
-            0,              // Don't override EBX
-            leaf1_ecx_mask, // Override ECX (AND mask)
-            0,              // Don't override EDX
+            0,             // del_eax
+            0,             // del_ebx
+            leaf1_ecx_del, // Only delete TSC-Deadline
+            0,             // del_edx
         )?;
 
         // Initialize IRQ Chips (Kernel-backed)
@@ -654,7 +620,7 @@ impl Linux64Guest {
         let shared_out = SharedWriter::new(console_out.unwrap_or_else(|| Box::new(io::stdout())));
 
         let serial = Arc::new(Mutex::new(SerialConsole::new(
-            Some(pic.clone()),
+            pic.clone(),
             Some(Box::new(shared_out.clone()) as Box<dyn Write + Send>),
         )));
 
@@ -769,6 +735,15 @@ impl Linux64Guest {
                     pic.clone(),
                 )
                 .context("ELCR2")?;
+
+            let acpi_pm = Arc::new(Mutex::new(AcpiPm::new()));
+            device_mgr
+                .register_pio(
+                    PioRange::new(PioAddress(0x600), 12)
+                        .map_err(|e| anyhow!("Invalid PIO Range: {e:?}"))?,
+                    acpi_pm,
+                )
+                .context("ACPI PM")?;
 
             let pci_host = Arc::new(Mutex::new(PciHost::new(vcpu.machine.device_mgr.clone())));
             device_mgr
@@ -1135,15 +1110,8 @@ impl Linux64Guest {
         let injector = vcpu.injector();
         let lapic_msr_handle = lapic.clone();
 
-        let ioapic_for_intwindow = ioapic.clone();
-        let pic_for_intwindow = pic.clone();
-        let lapic_for_intwindow = lapic.clone();
-
         // Track whether we've already requested an interrupt window to avoid repeated calls
-        let int_window_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let int_window_pending_prerun = int_window_pending.clone();
-        let int_window_pending_intwin = int_window_pending.clone();
-        let lapic_pre_run = lapic.clone();
+        // (Unused in Kernel-backed APIC mode)
 
         // Initialize IRQ count for HLT detection
         // Install a no-op SIGUSR1 handler so that kick() -> pthread_kill(SIGUSR1)
@@ -1412,6 +1380,30 @@ impl Linux64Guest {
                                 .map_err(|e| anyhow!("Failed to get gprs: {e}"))?;
                             gprs.gprs[regs::GPR_RAX] = val & 0xFFFFFFFF;
                             gprs.gprs[regs::GPR_RDX] = val >> 32;
+                            injector.set_state(&gprs, sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to set RAX/RDX: {e}"))?;
+                        }
+                        return Ok(VmAction::SetRip(npc));
+                    }
+                    // Performance Counter MSRs (AMD 0xC0010200 - 0xC001020B) - Stub
+                    0xC0010200..=0xC001020B => {
+                        if !is_write {
+                            let mut gprs = injector.get_state(sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to get gprs: {e}"))?;
+                            gprs.gprs[regs::GPR_RAX] = 0;
+                            gprs.gprs[regs::GPR_RDX] = 0;
+                            injector.set_state(&gprs, sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to set RAX/RDX: {e}"))?;
+                        }
+                        return Ok(VmAction::SetRip(npc));
+                    }
+                    // MSR_AMD_NB_CFG (0xC001001F) - Stub
+                    0xC001001F => {
+                         if !is_write {
+                            let mut gprs = injector.get_state(sys::NVMM_X64_STATE_GPRS)
+                                .map_err(|e| anyhow!("Failed to get gprs: {e}"))?;
+                            gprs.gprs[regs::GPR_RAX] = 0;
+                            gprs.gprs[regs::GPR_RDX] = 0;
                             injector.set_state(&gprs, sys::NVMM_X64_STATE_GPRS)
                                 .map_err(|e| anyhow!("Failed to set RAX/RDX: {e}"))?;
                         }
@@ -1995,268 +1987,7 @@ impl Linux64Guest {
                         })
                     }
             })
-            .on_pre_run(move |mut injector| {
-                // Diagnostic counter to track on_pre_run call frequency
-                static PRE_RUN_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                let count = PRE_RUN_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if count % 100_000 == 0 {
-                    log::debug!("on_pre_run called {count} times");
-                }
 
-                let lapic = lapic_pre_run.clone();
-                let pic = pic.clone();
-                let ioapic = ioapic.clone();
-
-                // Check IF status BEFORE PIT update so we can log it in PIT diagnostics
-                let if_enabled = injector.interrupts_enabled().unwrap_or(false);
-
-                // PIT timer update - check if PIT counter has elapsed and fire IRQs
-                // This was previously in the timer thread but is now synchronous.
-                {
-                    let mut p = pit.lock().expect("Poisoned");
-                    let pit_ticks = p.update_irq();
-                    if pit_ticks > 0 {
-                        static PIT_LOG_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                        let pit_count = PIT_LOG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
-                        // PIC IRQ 0
-                        pic.lock().expect("Poisoned").set_irq(0, true);
-                        pic.lock().expect("Poisoned").set_irq(0, false);
-
-                        // IOAPIC IRQ 2 (GSI 2 override for ISA IRQ 0)
-                        // Coalesce: only queue a new edge if the previous one was consumed.
-                        // Without this, edge interrupts pile up faster than the guest can
-                        // service them (each injection costs a VM exit), starving the guest.
-                        {
-                            let mut io = ioapic.lock().expect("Poisoned");
-                            if !io.has_pending_edge(2) {
-                                io.set_irq(2, true);
-                                io.set_irq(2, false);
-                            }
-                        }
-
-                        if pit_count < 10 || pit_count % 100 == 0 {
-                            let io = ioapic.lock().expect("Poisoned");
-                            let _has_pending = io.has_pending_interrupts();
-                            let pin2 = io.get_pin_state(2);
-                            drop(io);
-                            let mut p = pic.lock().expect("Poisoned");
-                            let pic_peek = p.peek_external_interrupt();
-                            let pic_state = p.get_master_state();
-                            drop(p);
-                            log::debug!("PIT fired #{pit_count}: IF={if_enabled}, IOAPIC Pin2={pin2}, PIC peek={pic_peek:?}, PIC={pic_state}");
-                        }
-                    }
-                }
-
-                // Optimized Injection: Only check state if pending interrupts exist
-                // NOTE: These must be evaluated AFTER the PIT update above, because
-                // PIT fires pic.set_irq(0, ...) which sets PIC pending state.
-                let timer_peek = lapic.lock().expect("Poisoned").peek_timer();
-                let pic_pending = pic.lock().expect("Poisoned").peek_external_interrupt();
-
-                // if_enabled was already evaluated above (before PIT update)
-
-
-                // Track if any interrupt source has pending when IF=0
-                // Consolidated Interrupt Injection & Window Management
-                let mut int_window_needed = false;
-                let mut injected_any = false;
-
-                if if_enabled {
-                    let mut lapic_lock = lapic.lock().expect("Poisoned");
-
-                    // 1. Check PIC (Legacy)
-                    if pic_pending.is_some() {
-                        let mut p = pic.lock().expect("Poisoned");
-                        if let Some(vector) = p.get_external_interrupt() {
-                            if vector >= 32 && lapic_lock.can_inject(vector) {
-                                match injector.inject_interrupt(vector) {
-                                    Ok(()) => {
-                                        log::debug!("VMM: PIC injected vector {vector}");
-                                        injected_any = true;
-                                    }
-                                    Err(e) => log::debug!("VMM: PIC inject FAILED {vector}: {e}"),
-                                }
-                            } else if vector >= 32 {
-                                int_window_needed = true; // Blocked by TPR/PPR
-                            }
-                        }
-                    }
-
-                    // 2. Check LAPIC Timer
-                    if !injected_any && timer_peek.is_some() {
-                        // log::error!("VMM: Checking LAPIC Timer...");
-                        if let Some(vector) = lapic_lock.check_timer() {
-                            if vector >= 32 && lapic_lock.can_inject(vector) {
-                                match injector.inject_interrupt(vector) {
-                                    Ok(()) => {
-                                        log::debug!("VMM: LAPIC Timer injected vector {vector}");
-                                        injected_any = true;
-                                    }
-                                    Err(e) => log::debug!("VMM: Timer inject FAILED {vector}: {e}"),
-                                }
-                            } else if vector >= 32 {
-                                int_window_needed = true; // Blocked by TPR/PPR
-                            }
-                        }
-                    }
-
-                    // 3. Check IOAPIC (PIT, VirtIO)
-                    if !injected_any {
-                        let mut io = ioapic.lock().expect("Poisoned");
-                        let pending = io.get_pending_interrupts();
-                        for vector in pending {
-                            if vector >= 32 && lapic_lock.can_inject(vector) {
-                                match injector.inject_interrupt(vector) {
-                                    Ok(()) => {
-                                        log::debug!("VMM: IOAPIC injected vector {vector}");
-                                        injected_any = true;
-                                        break; // Injected one, return to run
-                                    }
-                                    Err(e) => log::debug!("VMM: IOAPIC inject FAILED {vector}: {e}"),
-                                }
-                            } else if vector >= 32 {
-                                // Re-queued internally or will be retried on next pre_run
-                                int_window_needed = true;
-                            }
-                        }
-                    }
-
-                    // 4. VMM Heartbeat (Internal)
-                    if !injected_any {
-                        let now = std::time::Instant::now();
-                        let should_inject_heartbeat = unsafe {
-                            match VMM_TIMER_LAST {
-                                Some(last) => now.duration_since(last).as_micros() >= VMM_TIMER_INTERVAL_US.into(),
-                                None => true,
-                            }
-                        };
-                        if should_inject_heartbeat && injector.inject_interrupt(VMM_TIMER_VECTOR).is_ok() {
-                            unsafe {
-                                VMM_TIMER_LAST = Some(now);
-                            }
-                            // CRITICAL FIX: DO NOT set ISR for internal heartbeat.
-                            // lapic_lock.set_in_service(VMM_TIMER_VECTOR);
-                        }
-                    }
-                } else {
-                    // IF=0: Cannot inject external interrupts. Request window if any pending.
-                    let timer_expired = lapic.lock().expect("Poisoned").is_timer_expired();
-                    if pic_pending.is_some() || timer_expired || ioapic.lock().expect("Poisoned").has_pending_interrupts() {
-                        int_window_needed = true;
-                    }
-                }
-
-                // Consolidated Window Request
-                if int_window_needed && !int_window_pending_prerun.load(std::sync::atomic::Ordering::Relaxed) {
-                    log::debug!(
-                        "VMM: Requesting INT_READY window (IF={if_enabled}, PIC={pic_pending:?}, TimerExpired={}, IOAPICPending={})",
-                        lapic.lock().expect("Poisoned").is_timer_expired(),
-                        ioapic.lock().expect("Poisoned").has_pending_interrupts()
-                    );
-                    int_window_pending_prerun.store(true, std::sync::atomic::Ordering::Relaxed);
-                    let _ = injector.request_interrupt_window();
-                }
-
-                // ARM HOST TIMER based on LAPIC
-                // We do this in on_pre_run so it updates even if VcpuRunner loops on MMIO intercepts
-                unsafe {
-                    let lapic = lapic.lock().expect("Poisoned");
-                    if let Some(deadline) = lapic.peek_timer() {
-                         let now = std::time::Instant::now();
-                         let mut its: itimerspec = std::mem::zeroed();
-
-                         if deadline > now {
-                             let duration = deadline.duration_since(now);
-                             its.it_value.tv_sec =
-                                 i64::try_from(duration.as_secs()).unwrap_or(i64::MAX);
-                             its.it_value.tv_nsec = i64::from(duration.subsec_nanos());
-                         } else {
-                             // Expired already - fire immediately (1ns)
-                             its.it_value.tv_sec = 0;
-                             its.it_value.tv_nsec = 1;
-                         }
-                         // timer_settime(timerid, 0 (rel), &new, NULL)
-                         let res = timer_settime(host_timer, 0, &raw const its, std::ptr::null_mut());
-                         if res != 0 {
-                             error!("Failed to set timer: {:?}", std::io::Error::last_os_error());
-                         } else {
-                             log::debug!(
-                                 "Armed host timer: sec={} nsec={}",
-                                 its.it_value.tv_sec,
-                                 its.it_value.tv_nsec
-                             );
-                         }
-                    } else {
-                        // Disarm
-                        let its: itimerspec = std::mem::zeroed();
-                        timer_settime(host_timer, 0, &raw const its, std::ptr::null_mut());
-                        log::debug!("Disarmed host timer (No LAPIC deadline)");
-                    }
-                }
-
-                Ok(())
-            })
-            .on_monitor(move |_npc| {
-                // MONITOR instruction is typically 3 bytes (0F 01 C8)
-                // We treat it as a NOP (just advance RIP).
-                Ok(VmAction::AdvanceRip(3))
-            })
-            .on_mwait(move |_npc| {
-                // MWAIT instruction is typically 3 bytes (0F 01 C9)
-                // We instruct the runner to Wait for Interrupts, then advance RIP.
-                Ok(VmAction::WaitForInterrupt { inst_len: 3 })
-            })
-            .on_interrupt_window({
-                let ioapic = ioapic_for_intwindow.clone();
-                let pic = pic_for_intwindow.clone();
-                let lapic = lapic_for_intwindow.clone();
-                let int_window_pending = int_window_pending_intwin.clone();
-                move || {
-                    // INT_READY exit: Guest just enabled IF (executed STI)
-                    // Clear the pending flag so pre_run can request again for future pending
-                    int_window_pending.store(false, std::sync::atomic::Ordering::Relaxed);
-
-                    log::debug!("VMM: INT_READY exit - draining pending interrupts");
-
-                    // Drain pending IOAPIC and PIC interrupts and inject them NOW
-
-                    let mut pending = Vec::new();
-
-                    // Check IOAPIC first
-                    {
-                        let mut io = ioapic.lock().expect("Poisoned");
-                        pending.extend(io.get_pending_interrupts());
-                    }
-
-                    // Check PIC
-                    {
-                        let mut p = pic.lock().expect("Poisoned");
-                        if let Some(vector) = p.get_external_interrupt() && vector >= 32 {
-                                pending.push(vector);
-                        }
-                    }
-
-                    // Check LAPIC Timer (CRITICAL FIX: Ensure timer interrupts are injected!)
-                    {
-                        let mut l = lapic.lock().expect("Poisoned");
-                        if let Some(vector) = l.check_timer() {
-                            log::debug!("VMM: Injecting LAPIC Timer Vector {vector}");
-                            l.set_in_service(vector);
-                            pending.push(vector);
-                        }
-                    }
-
-                     if pending.is_empty() {
-                        log::debug!("VMM: INT_READY - no pending vectors found");
-                         Ok(VmAction::Continue)
-                    } else {
-                        log::debug!("VMM: INT_READY injecting {} vectors: {:?}", pending.len(), pending);
-                         Ok(VmAction::InjectInterrupt(pending))
-                    }
-                }
-            })
             .on_unknown(|reason| {
                 if reason == 0xffff_ffff_ffff_ffff {
                     log::error!("VMM: Critical hardware error or unhandled exit (0xFFFFFFFF_FFFFFFFF), stopping loop");
@@ -2438,10 +2169,8 @@ impl Linux64Guest {
                 Ok(exit) => {
                     let rip = runner.vcpu.get_rip().unwrap_or(0);
                     // Log almost all exits to see what's happening
-                    if let VmExit::Memory { gpa, .. } = &exit {
-                        if (*gpa & !0xFFF) != 0xFEE00000 && (*gpa & !0xFFF) != 0xFEC00000 {
-                            log::debug!("VCPU Exit: {exit:?} at RIP {rip:#x}");
-                        }
+                    if let VmExit::Memory { .. } = &exit {
+                        log::debug!("VCPU Exit: {exit:?} at RIP {rip:#x}");
                     } else if !matches!(exit, VmExit::Interrupted) {
                         log::debug!("VCPU Exit: {exit:?} at RIP {rip:#x}");
                     }

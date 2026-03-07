@@ -69,10 +69,7 @@ impl<B: HypervisorBackend> Lapic<B> {
     }
 
     pub fn reset(&mut self) {
-        // Kernels usually handle reset or we can write default values
-        self.write_reg(APIC_ID, 0);
-        self.write_reg(APIC_SPIV, 0xFF);
-        // ... more if needed
+        // Handled by the kernel NVMM machinery upon vcpu_create.
     }
 
     #[must_use]
@@ -95,12 +92,13 @@ impl<B: HypervisorBackend> Lapic<B> {
         }
     }
 
-    // These are now handled by kernel or mapped to kernel calls
     pub fn set_in_service(&mut self, _vector: u8) {}
     pub fn clear_in_service(&mut self, _vector: u8) {}
+
     pub fn check_timer(&mut self) -> Option<u8> {
         None
     }
+
     #[must_use]
     pub fn peek_timer(&self) -> Option<Instant> {
         None
@@ -112,11 +110,9 @@ impl<B: HypervisorBackend> Lapic<B> {
     }
 
     #[must_use]
-    pub fn can_inject(&self, vector: u8) -> bool {
-        let tpr = self.read_reg(APIC_TPR);
-        let tpr_class = (tpr >> 4) & 0xF;
-        let vector_class = u32::from(vector >> 4);
-        vector_class > tpr_class
+    pub fn can_inject(&self, _vector: u8) -> bool {
+        // True because kernel IRQ subsystem handles priority bounds inherently.
+        true
     }
 }
 

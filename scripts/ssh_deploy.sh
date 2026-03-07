@@ -65,7 +65,7 @@ if [ ! -f "$BIN_PATH" ]; then
     exit 1
 fi
 
-scp -P $SSH_PORT $SSH_OPTS "$BIN_PATH" "$SSH_USER@$SSH_HOST:/tmp/vmm-cli"
+scp -P $SSH_PORT $SSH_OPTS -C "$BIN_PATH" "$SSH_USER@$SSH_HOST:/tmp/vmm-cli"
 
 # 4b. Sync kernels directory
 # 4b. Sync kernels directory
@@ -79,4 +79,4 @@ fi
 # 5. Run the binary
 echo "Running vmm-cli from /tmp..."
 # We keep cd $REMOTE_DIR so that kernel paths (relative) are still found if they exist there.
-ssh -p $SSH_PORT $SSH_OPTS -t $SSH_USER@$SSH_HOST "cd $REMOTE_DIR && RUST_BACKTRACE=1 RUST_LOG=info /tmp/vmm-cli --kernel kernels/vmlinux-6.6.14 --disk kernels/ubuntu-jammy.ext4 --initrd kernels/initrd.img $@; echo \"VMM EXITED CODE $?\"; sleep 2"
+ssh -p $SSH_PORT $SSH_OPTS -t $SSH_USER@$SSH_HOST "cd $REMOTE_DIR && RUST_BACKTRACE=1 RUST_LOG=info /tmp/vmm-cli --kernel kernels/vmlinux-6.6.14 --disk kernels/ubuntu-jammy.ext4 --initrd kernels/initrd.img --cmdline \"console=ttyS0 earlyprintk=serial,ttyS0,115200\" --gdb-port 1235 $@; echo \"VMM EXITED CODE $?\"; sleep 2"
