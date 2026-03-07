@@ -8,11 +8,14 @@ use vm_device::bus::{PioAddress, PioAddressOffset};
 use vm_superio::serial::NoEvents;
 use vm_superio::{Serial, Trigger};
 
+use crate::system::vmachine::vcpu::VcpuInjector;
+
 /// Trigger that signals a PIC IRQ.
 struct PicTrigger<B: HypervisorBackend> {
     pic: Arc<Mutex<Pic<B>>>,
     mcr: Arc<AtomicU8>,
     irq: u8,
+    injector: Arc<Mutex<Option<VcpuInjector<B>>>>,
 }
 
 impl<B: HypervisorBackend> Trigger for PicTrigger<B> {
@@ -32,6 +35,11 @@ impl<B: HypervisorBackend> Trigger for PicTrigger<B> {
         log::debug!("SERIAL: Asserting IRQ {}", self.irq);
         // Assert the IRQ line. The PIC will deassert it on the next EOI.
         p.set_irq(self.irq, true);
+
+        // Kick the VCPU to process the interrupt
+        if let Some(inj) = self.injector.lock().unwrap().as_ref() {
+            let _ = inj.kick();
+        }
         Ok(())
     }
 }
@@ -42,6 +50,7 @@ pub struct SerialConsole<B: HypervisorBackend> {
     pic: Arc<Mutex<Pic<B>>>,
     mcr: Arc<AtomicU8>,
     irq: u8,
+    injector: Arc<Mutex<Option<VcpuInjector<B>>>>,
 }
 
 impl<B: HypervisorBackend> SerialConsole<B> {
@@ -53,10 +62,12 @@ impl<B: HypervisorBackend> SerialConsole<B> {
         let irq = 4; // COM1
         let mcr = Arc::new(AtomicU8::new(0));
         let mcr_clone = mcr.clone();
+        let injector = Arc::new(Mutex::new(None));
         let trigger = PicTrigger {
             pic: pic_clone,
             mcr: mcr_clone,
             irq,
+            injector: injector.clone(),
         };
 
         Self {
@@ -64,7 +75,12 @@ impl<B: HypervisorBackend> SerialConsole<B> {
             pic,
             mcr,
             irq,
+            injector,
         }
+    }
+
+    pub fn set_injector(&mut self, injector: VcpuInjector<B>) {
+        *self.injector.lock().unwrap() = Some(injector);
     }
 
     pub fn queue_input(&mut self, data: &[u8]) {

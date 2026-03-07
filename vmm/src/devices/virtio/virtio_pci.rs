@@ -64,7 +64,14 @@ where
 {
     fn read_config(&mut self, offset: u32, _len: usize) -> u32 {
         let device_type = self.device.device_type();
-        let device_id = 0x1000 + u16::try_from(device_type).unwrap_or(0);
+        let device_id = match device_type {
+            1 => 0x1000, // Net
+            2 => 0x1001, // Block
+            3 => 0x1003, // Console
+            4 => 0x1005, // RNG
+            5 => 0x1002, // Balloon (In Legacy PCI, Balloon is 0x1002)
+            _ => 0x1000 + device_type as u16,
+        };
 
         let val = match offset {
             0x00 => (u32::from(device_id) << 16) | u32::from(VENDOR_ID), // Vendor/Device

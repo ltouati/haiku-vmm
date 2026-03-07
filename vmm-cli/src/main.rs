@@ -194,10 +194,10 @@ fn main() -> anyhow::Result<()> {
                     *local_exits.entry(reason.clone()).or_insert(0) += 1;
                     local_count += 1;
 
-                    if local_count >= 1000 {
-                        // println!("VMM HEARTBEAT: 1000 exits handled");
+                    if local_count >= 10000 {
+                        log::debug!("VMM HEARTBEAT: 10000 exits handled");
                         for (k, v) in local_exits.drain() {
-                            // println!("  Exit: {} count: {}", k, v);
+                            log::debug!("  Exit: {k} count: {v}");
                             for _ in 0..v {
                                 let _ = tx_stats.send(UiEvent::Exit(k.clone()));
                             }

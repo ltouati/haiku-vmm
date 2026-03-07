@@ -92,12 +92,12 @@ impl<B: HypervisorBackend> VirtioDeviceActions for RngDevice<B> {
     type E = anyhow::Error;
 
     fn activate(&mut self) -> anyhow::Result<()> {
-        log::error!("VirtIO RNG Activated (Synchronous Mode)");
+        log::debug!("VirtIO RNG Activated (Synchronous Mode)");
         Ok(())
     }
 
     fn reset(&mut self) -> anyhow::Result<()> {
-        log::error!("VirtIO RNG Reset");
+        log::debug!("VirtIO RNG Reset");
         Ok(())
     }
 }
@@ -124,7 +124,7 @@ impl<B: HypervisorBackend> BorrowMut<VirtioConfig<Queue>> for RngDevice<B> {
 
 impl<B: HypervisorBackend> VirtioMmioDevice for RngDevice<B> {
     fn queue_notify(&mut self, _val: u32) {
-        log::error!("VirtIO RNG Notify");
+        log::debug!("VirtIO RNG Notify");
 
         let mut state = self.state.lock().expect("Poisoned lock");
         let Some(mem) = state.guest_mem.clone() else {
@@ -175,6 +175,9 @@ impl<B: HypervisorBackend> VirtioMmioDevice for RngDevice<B> {
                 }
 
                 let _ = queue.add_used(&mem, head_index, total_written);
+                if let Some(inj) = self.injector.as_ref() {
+                    let _ = inj.kick();
+                }
                 log::debug!("VirtIO RNG: Provided {total_written} bytes of entropy");
                 needs_interrupt = true;
             }

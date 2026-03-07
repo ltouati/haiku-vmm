@@ -202,12 +202,12 @@ impl<B: HypervisorBackend> VirtioDeviceActions for ConsoleDevice<B> {
     type E = anyhow::Error;
 
     fn activate(&mut self) -> anyhow::Result<()> {
-        log::error!("VirtIO Console Activated (Synchronous Mode)");
+        log::debug!("VirtIO Console Activated (Synchronous Mode)");
         Ok(())
     }
 
     fn reset(&mut self) -> anyhow::Result<()> {
-        log::error!("VirtIO Console Reset");
+        log::debug!("VirtIO Console Reset");
         self.state.lock().expect("Poisoned lock").rx_buffer.clear();
         Ok(())
     }
@@ -235,7 +235,7 @@ impl<B: HypervisorBackend> BorrowMut<VirtioConfig<Queue>> for ConsoleDevice<B> {
 
 impl<B: HypervisorBackend> VirtioMmioDevice for ConsoleDevice<B> {
     fn queue_notify(&mut self, val: u32) {
-        log::error!("VirtIO Console Notify: queue={val}");
+        log::debug!("VirtIO Console Notify: queue={val}");
 
         let mut state = self.state.lock().expect("Poisoned lock");
         let Some(mem) = state.guest_mem.clone() else {
@@ -250,6 +250,9 @@ impl<B: HypervisorBackend> VirtioMmioDevice for ConsoleDevice<B> {
             0 => {
                 // RX: Process synchronously
                 if Self::process_rx_inner(&mut state, &mem) {
+                    if let Some(inj) = self.injector.as_ref() {
+                        let _ = inj.kick();
+                    }
                     if state.level_trigger {
                         signal_level_interrupt(&mut state.config, pic.as_ref(), irq_line);
                     } else {
@@ -290,7 +293,7 @@ impl<B: HypervisorBackend> VirtioMmioDevice for ConsoleDevice<B> {
                             let _ = out.flush();
                         }
 
-                        log::error!("VirtIO Console TX: Sent {} bytes to host", data.len());
+                        log::debug!("VirtIO Console TX: Sent {} bytes to host", data.len());
                         potential_interrupt = true;
                         completions.push(head_index);
                     });
@@ -304,6 +307,9 @@ impl<B: HypervisorBackend> VirtioMmioDevice for ConsoleDevice<B> {
                     }
 
                     if potential_interrupt {
+                        if let Some(inj) = self.injector.as_ref() {
+                            let _ = inj.kick();
+                        }
                         if state.level_trigger {
                             signal_level_interrupt(&mut state.config, pic.as_ref(), irq_line);
                         } else {

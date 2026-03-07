@@ -284,6 +284,9 @@ impl<B: HypervisorBackend> VcpuInjector<B> {
 
     /// Kick the VCPU out of Halt state and execution.
     pub fn kick(&self) -> Result<()> {
+        // Increment interrupt request count to avoid race condition with HLT
+        self.interrupt_request_count.fetch_add(1, Ordering::Relaxed);
+
         // Wake up if halted
         {
             let mut halted = self.halted.lock().unwrap();

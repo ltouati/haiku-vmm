@@ -281,7 +281,7 @@ impl<B: HypervisorBackend> VirtioConfigAccess for BlockDevice<B> {
 
 impl<B: HypervisorBackend> VirtioMmioDevice for BlockDevice<B> {
     fn queue_notify(&mut self, val: u32) {
-        log::error!("VirtIO Block Notify: queue={val}");
+        log::debug!("VirtIO Block Notify: queue={val}");
 
         let queue_idx = val as usize;
         let mut state = self.state.lock().expect("Poisoned lock");
@@ -322,7 +322,7 @@ impl<B: HypervisorBackend> VirtioMmioDevice for BlockDevice<B> {
                         r
                     }
                     Err(e) => {
-                        log::error!("Failed to parse block request: {e}");
+                        log::debug!("Failed to parse block request: {e}");
                         // Add the descriptor back to the used ring with an error status
                         let _ = queue.add_used(&mem, head_index, 1); // 1 byte for status
                         needs_interrupt = true;
@@ -339,6 +339,7 @@ impl<B: HypervisorBackend> VirtioMmioDevice for BlockDevice<B> {
                 };
 
                 let _ = queue.add_used(&mem, head_index, used_len);
+                self.injector.as_ref().map(VcpuInjector::kick);
                 log::debug!("VirtIO Block Request Processed (head={head_index})");
                 needs_interrupt = true; // A request was processed, so an interrupt might be needed
             }

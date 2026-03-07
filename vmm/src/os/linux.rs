@@ -623,6 +623,7 @@ impl Linux64Guest {
             pic.clone(),
             Some(Box::new(shared_out.clone()) as Box<dyn Write + Send>),
         )));
+        serial.lock().unwrap().set_injector(vcpu.injector());
 
         // CMOS/RTC with real time and memory size info
         let mem_below_4g = 512 * 1024 * 1024; // 512 MB

@@ -140,7 +140,7 @@ impl IsaBridge {
         // 00:01.0 ISA bridge: Intel Corporation 82371SB PIIX3 ISA [Natoma/Triton II]
         let init_vals = [
             0x86, 0x80, 0x00, 0x70, 0x07, 0x00, 0x00, 0x02, 0x00, 0x00, 0x01, 0x06, 0x00, 0x00,
-            0x80, 0x00,
+            0x00, 0x00,
         ];
         config[..init_vals.len()].copy_from_slice(&init_vals);
 
@@ -195,11 +195,15 @@ impl PciDevice for IsaBridge {
 impl MutDevicePio for PciHost {
     fn pio_read(&mut self, _base: PioAddress, offset: u16, data: &mut [u8]) {
         let offset = u64::from(offset); // Cast for internal logic if needed, or use u16
-        if offset == 0 {
-            // 0xCF8 - Address Port
+        if offset < 4 {
+            // 0xCF8..0xCFB - Address Port
             let val = self.config_addr.to_le_bytes();
-            if data.len() <= 4 {
-                data.copy_from_slice(&val[0..data.len()]);
+            for (i, byte_ref) in data.iter_mut().enumerate() {
+                if offset as usize + i < 4 {
+                    *byte_ref = val[offset as usize + i];
+                } else {
+                    *byte_ref = 0;
+                }
             }
         } else if (4..8).contains(&offset) {
             // 0xCFC..0xCFF - Data Port
@@ -211,8 +215,9 @@ impl MutDevicePio for PciHost {
 
             let bus = ((self.config_addr >> 16) & 0xFF) as u8;
             let dev = ((self.config_addr >> 11) & 0x1F) as u8;
+            let func = ((self.config_addr >> 8) & 0x7) as u8;
 
-            if bus != 0 {
+            if bus != 0 || func != 0 {
                 data.fill(0xFF);
                 return;
             }
@@ -236,14 +241,14 @@ impl MutDevicePio for PciHost {
                 let val_shifted = dword_val >> (port_offset * 8);
                 let bytes = val_shifted.to_le_bytes();
 
+                let bus = ((self.config_addr >> 16) & 0xFF) as u8;
+                let dev = ((self.config_addr >> 11) & 0x1F) as u8;
+                let func = ((self.config_addr >> 8) & 0x07) as u8;
+
                 if (self.config_addr & 0x8000_0000) != 0 {
-                    let bus = ((self.config_addr >> 16) & 0xFF) as u8;
-                    let dev = ((self.config_addr >> 11) & 0x1F) as u8;
-                    if dev >= 2 {
-                        log::debug!(
-                            "PCI Config READ: Bus={bus} Dev={dev} Off={aligned_offset:#x} Val={dword_val:#x}"
-                        );
-                    }
+                    log::debug!(
+                        "PCI Config READ: Bus={bus} Dev={dev} Func={func} Off={aligned_offset:#x} Val={dword_val:#x}"
+                    );
                 }
 
                 // Copy requested length
@@ -254,6 +259,10 @@ impl MutDevicePio for PciHost {
                     data.fill(0xFF);
                 }
             } else {
+                let aligned_offset = (self.config_addr & 0xFF) & 0xFC;
+                log::debug!(
+                    "PCI Config READ (Missing): Bus={bus} Dev={dev} Func={func} Off={aligned_offset:#x}"
+                );
                 data.fill(0xFF);
             }
         }
@@ -261,39 +270,19 @@ impl MutDevicePio for PciHost {
 
     fn pio_write(&mut self, _base: PioAddress, offset: u16, data: &[u8]) {
         let offset = u64::from(offset);
-        if offset == 0 {
-            // 0xCF8
-            if data.len() == 4 {
-                self.config_addr = u32::from_le_bytes(data.try_into().unwrap());
-            } else if data.len() == 1 {
-                // Update byte of config_addr
-                // This effectively allows byte access to CF8, CF9, CFA, CFB
-                // Currently internal APIs usually call with len=4 for CF8, but guest might do byte access.
-                // Assuming offset=0 (CF8) here. But `offset` argument handles 0..3?
-                // Wait, `offset` checks `offset == 0`. So this is ONLY 0xCF8.
-                // Guest usually writes 32-bit.
-                // But wait, v86 logic handles CF9 logic.
-                // If `offset == 1`, it's 0xCF9.
-                // My `match` or `if` below handles `offset==0`.
-            }
-        } else if offset == 1 {
-            // 0xCF9 (Reset Control Register / PCI ADDR Byte 1)
-            if data.len() == 1 {
-                let val = data[0];
-                let old_byte1 = (self.config_addr >> 8) as u8;
-
-                // v86 logic:
-                // if((this.pci_addr[1] & 0x06) === 0x02 && (out_byte & 0x06) === 0x06)
-                if (old_byte1 & 0x06) == 0x02 && (val & 0x06) == 0x06 {
-                    // Trigger Reboot (Hard Reset)
-                    log::debug!("PCI: CPU reboot via 0xCF9");
-                    std::process::exit(0); // For now, exit VM. Or panic?
+        if offset < 4 {
+            // 0xCF8, 0xCF9, 0xCFA, 0xCFB - Address Port
+            let mut current_bytes = self.config_addr.to_le_bytes();
+            for (i, &b) in data.iter().enumerate() {
+                if offset as usize + i < 4 {
+                    current_bytes[offset as usize + i] = b;
                 }
-
-                // Update config_addr byte 1
-                self.config_addr &= !0x0000_FF00;
-                self.config_addr |= u32::from(val) << 8;
             }
+            self.config_addr = u32::from_le_bytes(current_bytes);
+        } else if offset == 4 && data.len() == 1 {
+            // This could be 0xCFC or 0xCF9 depending on implementation,
+            // but usually 0xCF8-0xCFB is Address and 0xCFC-0xCFF is Data.
+            // Some chipsets use 0xCF9 for reset.
         } else if (4..8).contains(&offset) {
             // 0xCFC
             if self.config_addr & 0x8000_0000 == 0 {
@@ -301,8 +290,9 @@ impl MutDevicePio for PciHost {
             }
             let bus = ((self.config_addr >> 16) & 0xFF) as u8;
             let dev = ((self.config_addr >> 11) & 0x1F) as u8;
+            let func = ((self.config_addr >> 8) & 0x7) as u8;
 
-            if bus != 0 {
+            if bus != 0 || func != 0 {
                 return;
             }
 
@@ -334,12 +324,20 @@ impl MutDevicePio for PciHost {
                     }
                 }
 
+                // Log write
+                log::debug!(
+                    "PCI Config WRITE: Bus={bus} Dev={dev} Off={aligned_offset:#x} Val={val_to_write:#x} (len={})",
+                    data.len()
+                );
+
                 // Clear masked bits and set new value
                 dword_val &= !mask;
                 dword_val |= val_to_write;
 
                 // 3. Write Config (Aligned DWORD)
                 guard.write_config(aligned_offset, dword_val, 4, &self.io_mgr);
+            } else {
+                log::debug!("PCI Config WRITE (Missing): Bus={bus} Dev={dev} Off={offset:#x}");
             }
         }
     }

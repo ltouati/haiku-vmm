@@ -1,0 +1,488 @@
+#![allow(dead_code)]
+use std::mem;
+use vm_memory::{ByteValued, Bytes, GuestAddress, GuestMemoryMmap};
+use zerocopy::{AsBytes, FromBytes, FromZeroes};
+
+// ACPI Table Header
+#[repr(C, packed)]
+#[derive(Debug, Clone, Copy, AsBytes, FromBytes, FromZeroes)]
+pub struct AcpiHeader {
+    pub signature: [u8; 4],
+    pub length: u32,
+    pub revision: u8,
+    pub checksum: u8,
+    pub oem_id: [u8; 6],
+    pub oem_table_id: [u8; 8],
+    pub oem_revision: u32,
+    pub creator_id: [u8; 4],
+    pub creator_revision: u32,
+}
+unsafe impl ByteValued for AcpiHeader {}
+
+// RSDP (Root System Description Pointer) v2.0
+#[repr(C, packed)]
+#[derive(Debug, Clone, Copy, AsBytes, FromBytes, FromZeroes)]
+pub struct Rsdp {
+    pub signature: [u8; 8], // "RSD PTR "
+    pub checksum: u8,
+    pub oem_id: [u8; 6],
+    pub revision: u8, // 2 for ACPI 2.0+
+    pub rsdt_addr: u32,
+    pub length: u32,
+    pub xsdt_addr: u64,
+    pub extended_checksum: u8,
+    pub reserved: [u8; 3],
+}
+unsafe impl ByteValued for Rsdp {}
+
+// MADT (Multiple APIC Description Table)
+#[repr(C, packed)]
+#[derive(Debug, Clone, Copy, AsBytes, FromBytes, FromZeroes)]
+pub struct Madt {
+    pub header: AcpiHeader,
+    pub lapic_addr: u32,
+    pub flags: u32,
+}
+unsafe impl ByteValued for Madt {}
+
+// MADT Entry Header
+#[repr(C, packed)]
+#[derive(Debug, Clone, Copy, AsBytes, FromBytes, FromZeroes)]
+pub struct MadtEntryHeader {
+    pub type_: u8,
+    pub length: u8,
+}
+unsafe impl ByteValued for MadtEntryHeader {}
+
+// Local APIC Entry
+#[repr(C, packed)]
+#[derive(Debug, Clone, Copy, AsBytes, FromBytes, FromZeroes)]
+pub struct MadtLocalApic {
+    pub header: MadtEntryHeader,
+    pub acpi_processor_id: u8,
+    pub apic_id: u8,
+    pub flags: u32, // Bit 0: Enabled
+}
+unsafe impl ByteValued for MadtLocalApic {}
+
+// IO APIC Entry
+#[repr(C, packed)]
+#[derive(Debug, Clone, Copy, AsBytes, FromBytes, FromZeroes)]
+pub struct MadtIoApic {
+    pub header: MadtEntryHeader,
+    pub ioapic_id: u8,
+    pub reserved: u8,
+    pub ioapic_addr: u32,
+    pub global_irq_base: u32,
+}
+unsafe impl ByteValued for MadtIoApic {}
+
+// Interrupt Source Override Entry
+#[repr(C, packed)]
+#[derive(Debug, Clone, Copy, AsBytes, FromBytes, FromZeroes)]
+pub struct MadtIntOverride {
+    pub header: MadtEntryHeader,
+    pub bus: u8, // 0 for ISA
+    pub source: u8,
+    pub global_irq: u32,
+    pub flags: u16,
+}
+unsafe impl ByteValued for MadtIntOverride {}
+
+// FADT (Fixed ACPI Description Table) v1.0+ (minimal)
+#[repr(C, packed)]
+#[derive(Debug, Clone, Copy, AsBytes, FromBytes, FromZeroes)]
+pub struct Fadt {
+    pub header: AcpiHeader,
+    pub firm_ctrl: u32,
+    pub dsdt: u32,
+    pub reserved: u8,
+    pub preferred_pm_profile: u8,
+    pub sci_int: u16,
+    pub smi_cmd: u32,
+    pub acpi_enable: u8,
+    pub acpi_disable: u8,
+    pub s4bios_req: u8,
+    pub pstate_cnt: u8,
+    pub pm1a_evt_blk: u32,
+    pub pm1b_evt_blk: u32,
+    pub pm1a_cnt_blk: u32,
+    pub pm1b_cnt_blk: u32,
+    pub pm2_cnt_blk: u32,
+    pub pm_tmr_blk: u32,
+    pub gpe0_blk: u32,
+    pub gpe1_blk: u32,
+    pub pm1_evt_len: u8,
+    pub pm1_cnt_len: u8,
+    pub pm2_cnt_len: u8,
+    pub pm_tmr_len: u8,
+    pub gpe0_blk_len: u8,
+    pub gpe1_blk_len: u8,
+    pub gpe1_base: u8,
+    pub cst_cnt: u8,
+    pub p_lvl2_lat: u16,
+    pub p_lvl3_lat: u16,
+    pub flush_size: u16,
+    pub flush_stride: u16,
+    pub duty_offset: u8,
+    pub duty_width: u8,
+    pub day_alrm: u8,
+    pub mon_alrm: u8,
+    pub century: u8,
+    pub iapc_boot_arch: u16,
+    pub reserved2: u8,
+    pub flags: u32,
+}
+unsafe impl ByteValued for Fadt {}
+
+fn compute_checksum(data: &[u8]) -> u8 {
+    let mut sum: u8 = 0;
+    for b in data {
+        sum = sum.wrapping_add(*b);
+    }
+    (0u8).wrapping_sub(sum)
+}
+
+// AML source (for reference):
+//   Scope(_SB) {
+//     Device(UAR0) {
+//       Name(_HID, EisaId("PNP0501"))  // 16550A-compatible UART
+//       Name(_UID, 0x01)
+//       Name(_STA, 0x0F)               // present, enabled, visible, functional
+//       Name(_CRS, ResourceTemplate() {
+//         IO(Decode16, 0x03F8, 0x03F8, 0x01, 0x08)
+//         IRQNoFlags() {4}
+//       })
+//     }
+//   }
+//
+// Hand-compiled AML body (59 bytes).  PkgLength accounting:
+//   Scope  : PkgLen 0x3A = 58  (1 self + 4 "_SB_" + 53 device)
+//   Device : PkgLen 0x33 = 51  (1 self + 4 "UAR0" + 46 body)
+//   Buffer : PkgLen 0x10 = 16  (1 self + 1+1 ByteConst + 13 resources)
+#[rustfmt::skip]
+const COM1_AML: &[u8] = &[
+    // Scope(_SB)
+    0x10, 0x3A,                               // ScopeOp, PkgLength=58
+    0x5F, 0x53, 0x42, 0x5F,                   // "_SB_"
+
+        // Device(UAR0)
+        0x5B, 0x82,                           // ExtOpPrefix + DeviceOp
+        0x33,                                 // PkgLength=51
+        0x55, 0x41, 0x52, 0x30,               // "UAR0"
+
+            // Name(_HID, EisaId("PNP0501")) = 0x0105D041 LE
+            0x08,                             // NameOp
+            0x5F, 0x48, 0x49, 0x44,           // "_HID"
+            0x0C,                             // DWordConst
+            0x41, 0xD0, 0x05, 0x01,           // EISAID("PNP0501")
+
+            // Name(_UID, 0x01)
+            0x08, 0x5F, 0x55, 0x49, 0x44,     // NameOp + "_UID"
+            0x0A, 0x01,                       // ByteConst 1
+
+            // Name(_STA, 0x0F)
+            0x08, 0x5F, 0x53, 0x54, 0x41,     // NameOp + "_STA"
+            0x0A, 0x0F,                       // ByteConst 15 (present+enabled)
+
+            // Name(_CRS, ResourceTemplate() { IO(Decode16,0x3F8,0x3F8,1,8) IRQNoFlags(){4} })
+            0x08,                             // NameOp
+            0x5F, 0x43, 0x52, 0x53,           // "_CRS"
+            0x11,                             // BufferOp
+            0x10,                             // PkgLength=16
+            0x0A, 0x0D,                       // ByteConst: buffer holds 13 bytes
+            // IO Descriptor (tag=0x47, decode16, min=0x3F8, max=0x3F8, align=1, len=8)
+            0x47, 0x01, 0xF8, 0x03, 0xF8, 0x03, 0x01, 0x08,
+            // IRQ No-Flags descriptor: bit 4 = IRQ 4
+            0x22, 0x10, 0x00,
+            // End Tag
+            0x79, 0x00,
+];
+
+#[rustfmt::skip]
+const I8042_AML: &[u8] = &[
+    // Scope(_SB)
+    0x10, 0x3B,                               // ScopeOp, PkgLength=59 (1 self + 4 "_SB_" + 54 devices)
+    0x5F, 0x53, 0x42, 0x5F,                   // "_SB_"
+
+        // Device(KBD0)
+        0x5B, 0x82,                           // ExtOpPrefix + DeviceOp
+        0x2B,                                 // PkgLength=43 (1 self + 4 "KBD0" + 38 body)
+        0x4B, 0x42, 0x44, 0x30,               // "KBD0"
+
+            // Name(_HID, EisaId("PNP0303")) = 0x0303D041 LE
+            0x08, 0x5F, 0x48, 0x49, 0x44,     // NameOp + "_HID"
+            0x0C, 0x41, 0xD0, 0x03, 0x03,     // DWordConst + EISAID
+
+            // Name(_STA, 0x0F)
+            0x08, 0x5F, 0x53, 0x54, 0x41,     // NameOp + "_STA"
+            0x0A, 0x0F,                       // ByteConst 15
+
+            // Name(_CRS, ResourceTemplate() { IO(Decode16, 0x60, 0x60, 1, 1) IO(Decode16, 0x64, 0x64, 1, 1) IRQNoFlags(){1} })
+            0x08, 0x5F, 0x43, 0x52, 0x53,     // NameOp + "_CRS"
+            0x11, 0x18,                       // BufferOp + PkgLength=24
+            0x0A, 0x15,                       // ByteConst: 21 bytes of resources
+            // IO(0x60)
+            0x47, 0x01, 0x60, 0x00, 0x60, 0x00, 0x01, 0x01,
+            // IO(0x64)
+            0x47, 0x01, 0x64, 0x00, 0x64, 0x00, 0x01, 0x01,
+            // IRQ(1)
+            0x22, 0x02, 0x00,
+            // End Tag
+            0x79, 0x00,
+
+        // Device(MOU0)
+        0x5B, 0x82,                           // ExtOpPrefix + DeviceOp
+        0x17,                                 // PkgLength=23 (1 self + 4 "MOU0" + 18 body)
+        0x4D, 0x4F, 0x55, 0x30,               // "MOU0"
+
+            // Name(_HID, EisaId("PNP0F13")) = 0x130FD041 LE
+            0x08, 0x5F, 0x48, 0x49, 0x44,     // NameOp + "_HID"
+            0x0C, 0x41, 0xD0, 0x0F, 0x13,     // DWordConst + EISAID
+
+            // Name(_CRS, ResourceTemplate() { IRQNoFlags(){12} })
+            0x08, 0x5F, 0x43, 0x52, 0x53,     // NameOp + "_CRS"
+            0x11, 0x08,                       // BufferOp + PkgLength=8
+            0x0A, 0x05,                       // ByteConst: 5 bytes
+            // IRQ(12)
+            0x22, 0x00, 0x10,                 // Bit 12 = 0x10 in second byte
+            // End Tag
+            0x79, 0x00,
+];
+
+#[rustfmt::skip]
+const PCI0_AML: &[u8] = &[
+    // Scope(_SB)
+    0x10, 0x1F,                               // ScopeOp, PkgLength=31
+    0x5F, 0x53, 0x42, 0x5F,                   // "_SB_"
+
+        // Device(PCI0)
+        0x5B, 0x82,                           // ExtOpPrefix + DeviceOp
+        0x1A,                                 // PkgLength=26
+        0x50, 0x43, 0x49, 0x30,               // "PCI0"
+
+            // Name(_HID, EisaId("PNP0A03"))
+            0x08, 0x5F, 0x48, 0x49, 0x44,
+            0x0C, 0x41, 0xD0, 0x0A, 0x03,
+
+            // Name(_ADR, 0)
+            0x08, 0x5F, 0x41, 0x44, 0x52,
+            0x0A, 0x00,
+
+            // Name(_BBN, 0)
+            0x08, 0x5F, 0x42, 0x42, 0x4E,
+            0x0A, 0x00,
+];
+
+pub fn write_acpi_tables(mem: &GuestMemoryMmap, base_addr: u64, cpus: u8) -> anyhow::Result<u64> {
+    let mut current_addr = base_addr;
+
+    // 1. DSDT — contains AML for COM1 (PNP0501) and PS/2 (PNP0303/PNP0F13).
+
+    // 1. DSDT — contains AML for COM1, PS/2, and PCI0.
+
+    let dsdt_addr = current_addr;
+    let dsdt_len =
+        (std::mem::size_of::<AcpiHeader>() + COM1_AML.len() + I8042_AML.len() + PCI0_AML.len())
+            as u32;
+    let dsdt_header = AcpiHeader {
+        signature: *b"DSDT",
+        length: dsdt_len,
+        revision: 1,
+        checksum: 0,
+        oem_id: *b"HAIKU ",
+        oem_table_id: *b"VMMDSDT ",
+        oem_revision: 1,
+        creator_id: *b"VMM ",
+        creator_revision: 1,
+    };
+    let mut dsdt_bytes = dsdt_header.as_bytes().to_vec();
+    dsdt_bytes.extend_from_slice(COM1_AML);
+    dsdt_bytes.extend_from_slice(I8042_AML);
+    dsdt_bytes.extend_from_slice(PCI0_AML);
+    let checksum = compute_checksum(&dsdt_bytes);
+    dsdt_bytes[9] = checksum;
+    mem.write_slice(&dsdt_bytes, GuestAddress(dsdt_addr))?;
+    current_addr += dsdt_bytes.len() as u64;
+    current_addr = (current_addr + 15) & !15; // Align 16
+
+    // 2. MADT
+    let madt_addr = current_addr;
+    let mut madt_data = Vec::new();
+
+    // LAPICs
+    for i in 0..cpus {
+        let lapic = MadtLocalApic {
+            header: MadtEntryHeader {
+                type_: 0,
+                length: 8,
+            },
+            acpi_processor_id: i,
+            apic_id: i,
+            flags: 1, // Enabled
+        };
+        madt_data.extend_from_slice(lapic.as_bytes());
+    }
+
+    // IOAPIC
+    let ioapic = MadtIoApic {
+        header: MadtEntryHeader {
+            type_: 1,
+            length: 12,
+        },
+        ioapic_id: 2,
+        reserved: 0,
+        ioapic_addr: 0xFEC0_0000,
+        global_irq_base: 0,
+    };
+    madt_data.extend_from_slice(ioapic.as_bytes());
+
+    // IRQ 0 -> Pin 2 Override
+    let irq0_override = MadtIntOverride {
+        header: MadtEntryHeader {
+            type_: 2,
+            length: 10,
+        },
+        bus: 0,
+        source: 0,
+        global_irq: 2,
+        flags: 0, // Conforms to bus specifications
+    };
+    madt_data.extend_from_slice(irq0_override.as_bytes());
+
+    let madt_header = AcpiHeader {
+        signature: *b"APIC",
+        length: (mem::size_of::<Madt>() + madt_data.len()) as u32,
+        revision: 1,
+        checksum: 0,
+        oem_id: *b"HAIKU ",
+        oem_table_id: *b"VMMMADT ",
+        oem_revision: 1,
+        creator_id: *b"VMM ",
+        creator_revision: 1,
+    };
+    let mut madt_full = Madt {
+        header: madt_header,
+        lapic_addr: 0xFEE0_0000,
+        flags: 0,
+    }
+    .as_bytes()
+    .to_vec();
+    madt_full.extend_from_slice(&madt_data);
+    let checksum = compute_checksum(&madt_full);
+    madt_full[9] = checksum;
+    mem.write_slice(&madt_full, GuestAddress(madt_addr))?;
+    current_addr += madt_full.len() as u64;
+    current_addr = (current_addr + 15) & !15; // Align 16
+
+    // 3. FADT
+    let fadt_addr = current_addr;
+    let fadt = Fadt {
+        header: AcpiHeader {
+            signature: *b"FACP",
+            length: mem::size_of::<Fadt>() as u32,
+            revision: 1,
+            checksum: 0,
+            oem_id: *b"HAIKU ",
+            oem_table_id: *b"VMMFADT ",
+            oem_revision: 1,
+            creator_id: *b"VMM ",
+            creator_revision: 1,
+        },
+        firm_ctrl: 0,
+        dsdt: dsdt_addr as u32,
+        reserved: 0,
+        preferred_pm_profile: 1, // Desktop
+        sci_int: 9,              // Traditional SCI IRQ
+        smi_cmd: 0,
+        acpi_enable: 0,
+        acpi_disable: 0,
+        s4bios_req: 0,
+        pstate_cnt: 0,
+        pm1a_evt_blk: 0x600,
+        pm1b_evt_blk: 0,
+        pm1a_cnt_blk: 0x604,
+        pm1b_cnt_blk: 0,
+        pm2_cnt_blk: 0,
+        pm_tmr_blk: 0x608,
+        gpe0_blk: 0,
+        gpe1_blk: 0,
+        pm1_evt_len: 4,
+        pm1_cnt_len: 2,
+        pm2_cnt_len: 0,
+        pm_tmr_len: 4,
+        gpe0_blk_len: 0,
+        gpe1_blk_len: 0,
+        gpe1_base: 0,
+        cst_cnt: 0,
+        p_lvl2_lat: 0,
+        p_lvl3_lat: 0,
+        flush_size: 0,
+        flush_stride: 0,
+        duty_offset: 0,
+        duty_width: 0,
+        day_alrm: 0,
+        mon_alrm: 0,
+        century: 0,
+        iapc_boot_arch: 0x3, // Legacy Devices | 8042
+        reserved2: 0,
+        flags: 0,
+    };
+    let mut fadt_bytes = fadt.as_bytes().to_vec();
+    let checksum = compute_checksum(&fadt_bytes);
+    fadt_bytes[9] = checksum;
+    mem.write_slice(&fadt_bytes, GuestAddress(fadt_addr))?;
+    current_addr += fadt_bytes.len() as u64;
+    current_addr = (current_addr + 15) & !15; // Align 16
+
+    // 4. XSDT
+    let xsdt_addr = current_addr;
+    let mut xsdt_data = Vec::new();
+    xsdt_data.extend_from_slice(fadt_addr.as_bytes());
+    xsdt_data.extend_from_slice(madt_addr.as_bytes());
+
+    let xsdt_header = AcpiHeader {
+        signature: *b"XSDT",
+        length: (mem::size_of::<AcpiHeader>() + xsdt_data.len()) as u32,
+        revision: 1,
+        checksum: 0,
+        oem_id: *b"HAIKU ",
+        oem_table_id: *b"VMMXSDT ",
+        oem_revision: 1,
+        creator_id: *b"VMM ",
+        creator_revision: 1,
+    };
+    let mut xsdt_full = xsdt_header.as_bytes().to_vec();
+    xsdt_full.extend_from_slice(&xsdt_data);
+    let checksum = compute_checksum(&xsdt_full);
+    xsdt_full[9] = checksum;
+    mem.write_slice(&xsdt_full, GuestAddress(xsdt_addr))?;
+    current_addr += xsdt_full.len() as u64;
+    current_addr = (current_addr + 15) & !15; // Align 16
+
+    // 5. RSDP
+    let rsdp_addr = current_addr;
+    let mut rsdp = Rsdp {
+        signature: *b"RSD PTR ",
+        checksum: 0,
+        oem_id: *b"HAIKU ",
+        revision: 2,
+        rsdt_addr: 0, // Legacy RSDT not provided
+        length: mem::size_of::<Rsdp>() as u32,
+        xsdt_addr,
+        extended_checksum: 0,
+        reserved: [0; 3],
+    };
+
+    // Checksum 1 (First 20 bytes)
+    let first_20 = rsdp.as_bytes()[0..20].to_vec();
+    rsdp.checksum = compute_checksum(&first_20);
+
+    // Checksum 2 (Entire structure)
+    let full_rsdp = rsdp.as_bytes().to_vec();
+    rsdp.extended_checksum = compute_checksum(&full_rsdp);
+
+    mem.write_obj(rsdp, GuestAddress(rsdp_addr))?;
+
+    Ok(rsdp_addr)
+}

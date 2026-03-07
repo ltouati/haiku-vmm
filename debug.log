@@ -1,0 +1,2247 @@
+Checking Docker image...
+Copying libnvmm.so to docker context...
+Docker image 'haiku-rust-builder' found.
+Compiling vmm-cli for Haiku (Docker)...
+=== Haiku VMM SSH Deploy & Run ===
+Waiting for Haiku SSH (localhost:10022)...
+SSH is up! Deploying code...
+==========================================
+DEPLOYING VMM FIXES TO HAIKU...
+==========================================
+Connecting to Haiku (Polling)...
+SSH_READY
+Copying binary from /home/ltouati/projects/haiku/vmm/target/x86_64-unknown-haiku/debug/vmm-cli to Haiku /tmp...
+Syncing kernels directory...
+sending incremental file list
+
+sent 157 bytes  received 12 bytes  112,67 bytes/sec
+total size is 2.199.851.580  speedup is 13.016.873,25
+Running vmm-cli from /tmp...
+[90m[[0m2026-03-07T19:00:49Z [32mINFO [0m vmm_cli[90m][0m Initialize NVMM...
+[90m[[0m2026-03-07T19:00:49Z [32mINFO [0m vmm::os::linux[90m][0m Loading kernel from "kernels/vmlinux-6.6.14"
+[90m[[0m2026-03-07T19:00:49Z [32mINFO [0m vmm::os::linux[90m][0m Detected ELF Kernel. Entry: 0x1000000
+[90m[[0m2026-03-07T19:00:49Z [32mINFO [0m vmm::os::linux[90m][0m DEBUG: Memory at 0x3231b7d post-load: [26, 00, 00, 00, 00, 00, 48, c7, 05, ba, 9d, 26, 00, 00, 00, 00]
+[90m[[0m2026-03-07T19:00:49Z [32mINFO [0m vmm::os::linux[90m][0m Loading initrd from "kernels/initrd.img"
+[90m[[0m2026-03-07T19:00:49Z [32mINFO [0m vmm::os::linux[90m][0m Final cmdline: console=ttyS0 earlyprintk=serial,ttyS0,115200 root=/dev/vda rw pci=conf1
+SIGHUP handler registered. PID: 850
+GDB Stub listening on port 1235
+VMM-CLI: Calling guest.run()...
+[90m[[0m2026-03-07T19:00:49Z [32mINFO [0m vmm::os::linux[90m][0m Starting VCPU...
+[90m[[0m2026-03-07T19:00:49Z [32mINFO [0m vmm::os::linux[90m][0m Initializing VirtIO Block (PCI Legacy) with kernels/ubuntu-jammy.ext4
+[    0.000000] Linux version 6.6.14 (ltouati@ltouati-B650E-AORUS-ELITE-X-AX-ICE) (gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, GNU ld (GNU Binutils for Ubuntu) 2.42) #13 SMP PREEMPT_DYNAMIC Sat Mar  7 19:37:22 CET 2026
+[    0.000000] Command line: console=ttyS0 earlyprintk=serial,ttyS0,115200 root=/dev/vda rw pci=conf1
+[    0.000000] BIOS-provided physical RAM map:
+[    0.000000] BIOS-e820: [mem 0x0000000000000000-0x000000000009fbff] usable
+[    0.000000] BIOS-e820: [mem 0x00000000000e0000-0x00000000000fffff] reserved
+[    0.000000] BIOS-e820: [mem 0x0000000000100000-0x0000000007ffffff] usable
+[    0.000000] printk: bootconsole [earlyser0] enabled
+[    0.000000] NX (Execute Disable) protection: active
+[    0.000000] APIC: Static calls initialized
+[    0.000000] DMI not present or invalid.
+[    0.000000] Hypervisor detected: KVM
+[    0.000000] kvm-clock: Using msrs 4b564d01 and 4b564d00
+[    0.000005] kvm-clock: using sched offset of 2647499 cycles
+[    0.015938] clocksource: kvm-clock: mask: 0xffffffffffffffff max_cycles: 0x1cd42e4dffb, max_idle_ns: 881590591483 ns
+[    0.064489] tsc: Detected 4291.928 MHz processor
+[    0.088188] last_pfn = 0x8000 max_arch_pfn = 0x400000000
+[    0.106030] MTRRs disabled (not available)
+[    0.121051] x86/PAT: Configuration [0-7]: WB  WC  UC- UC  WB  WP  UC- WT  
+[    0.146130] found SMP MP-table at [mem 0x0009fc00-0x0009fc0f]
+[    0.165513] Using GB pages for direct mapping
+[    0.182177] RAMDISK: [mem 0x04000000-0x04189fff]
+[    0.195123] ACPI: Early table checksum verification disabled
+[    0.215682] ACPI: RSDP 0x00000000000E01F0 000024 (v02 HAIKU )
+[    0.239542] ACPI: XSDT 0x00000000000E01B0 000034 (v01 HAIKU  VMMXSDT  00000001 VMM  00000001)
+[    0.260977] ACPI: FACP 0x00000000000E0130 000074 (v01 HAIKU  VMMFADT  00000001 VMM  00000001)
+[    0.277902] ACPI: DSDT 0x00000000000E0000 0000DF (v01 HAIKU  VMMDSDT  00000001 VMM  00000001)
+[    0.303522] ACPI: APIC 0x00000000000E00E0 00004A (v01 HAIKU  VMMMADT  00000001 VMM  00000001)
+[    0.318883] ACPI: Reserving FACP table memory at [mem 0xe0130-0xe01a3]
+[    0.329990] ACPI: Reserving DSDT table memory at [mem 0xe0000-0xe00de]
+[    0.339789] ACPI: Reserving APIC table memory at [mem 0xe00e0-0xe0129]
+[    0.363146] No NUMA configuration found
+[    0.378775] Faking a node at [mem 0x0000000000000000-0x0000000007ffffff]
+[    0.400174] NODE_DATA(0) allocated [mem 0x07ffc000-0x07ffffff]
+[    0.419709] Zone ranges:
+[    0.426137]   DMA      [mem 0x0000000000001000-0x0000000000ffffff]
+[    0.438548]   DMA32    [mem 0x0000000001000000-0x0000000007ffffff]
+[    0.454520]   Normal   empty
+[    0.462074] Movable zone start for each node
+[    0.471417] Early memory node ranges
+[    0.481341]   node   0: [mem 0x0000000000001000-0x000000000009efff]
+[    0.493530]   node   0: [mem 0x0000000000100000-0x0000000007ffffff]
+[    0.505883] Initmem setup node 0 [mem 0x0000000000001000-0x0000000007ffffff]
+[    0.520892] On node 0, zone DMA: 1 pages in unavailable ranges
+[    0.523413] On node 0, zone DMA: 97 pages in unavailable ranges
+[    0.566878] ACPI: PM-Timer IO Port: 0x608
+[    0.594431] IOAPIC[0]: apic_id 2, version 32, address 0xfec00000, GSI 0-23
+[    0.609680] ACPI: INT_SRC_OVR (bus 0 bus_irq 0 global_irq 2 dfl dfl)
+[    0.626716] ACPI: Using ACPI (MADT) for SMP configuration information
+[    0.646279] smpboot: Allowing 1 CPUs, 0 hotplug CPUs
+[    0.676954] PM: hibernation: Registered nosave memory: [mem 0x00000000-0x00000fff]
+[    0.701468] PM: hibernation: Registered nosave memory: [mem 0x0009f000-0x000dffff]
+[    0.718201] PM: hibernation: Registered nosave memory: [mem 0x000e0000-0x000fffff]
+[    0.732679] [mem 0x08000000-0xffffffff] available for PCI devices
+[    0.745895] Booting paravirtualized kernel on KVM
+[    0.757064] clocksource: refined-jiffies: mask: 0xffffffff max_cycles: 0xffffffff, max_idle_ns: 1910969940391419 ns
+[    0.809921] setup_percpu: NR_CPUS:64 nr_cpumask_bits:1 nr_cpu_ids:1 nr_node_ids:1
+[    0.855882] percpu: Embedded 54 pages/cpu s183208 r8192 d29784 u2097152
+[    0.876897] kvm-guest: PV spinlocks disabled, no host support
+[    0.889881] Kernel command line: console=ttyS0 earlyprintk=serial,ttyS0,115200 root=/dev/vda rw pci=conf1
+[    0.921585] random: crng init done
+[    0.933450] Dentry cache hash table entries: 16384 (order: 5, 131072 bytes, linear)
+[    0.952140] Inode-cache hash table entries: 8192 (order: 4, 65536 bytes, linear)
+[    0.968963] Fallback order for Node 0: 0 
+[    0.969027] Built 1 zonelists, mobility grouping on.  Total pages: 32000
+[    0.991077] Policy zone: DMA32
+[    0.998058] mem auto-init: stack:all(zero), heap alloc:off, heap free:off
+[    1.011951] Memory: 86720K/130680K available (18432K kernel code, 2752K rwdata, 6580K rodata, 2652K init, 1480K bss, 43704K reserved, 0K cma-reserved)
+[    1.046673] SLUB: HWalign=64, Order=0-3, MinObjects=0, CPUs=1, Nodes=1
+Poking KASLR using RDRAND RDTSC...
+[    1.085608] Dynamic Preempt: voluntary
+[    1.099929] rcu: Preemptible hierarchical RCU implementation.
+[    1.115766] rcu: 	RCU event tracing is enabled.
+[    1.124862] rcu: 	RCU restricting CPUs from NR_CPUS=64 to nr_cpu_ids=1.
+[    1.141590] 	Trampoline variant of Tasks RCU enabled.
+[    1.149511] rcu: RCU calculated value of scheduler-enlistment delay is 100 jiffies.
+[    1.173454] rcu: Adjusting geometry for rcu_fanout_leaf=16, nr_cpu_ids=1
+[    1.206076] NR_IRQS: 4352, nr_irqs: 256, preallocated irqs: 16
+[    1.226621] rcu: srcu_init: Setting srcu_struct sizes based on contention.
+[    1.241382] Console: colour dummy device 80x25
+[    1.256326] printk: console [ttyS0] enabled
+[    1.256326] printk: console [ttyS0] enabled
+[    1.269160] printk: bootconsole [earlyser0] disabled
+[    1.269160] printk: bootconsole [earlyser0] disabled
+[    1.289025] ACPI: Core revision 20230628
+[    1.307944] APIC: Switch to symmetric I/O mode setup
+[    1.371694] ..TIMER: vector=0x30 apic1=0 pin1=2 apic2=-1 pin2=-1
+[    1.392470] clocksource: tsc-early: mask: 0xffffffffffffffff max_cycles: 0x3ddd9abfb72, max_idle_ns: 440795375626 ns
+[    1.425402] Calibrating delay loop (skipped) preset value.. 8583.85 BogoMIPS (lpj=4291928)
+[    1.496419] Last level iTLB entries: 4KB 512, 2MB 255, 4MB 127
+[    1.497405] Last level dTLB entries: 4KB 512, 2MB 255, 4MB 127, 1GB 0
+[    1.499473] Spectre V1 : Mitigation: usercopy/swapgs barriers and __user pointer sanitization
+[    1.503390] Spectre V2 : Mitigation: Enhanced / Automatic IBRS
+[    1.504405] Spectre V2 : Spectre v2 / SpectreRSB mitigation: Filling RSB on context switch
+[    1.505422] Spectre V2 : mitigation: Enabling conditional Indirect Branch Prediction Barrier
+[    1.506404] Speculative Store Bypass: Mitigation: Speculative Store Bypass disabled via prctl
+[    1.516400] x86/fpu: Supporting XSAVE feature 0x001: 'x87 floating point registers'
+[    1.518403] x86/fpu: Supporting XSAVE feature 0x002: 'SSE registers'
+[    1.519411] x86/fpu: Supporting XSAVE feature 0x004: 'AVX registers'
+[    1.521406] x86/fpu: xstate_offset[2]:  576, xstate_sizes[2]:  256
+[    1.522819] x86/fpu: Enabled xstate features 0x7, context size is 832 bytes, using 'compacted' format.
+[    1.528406] ------------[ cut here ]------------
+[    1.529564] WARNING: CPU: 0 PID: 0 at arch/x86/kernel/alternative.c:693 apply_retpolines+0x15b/0x520
+[    1.531412] Modules linked in:
+[    1.533499] CPU: 0 PID: 0 Comm: swapper/0 Not tainted 6.6.14 #13
+[    1.534504] RIP: 0010:apply_retpolines+0x15b/0x520
+[    1.535410] Code: 5b d4 e7 00 85 c0 0f 88 e9 01 00 00 0f b6 44 24 38 0f b6 54 24 39 3c 0f 0f 85 f4 fe ff ff 83 c2 80 80 fa 0f 0f 86 f3 fe ff ff <0f> 0b 49 83 c7 04 4d 39 ef 72 96 48 8b 84 24 a0 00 00 00 65 48 2b
+[    1.536402] RSP: 0000:ffffffff82a03e10 EFLAGS: 00010206
+[    1.537414] RAX: 0000000000000018 RBX: ffffffff811d00df RCX: 0000000000000000
+[    1.538407] RDX: 0000000000000000 RSI: 0000000000000000 RDI: 0000000000000001
+[    1.539404] RBP: 0000000000000000 R08: 000000000000000f R09: ffffffff811d00e0
+[    1.540406] R10: ffffffff811d00df R11: ffffffff82a58d20 R12: ffffffff82a03e30
+[    1.541408] R13: ffffffff8334d1f8 R14: 0000000000000005 R15: ffffffff8333d24c
+[    1.542419] FS:  0000000000000000(0000) GS:ffff888007a00000(0000) knlGS:0000000000000000
+[    1.543414] CS:  0010 DS: 0000 ES: 0000 CR0: 0000000080050033
+[    1.544411] CR2: ffff888003600000 CR3: 0000000002a2e000 CR4: 00000000003406b0
+[    1.546408] Call Trace:
+[    1.547516]  <TASK>
+[    1.548415]  ? apply_retpolines+0x15b/0x520
+[    1.549409]  ? __warn+0x7c/0x130
+[    1.550540]  ? apply_retpolines+0x15b/0x520
+[    1.551415]  ? report_bug+0x171/0x1a0
+[    1.554406]  ? handle_bug+0x3a/0x70
+[    1.556405]  ? exc_invalid_op+0x17/0x70
+[    1.557411]  ? asm_exc_invalid_op+0x1a/0x20
+[    1.559414]  ? __perf_event_period+0xcf/0x100
+[    1.561405]  ? __perf_event_period+0xcf/0x100
+[    1.562415]  ? __perf_event_period+0xd0/0x100
+[    1.563417]  ? apply_retpolines+0x15b/0x520
+[    1.566407]  ? __perf_event_period+0xcf/0x100
+[    1.567412]  ? __perf_event_period+0xde/0x100
+[    1.568413]  ? __perf_event_period+0xd1/0x100
+[    1.569411]  alternative_instructions+0x39/0x120
+[    1.571613]  arch_cpu_finalize_init+0xd4/0x100
+[    1.572416]  start_kernel+0x392/0x670
+[    1.573843]  x86_64_start_reservations+0x18/0x30
+[    1.575670]  x86_64_start_kernel+0xc5/0xd0
+[    1.576415]  secondary_startup_64_no_verify+0x178/0x17b
+[    1.577512]  </TASK>
+[    1.579397] ---[ end trace 0000000000000000 ]---
+[    1.681921] ------------[ cut here ]------------
+[    1.682410] missing return thunk: __perf_event_period+0x37/0x100-0x0: 00 01 00 00 00
+[    1.682446] WARNING: CPU: 0 PID: 0 at arch/x86/kernel/alternative.c:765 apply_returns+0x236/0x360
+[    1.685426] Modules linked in:
+[    1.687395] CPU: 0 PID: 0 Comm: swapper/0 Tainted: G        W          6.6.14 #13
+[    1.688422] RIP: 0010:apply_returns+0x236/0x360
+[    1.690421] Code: c4 01 00 0f 85 c6 fe ff ff 49 89 d8 b9 05 00 00 00 4c 89 fa 48 89 de 48 c7 c7 88 a6 70 82 c6 05 d0 85 c4 01 01 e8 9a d6 04 00 <0f> 0b e9 9e fe ff ff 41 8d 50 ff 48 89 de 48 c7 c7 48 a6 70 82 89
+[    1.691408] RSP: 0000:ffffffff82a03e10 EFLAGS: 00010286
+[    1.692411] RAX: 0000000000000000 RBX: ffffffff811d0047 RCX: 0000000000000000
+[    1.693409] RDX: 0000000000000000 RSI: ffffffff82a03cc0 RDI: 0000000000000001
+[    1.695406] RBP: ffffffff833573ac R08: 00000000ffffdfff R09: 0000000000000001
+[    1.696454] R10: 00000000ffffdfff R11: ffffffff82a58d20 R12: 0000000000000000
+[    1.698405] R13: ffffffff82a03e30 R14: ffffffff8338cba0 R15: 0000000000000000
+[    1.699419] FS:  0000000000000000(0000) GS:ffff888007a00000(0000) knlGS:0000000000000000
+[    1.700411] CS:  0010 DS: 0000 ES: 0000 CR0: 0000000080050033
+[    1.701401] CR2: ffff888003600000 CR3: 0000000002a2e000 CR4: 00000000003406b0
+[    1.702415] Call Trace:
+[    1.703410]  <TASK>
+[    1.704409]  ? apply_returns+0x236/0x360
+[    1.705407]  ? __warn+0x7c/0x130
+[    1.706429]  ? apply_returns+0x236/0x360
+[    1.708407]  ? report_bug+0x171/0x1a0
+[    1.709415]  ? handle_bug+0x3a/0x70
+[    1.711410]  ? exc_invalid_op+0x17/0x70
+[    1.712407]  ? asm_exc_invalid_op+0x1a/0x20
+[    1.713407]  ? __perf_event_period+0x37/0x100
+[    1.714413]  ? apply_returns+0x236/0x360
+[    1.716401]  ? __perf_event_period+0x37/0x100
+[    1.717399]  ? __perf_event_period+0x46/0x100
+[    1.718814]  ? __perf_event_period+0x39/0x100
+[    1.720405]  alternative_instructions+0x4c/0x120
+[    1.722405]  arch_cpu_finalize_init+0xd4/0x100
+[    1.724410]  start_kernel+0x392/0x670
+[    1.725415]  x86_64_start_reservations+0x18/0x30
+[    1.726412]  x86_64_start_kernel+0xc5/0xd0
+[    1.727414]  secondary_startup_64_no_verify+0x178/0x17b
+[    1.728593]  </TASK>
+[    1.729407] ---[ end trace 0000000000000000 ]---
+[    1.848064] Freeing SMP alternatives memory: 48K
+[    1.848411] pid_max: default: 32768 minimum: 301
+[    1.850778] LSM: initializing lsm=capability,selinux,integrity
+[    1.851429] SELinux:  Initializing.
+[    1.852731] Mount-cache hash table entries: 512 (order: 0, 4096 bytes, linear)
+[    1.853520] Mountpoint-cache hash table entries: 512 (order: 0, 4096 bytes, linear)
+[    1.965957] APIC frequency too slow, disabling apic timer
+[    1.966415] smpboot: CPU0: AMD Ryzen 9 9950X 16-Core Processor (family: 0x1a, model: 0x44, stepping: 0x0)
+[    1.972757] RCU Tasks: Setting shift to 0 and lim to 1 rcu_task_cb_adjust=1.
+[    1.974517] Performance Events: Fam17h+ core perfctr, PMU not available due to virtualization, using software events only.
+[    1.985390] signal: max sigframe size: 1776
+[    1.987442] rcu: Hierarchical SRCU implementation.
+[    1.988414] rcu: 	Max phase no-delay instances is 400.
+[    1.997441] smp: Bringing up secondary CPUs ...
+[    1.999418] smp: Brought up 1 node, 1 CPU
+[    2.001416] smpboot: Max logical packages: 1
+[    2.002409] smpboot: Total of 1 processors activated (8583.85 BogoMIPS)
+[    2.008810] devtmpfs: initialized
+[    2.014460] clocksource: jiffies: mask: 0xffffffff max_cycles: 0xffffffff, max_idle_ns: 1911260446275000 ns
+[    2.015451] futex hash table entries: 256 (order: 2, 16384 bytes, linear)
+[    2.019401] PM: RTC time: 19:00:53, date: 2026-03-07
+[    2.022390] NET: Registered PF_NETLINK/PF_ROUTE protocol family
+[    2.024586] audit: initializing netlink subsys (disabled)
+[    2.028410] audit: type=2000 audit(1.845:1): state=initialized audit_enabled=0 res=1
+[    2.029584] thermal_sys: Registered thermal governor 'step_wise'
+[    2.030407] thermal_sys: Registered thermal governor 'user_space'
+[    2.031460] cpuidle: using governor menu
+[    2.048048] PCI: Using configuration type 1 for base access
+[    2.048416] PCI: Using configuration type 1 for extended access
+[    2.050286] kprobes: kprobe jump-optimization is enabled. All kprobes are optimized if possible.
+[    2.055451] HugeTLB: registered 2.00 MiB page size, pre-allocated 0 pages
+[    2.056417] HugeTLB: 28 KiB vmemmap can be freed for a 2.00 MiB page
+[    2.068766] ACPI: Added _OSI(Module Device)
+[    2.069434] ACPI: Added _OSI(Processor Device)
+[    2.073855] ACPI: Added _OSI(3.0 _SCP Extensions)
+[    2.074417] ACPI: Added _OSI(Processor Aggregator Device)
+[    2.079793] ACPI: 1 ACPI AML tables successfully acquired and loaded
+[    2.083886] ACPI: _OSC evaluated successfully for all CPUs
+[    2.085417] ACPI: Interpreter enabled
+[    2.089065] ACPI: PM: (supports S0)
+[    2.091724] ACPI: Using IOAPIC for interrupt routing
+[    2.092482] PCI: Using host bridge windows from ACPI; if necessary, use "pci=nocrs" and report a bug
+[    2.094398] PCI: Using E820 reservations for host bridge windows
+[    2.102079] acpi PNP0A03:00: [Firmware Bug]: no secondary bus range in _CRS
+[    2.105769] ACPI: PCI Root Bridge [PCI0] (domain 0000 [bus 00-ff])
+[    2.106435] acpi PNP0A03:00: _OSC: OS supports [ExtendedConfig ASPM ClockPM Segments MSI HPX-Type3]
+[    2.108901] PCI host bridge to bus 0000:00
+[    2.111738] pci_bus 0000:00: root bus resource [bus 00-ff]
+[    2.120949] pci 0000:00:00.0: [8086:1237] type 00 class 0x060000
+[    2.124390] pci 0000:00:00.0: reg 0x30: [mem 0x00000000-0x000007ff pref]
+[    2.135819] pci 0000:00:01.0: [8086:7000] type 00 class 0x060100
+[    2.143390] pci 0000:00:01.0: reg 0x30: [mem 0x00000000-0x000007ff pref]
+[    2.157490] pci 0000:00:04.0: [1af4:1001] type 00 class 0x018000
+[    2.160403] pci 0000:00:04.0: reg 0x10: [io  0xc000-0xc0ff]
+[    2.180547] iommu: Default domain type: Translated
+[    2.181410] iommu: DMA domain TLB invalidation policy: lazy mode
+[    2.188574] SCSI subsystem initialized
+[    2.192501] ACPI: bus type USB registered
+[    2.194654] usbcore: registered new interface driver usbfs
+[    2.198560] usbcore: registered new interface driver hub
+[    2.200587] usbcore: registered new device driver usb
+[    2.202447] pps_core: LinuxPPS API ver. 1 registered
+[    2.203413] pps_core: Software ver. 5.3.6 - Copyright 2005-2007 Rodolfo Giometti <giometti@linux.it>
+[    2.204466] PTP clock support registered
+[    2.207390] Advanced Linux Sound Architecture Driver Initialized.
+[    2.210540] NetLabel: Initializing
+[    2.212396] NetLabel:  domain hash size = 128
+[    2.213406] NetLabel:  protocols = UNLABELED CIPSOv4 CALIPSO
+[    2.215432] NetLabel:  unlabeled traffic allowed by default
+[    2.217579] PCI: Using ACPI for IRQ routing
+[    2.218967] pci 0000:00:04.0: can't claim BAR 0 [io  0xc000-0xc0ff]: no compatible bridge window
+[    2.221473] vgaarb: loaded
+[    2.222741] clocksource: Switched to clocksource kvm-clock
+[    2.275380] VFS: Disk quotas dquot_6.6.0
+[    2.287243] VFS: Dquot-cache hash table entries: 512 (order 0, 4096 bytes)
+[    2.304549] pnp: PnP ACPI init
+[    2.319402] pnp: PnP ACPI: found 3 devices
+[    2.350282] clocksource: acpi_pm: mask: 0xffffff max_cycles: 0xffffff, max_idle_ns: 2085701024 ns
+[    2.373561] NET: Registered PF_INET protocol family
+[    2.389044] IP idents hash table entries: 2048 (order: 2, 16384 bytes, linear)
+[    2.412409] tcp_listen_portaddr_hash hash table entries: 256 (order: 0, 4096 bytes, linear)
+[    2.430892] Table-perturb hash table entries: 65536 (order: 6, 262144 bytes, linear)
+[    2.449474] kwatchdog (29) used greatest stack depth: 15728 bytes left
+[    2.466054] TCP established hash table entries: 1024 (order: 1, 8192 bytes, linear)
+[    2.482951] TCP bind hash table entries: 1024 (order: 3, 32768 bytes, linear)
+[    2.507191] TCP: Hash tables configured (established 1024 bind 1024)
+[    2.534756] UDP hash table entries: 256 (order: 1, 8192 bytes, linear)
+[    2.551451] UDP-Lite hash table entries: 256 (order: 1, 8192 bytes, linear)
+[    2.572032] NET: Registered PF_UNIX/PF_LOCAL protocol family
+[    2.591481] RPC: Registered named UNIX socket transport module.
+[    2.605787] RPC: Registered udp transport module.
+[    2.618745] RPC: Registered tcp transport module.
+[    2.635802] RPC: Registered tcp-with-tls transport module.
+[    2.650387] RPC: Registered tcp NFSv4.1 backchannel transport module.
+[    2.668888] pci 0000:00:01.0: BAR 6: no space for [mem size 0x00000800 pref]
+[    2.690909] pci 0000:00:01.0: BAR 6: failed to assign [mem size 0x00000800 pref]
+[    2.718244] pci 0000:00:04.0: BAR 0: no space for [io  size 0x0100]
+[    2.733955] pci 0000:00:04.0: BAR 0: trying firmware assignment [io  0xc000-0xc0ff]
+[    2.746493] pci 0000:00:04.0: BAR 0: assigned [io  0xc000-0xc0ff]
+[    2.760979] pci 0000:00:01.0: PIIX3: Enabling Passive Release
+[    2.775878] pci 0000:00:00.0: quirk_passive_release+0x0/0xb0 took 14572 usecs
+[    2.787918] pci 0000:00:00.0: Limiting direct PCI/PCI transfers
+[    2.804433] pci 0000:00:00.0: quirk_natoma+0x0/0x40 took 16129 usecs
+[    2.819904] PCI: CLS 32 bytes, default 64
+[    2.837827] Unpacking initramfs...
+[    2.846641] clocksource: tsc: mask: 0xffffffffffffffff max_cycles: 0x3ddd9abfb72, max_idle_ns: 440795375626 ns
+[    2.896258] platform rtc_cmos: registered platform RTC device (no PNP device found)
+[    2.936467] Initialise system trusted keyrings
+[    2.972786] workingset: timestamp_bits=40 max_order=15 bucket_order=0
+[    3.014173] NFS: Registering the id_resolver key type
+[    3.054813] Key type id_resolver registered
+[    3.083859] Key type id_legacy registered
+[    3.098376] Freeing initrd memory: 1576K
+[    3.112041] 9p: Installing v9fs 9p2000 file system support
+[    3.135236] Key type asymmetric registered
+[    3.147898] Asymmetric key parser 'x509' registered
+[    3.157360] Block layer SCSI generic (bsg) driver version 0.4 loaded (major 251)
+[    3.175841] io scheduler mq-deadline registered
+[    3.188854] io scheduler kyber registered
+[    3.203052] input: Power Button as /devices/LNXSYSTM:00/LNXPWRBN:00/input/input0
+[    3.227815] ACPI: button: Power Button [PWRF]
+[    3.237748] input: Sleep Button as /devices/LNXSYSTM:00/LNXSLPBN:00/input/input1
+[    3.257732] ACPI: button: Sleep Button [SLPF]
+[    3.270979] virtio-pci 0000:00:04.0: enabling device (0000 -> 0001)
+[    3.284213] virtio-pci 0000:00:04.0: can't derive routing for PCI INT A
+[    3.316917] virtio-pci 0000:00:04.0: PCI INT A: no GSI
+[    3.338803] virtio-pci 0000:00:04.0: virtio_pci: leaving for legacy driver
+[    3.362397] Serial: 8250/16550 driver, 4 ports, IRQ sharing enabled
+[    3.384244] serial_core: configuring port 0
+[    3.397421] serial_core: calling config_port
+[    3.415775] serial_core: config_port returned
+[    3.426849] 00:00: ttyS0 at I/O 0x3f8 (irq = 4, base_baud = 115200) is a 16550A
+[    3.446116] serial_core: calling uart_change_pm(ON)
+[    3.458316] serial_core: uart_change_pm(ON) returned
+[    3.471804] serial_core: port 0 configured
+[    3.484999] 8250: Adding one port at index 1
+[    3.497059] serial_core: configuring port 1
+[    3.513466] serial_core: calling config_port
+[    3.525005] serial_core: config_port returned
+[    3.537176] serial_core: port 1 configured
+[    3.551557] 8250: Port 1 added
+[    3.562810] 8250: Adding one port at index 2
+[    3.574254] serial_core: configuring port 2
+[    3.587288] serial_core: calling config_port
+[    3.596826] serial_core: config_port returned
+[    3.609418] serial_core: port 2 configured
+[    3.620873] 8250: Port 2 added
+[    3.628741] 8250: Adding one port at index 3
+[    3.642980] serial_core: configuring port 3
+[    3.659120] serial_core: calling config_port
+[    3.672465] serial_core: config_port returned
+[    3.684876] serial_core: port 3 configured
+[    3.694328] 8250: Port 3 added
+[    3.703889] 8250: Registering platform driver
+[    3.714020] 8250: Platform driver registered, ret=0
+[    3.732930] Non-volatile memory driver v1.3
+[    3.749310] Linux agpgart interface v0.103
+[    3.759275] ACPI: bus type drm_connector registered
+[    3.806811] loop: module loaded
+[    3.822008] virtio_blk virtio0: 1/0/0 default/read/poll queues
+[    3.838892] virtio_blk virtio0: [vda] 4194304 512-byte logical blocks (2.15 GB/2.00 GiB)
+[    3.869920] [VBLK] queue_rq req=000000004d253571 sector=0 type=0
+[    3.889301] [VPCI] notify vq=0
+[    3.898051] [VPCI] interrupt irq=9 isr=0x01
+[    3.898051] [VBLK] virtblk_done vq=0
+[    3.898051] [VBLK] request_done req=000000004d253571 status=0
+[    3.927884] e100: Intel(R) PRO/100 Network Driver
+[    3.937230] e100: Copyright(c) 1999-2006 Intel Corporation
+[    3.955875] e1000: Intel(R) PRO/1000 Network Driver
+[    3.978729] e1000: Copyright (c) 1999-2006 Intel Corporation.
+[    3.992947] e1000e: Intel(R) PRO/1000 Network Driver
+[    4.012997] e1000e: Copyright(c) 1999 - 2015 Intel Corporation.
+[    4.033866] sky2: driver version 1.30
+[    4.044253] usbcore: registered new interface driver usblp
+[    4.063895] usbcore: registered new interface driver usb-storage
+[    4.079406] i8042: PNP: PS/2 Controller [PNP0303:KBD0,PNP0f13:MOU0] at 0x60,0x64 irq 1,12
+[    4.109224] serio: i8042 KBD port at 0x60,0x64 irq 1
+[    4.122903] serio: i8042 AUX port at 0x60,0x64 irq 12
+[    4.151493] rtc_cmos rtc_cmos: registered as rtc0
+[    4.163250] rtc_cmos rtc_cmos: alarms up to one day, 114 bytes nvram
+[    4.175389] fail to initialize ptp_kvm
+[    4.175711] device-mapper: ioctl: 4.48.0-ioctl (2023-03-01) initialised: dm-devel@redhat.com
+[    4.207540] hid: raw HID events driver (C) Jiri Kosina
+[    4.222150] usbcore: registered new interface driver usbhid
+[    4.233238] usbhid: USB HID core driver
+[    4.247354] Initializing XFRM netlink socket
+[    4.262817] NET: Registered PF_INET6 protocol family
+[    4.285325] Segment Routing with IPv6
+[    4.297775] In-situ OAM (IOAM) with IPv6
+[    4.311857] sit: IPv6, IPv4 and MPLS over IPv4 tunneling driver
+[    4.327517] NET: Registered PF_PACKET protocol family
+[    4.336626] 9pnet: Installing 9P2000 support
+[    4.351157] Key type dns_resolver registered
+[    4.366419] mce: Unable to init MCE device (rc: -5)
+[    4.373959] IPI shorthand broadcast: enabled
+[    4.399728] registered taskstats version 1
+[    4.411687] Loading compiled-in X.509 certificates
+[    4.441232] PM:   Magic number: 2:484:40
+[    4.454186] bdi 7:5: hash matches
+[    4.467244] printk: console [netcon0] enabled
+[    4.485928] netconsole: network logging started
+[    4.496968] cfg80211: Loading compiled-in X.509 certificates for regulatory database
+[    4.519794] kworker/u2:0 (41) used greatest stack depth: 14600 bytes left
+[    4.544456] Loaded X.509 cert 'sforshee: 00b28ddf47aef9cea7'
+[    4.566400] Loaded X.509 cert 'wens: 61c038651aabdcf94bd0ac7ff06c7248db18c600'
+[    4.595659] platform regulatory.0: Direct firmware load for regulatory.db failed with error -2
+[    4.620728] Unstable clock detected, switching default tracing clock to "global"
+[    4.620728] If you want to keep using the local clock, then add:
+[    4.620728]   "trace_clock=local"
+[    4.620728] on the kernel command line
+[    4.686881] cfg80211: failed to load regulatory.db
+[    4.700260] input: AT Raw Set 2 keyboard as /devices/platform/i8042/serio0/input/input2
+[    4.725241] ALSA device list:
+[    4.737957]   No soundcards found.
+[    4.769862] Freeing unused kernel image (initmem) memory: 2652K
+[    4.784211] Write protecting the kernel read-only data: 26624k
+[    4.817358] Freeing unused kernel image (rodata/data gap) memory: 1612K
+[    4.867722] x86/mm: Checked W+X mappings: passed, no W+X pages found.
+[    4.879830] Run /init as init process
+[    4.925892] busybox (45) used greatest stack depth: 14520 bytes left
+/init: line 8: can't create /proc/sys/kernel/sysrq: nonexistent directory
+Waiting for /dev/vda...
+/dev/vda found.
+Mounting /dev/vda to /sysroot...
+[    4.990028] [VBLK] queue_rq req=0000000036c59f0f sector=2 type=0
+[    5.003727] [VPCI] notify vq=0
+[    5.009727] [VPCI] interrupt irq=9 isr=0x01
+[    5.009727] [VBLK] virtblk_done vq=0
+[    5.009727] [VBLK] request_done req=0000000036c59f0f status=0
+[    5.045451] [VBLK] queue_rq req=00000000ded8b82d sector=0 type=0
+[    5.061222] [VPCI] notify vq=0
+[    5.066211] [VPCI] interrupt irq=9 isr=0x01
+[    5.066211] [VBLK] virtblk_done vq=0
+[    5.066211] [VBLK] request_done req=00000000ded8b82d status=0
+[    5.101190] [VBLK] queue_rq req=00000000d7df72af sector=2 type=0
+[    5.117808] [VPCI] notify vq=0
+[    5.124429] [VPCI] interrupt irq=9 isr=0x01
+[    5.124429] [VBLK] virtblk_done vq=0
+[    5.124429] [VBLK] request_done req=00000000d7df72af status=0
+[    5.149493] [VBLK] queue_rq req=0000000040174ae2 sector=0 type=0
+[    5.156514] [VPCI] notify vq=0
+[    5.165750] [VPCI] interrupt irq=9 isr=0x01
+[    5.165750] [VBLK] virtblk_done vq=0
+[    5.165750] [VBLK] request_done req=0000000040174ae2 status=0
+[    5.187758] [VBLK] queue_rq req=0000000016f7b0e1 sector=2 type=0
+[    5.199160] [VPCI] notify vq=0
+[    5.210769] [VPCI] interrupt irq=9 isr=0x01
+[    5.210769] [VBLK] virtblk_done vq=0
+[    5.210769] [VBLK] request_done req=0000000016f7b0e1 status=0
+[    5.237525] [VBLK] queue_rq req=000000007518d8a6 sector=0 type=0
+[    5.245731] [VPCI] notify vq=0
+[    5.260666] [VPCI] interrupt irq=9 isr=0x01
+[    5.260666] [VBLK] virtblk_done vq=0
+[    5.260666] [VBLK] request_done req=000000007518d8a6 status=0
+[    5.286371] [VBLK] queue_rq req=00000000bff6cbd6 sector=8 type=0
+[    5.301980] [VPCI] notify vq=0
+[    5.310476] [VPCI] interrupt irq=9 isr=0x01
+[    5.310476] [VBLK] virtblk_done vq=0
+[    5.310476] [VBLK] request_done req=00000000bff6cbd6 status=0
+[    5.356762] [VBLK] queue_rq req=0000000043b18535 sector=2312 type=0
+[    5.368237] [VBLK] queue_rq req=000000001cd2d650 sector=2320 type=0
+[    5.377454] [VBLK] queue_rq req=0000000024ba02ea sector=2568 type=0
+[    5.385503] [VPCI] notify vq=0
+[    5.392954] [VPCI] interrupt irq=9 isr=0x01
+[    5.392954] [VBLK] virtblk_done vq=0
+[    5.392954] [VBLK] request_done req=0000000043b18535 status=0
+[    5.392954] [VBLK] request_done req=000000001cd2d650 status=0
+[    5.392954] [VBLK] request_done req=0000000024ba02ea status=0
+[    5.441690] input: AT Raw Set 2 keyboard as /devices/platform/i8042/serio1/input/input3
+[    5.454006] [VBLK] queue_rq req=000000009c1c16aa sector=2097152 type=0
+[    5.465717] [VPCI] notify vq=0
+[    5.470231] [VPCI] interrupt irq=9 isr=0x01
+[    5.470231] [VBLK] virtblk_done vq=0
+[    5.470231] [VBLK] request_done req=000000009c1c16aa status=0
+[    5.503247] [VBLK] queue_rq req=00000000cb69f113 sector=2219384 type=0
+[    5.515110] [VPCI] notify vq=0
+[    5.522156] [VPCI] interrupt irq=9 isr=0x01
+[    5.522156] [VBLK] virtblk_done vq=0
+[    5.522156] [VBLK] request_done req=00000000cb69f113 status=0
+[    5.544877] [VBLK] queue_rq req=000000002f775c94 sector=2219392 type=0
+[    5.567866] [VPCI] notify vq=0
+[    5.577880] [VPCI] interrupt irq=9 isr=0x01
+[    5.577880] [VBLK] virtblk_done vq=0
+[    5.577880] [VBLK] request_done req=000000002f775c94 status=0
+[    5.600706] [VBLK] queue_rq req=000000009867cab2 sector=2219400 type=0
+[    5.607761] [VBLK] queue_rq req=00000000d8753bf6 sector=2220328 type=0
+[    5.619339] [VBLK] queue_rq req=00000000e1180098 sector=2220576 type=0
+[    5.632136] [VPCI] notify vq=0
+[    5.639326] [VPCI] interrupt irq=9 isr=0x01
+[    5.639326] [VBLK] virtblk_done vq=0
+[    5.639326] [VBLK] request_done req=000000009867cab2 status=0
+[    5.639326] [VBLK] request_done req=00000000d8753bf6 status=0
+[    5.639326] [VBLK] request_done req=00000000e1180098 status=0
+[    5.685712] [VBLK] queue_rq req=000000006638071a sector=2220760 type=0
+[    5.698159] [VBLK] queue_rq req=00000000079ebec3 sector=2221008 type=0
+[    5.718513] [VPCI] notify vq=0
+[    5.727440] [VPCI] interrupt irq=9 isr=0x01
+[    5.727948] [VBLK] virtblk_done vq=0
+[    5.727948] [VBLK] request_done req=000000006638071a status=0
+[    5.727948] [VBLK] request_done req=00000000079ebec3 status=0
+[    5.760320] [VBLK] queue_rq req=00000000b593d704 sector=2221176 type=0
+[    5.771215] [VBLK] queue_rq req=000000004d2b1590 sector=2221424 type=0
+[    5.789718] [VPCI] notify vq=0
+[    5.797257] [VPCI] interrupt irq=9 isr=0x01
+[    5.797257] [VBLK] virtblk_done vq=0
+[    5.797257] [VBLK] request_done req=00000000b593d704 status=0
+[    5.797257] [VBLK] request_done req=000000004d2b1590 status=0
+[    5.828787] [VBLK] queue_rq req=00000000ad06cfb7 sector=2221576 type=0
+[    5.842399] [VBLK] queue_rq req=000000004443bf4a sector=2221824 type=0
+[    5.851874] [VPCI] notify vq=0
+[    5.862470] [VPCI] interrupt irq=9 isr=0x01
+[    5.862470] [VBLK] virtblk_done vq=0
+[    5.862470] [VBLK] request_done req=00000000ad06cfb7 status=0
+[    5.862470] [VBLK] request_done req=000000004443bf4a status=0
+[    5.902494] [VBLK] queue_rq req=0000000080966efd sector=2221840 type=0
+[    5.915486] [VBLK] queue_rq req=000000006d05ebf7 sector=2222088 type=0
+[    5.922422] [VPCI] notify vq=0
+[    5.930804] [VPCI] interrupt irq=9 isr=0x01
+[    5.930804] [VBLK] virtblk_done vq=0
+[    5.930804] [VBLK] request_done req=0000000080966efd status=0
+[    5.930804] [VBLK] request_done req=000000006d05ebf7 status=0
+[    5.967270] [VBLK] queue_rq req=0000000024c93589 sector=2222176 type=0
+[    5.983760] [VBLK] queue_rq req=00000000caa5688e sector=2222424 type=0
+[    5.995997] [VPCI] notify vq=0
+[    6.002588] [VPCI] interrupt irq=9 isr=0x01
+[    6.002588] [VBLK] virtblk_done vq=0
+[    6.002588] [VBLK] request_done req=0000000024c93589 status=0
+[    6.002588] [VBLK] request_done req=00000000caa5688e status=0
+[    6.033699] [VBLK] queue_rq req=00000000141418a8 sector=2222512 type=0
+[    6.046429] [VBLK] queue_rq req=00000000309b6595 sector=2222760 type=0
+[    6.061464] [VPCI] notify vq=0
+[    6.073085] [VPCI] interrupt irq=9 isr=0x01
+[    6.073085] [VBLK] virtblk_done vq=0
+[    6.073085] [VBLK] request_done req=00000000141418a8 status=0
+[    6.073085] [VBLK] request_done req=00000000309b6595 status=0
+[    6.112373] [VBLK] queue_rq req=0000000072279449 sector=2222784 type=0
+[    6.118868] [VBLK] queue_rq req=00000000bb2ab8d3 sector=2223032 type=0
+[    6.136428] [VPCI] notify vq=0
+[    6.142713] [VPCI] interrupt irq=9 isr=0x01
+[    6.142713] [VBLK] virtblk_done vq=0
+[    6.142713] [VBLK] request_done req=0000000072279449 status=0
+[    6.142713] [VBLK] request_done req=00000000bb2ab8d3 status=0
+[    6.182254] [VBLK] queue_rq req=000000003ee06e12 sector=2223056 type=0
+[    6.193443] [VBLK] queue_rq req=00000000c3395b66 sector=2223304 type=0
+[    6.210352] [VPCI] notify vq=0
+[    6.214978] [VPCI] interrupt irq=9 isr=0x01
+[    6.214978] [VBLK] virtblk_done vq=0
+[    6.214978] [VBLK] request_done req=000000003ee06e12 status=0
+[    6.214978] [VBLK] request_done req=00000000c3395b66 status=0
+[    6.257983] [VBLK] queue_rq req=00000000fa2288ff sector=2223344 type=0
+[    6.274792] [VBLK] queue_rq req=00000000c29a8828 sector=2223592 type=0
+[    6.286844] [VPCI] notify vq=0
+[    6.293905] [VPCI] interrupt irq=9 isr=0x01
+[    6.294372] [VBLK] virtblk_done vq=0
+[    6.294372] [VBLK] request_done req=00000000fa2288ff status=0
+[    6.294372] [VBLK] request_done req=00000000c29a8828 status=0
+[    6.342130] [VBLK] queue_rq req=00000000e273b2f7 sector=2223600 type=0
+[    6.351989] [VBLK] queue_rq req=00000000020dce62 sector=2223848 type=0
+[    6.366901] [VPCI] notify vq=0
+[    6.375759] [VPCI] interrupt irq=9 isr=0x01
+[    6.375759] [VBLK] virtblk_done vq=0
+[    6.375759] [VBLK] request_done req=00000000e273b2f7 status=0
+[    6.375759] [VBLK] request_done req=00000000020dce62 status=0
+[    6.409881] [VBLK] queue_rq req=000000004d6f7870 sector=2223880 type=0
+[    6.421414] [VBLK] queue_rq req=00000000b99bb3d0 sector=2224128 type=0
+[    6.432437] [VPCI] notify vq=0
+[    6.439295] [VPCI] interrupt irq=9 isr=0x01
+[    6.439295] [VBLK] virtblk_done vq=0
+[    6.439295] [VBLK] request_done req=000000004d6f7870 status=0
+[    6.439295] [VBLK] request_done req=00000000b99bb3d0 status=0
+[    6.471898] [VBLK] queue_rq req=00000000b8eed0c1 sector=2224184 type=0
+[    6.481331] [VBLK] queue_rq req=00000000cddfe6a9 sector=2224432 type=0
+[    6.506415] [VPCI] notify vq=0
+[    6.513298] [VPCI] interrupt irq=9 isr=0x01
+[    6.513298] [VBLK] virtblk_done vq=0
+[    6.513298] [VBLK] request_done req=00000000b8eed0c1 status=0
+[    6.513298] [VBLK] request_done req=00000000cddfe6a9 status=0
+[    6.548439] [VBLK] queue_rq req=000000007fa74ccb sector=2224456 type=0
+[    6.567313] [VBLK] queue_rq req=00000000386bed51 sector=2224704 type=0
+[    6.579585] [VPCI] notify vq=0
+[    6.586469] [VPCI] interrupt irq=9 isr=0x01
+[    6.586502] [VBLK] virtblk_done vq=0
+[    6.586502] [VBLK] request_done req=000000007fa74ccb status=0
+[    6.586502] [VBLK] request_done req=00000000386bed51 status=0
+[    6.618851] [VBLK] queue_rq req=0000000038c9070b sector=2224760 type=0
+[    6.633774] [VBLK] queue_rq req=00000000b337162d sector=2225008 type=0
+[    6.653960] [VPCI] notify vq=0
+[    6.662956] [VPCI] interrupt irq=9 isr=0x01
+[    6.662956] [VBLK] virtblk_done vq=0
+[    6.662956] [VBLK] request_done req=0000000038c9070b status=0
+[    6.662956] [VBLK] request_done req=00000000b337162d status=0
+[    6.701997] [VBLK] queue_rq req=00000000976ecca2 sector=2225264 type=0
+[    6.710310] [VBLK] queue_rq req=000000001bdcf89d sector=2225512 type=0
+[    6.722742] [VPCI] notify vq=0
+[    6.728307] [VPCI] interrupt irq=9 isr=0x01
+[    6.728307] [VBLK] virtblk_done vq=0
+[    6.728307] [VBLK] request_done req=00000000976ecca2 status=0
+[    6.728307] [VBLK] request_done req=000000001bdcf89d status=0
+[    6.761722] [VBLK] queue_rq req=000000009dbeea55 sector=2225520 type=0
+[    6.777241] [VBLK] queue_rq req=00000000d0c0bd8f sector=2225768 type=0
+[    6.785372] [VPCI] notify vq=0
+[    6.794347] [VPCI] interrupt irq=9 isr=0x01
+[    6.794347] [VBLK] virtblk_done vq=0
+[    6.794347] [VBLK] request_done req=000000009dbeea55 status=0
+[    6.794347] [VBLK] request_done req=00000000d0c0bd8f status=0
+[    6.827381] [VBLK] queue_rq req=00000000a0557b44 sector=2225792 type=0
+[    6.845915] [VBLK] queue_rq req=000000000d6658c2 sector=2226040 type=0
+[    6.856733] [VPCI] notify vq=0
+[    6.862072] [VPCI] interrupt irq=9 isr=0x01
+[    6.862072] [VBLK] virtblk_done vq=0
+[    6.862072] [VBLK] request_done req=00000000a0557b44 status=0
+[    6.862072] [VBLK] request_done req=000000000d6658c2 status=0
+[    6.905981] [VBLK] queue_rq req=0000000033a142d4 sector=2226048 type=0
+[    6.917854] [VBLK] queue_rq req=000000006cd4203a sector=2226296 type=0
+[    6.930307] [VPCI] notify vq=0
+[    6.938728] [VPCI] interrupt irq=9 isr=0x01
+[    6.938728] [VBLK] virtblk_done vq=0
+[    6.938728] [VBLK] request_done req=0000000033a142d4 status=0
+[    6.938728] [VBLK] request_done req=000000006cd4203a status=0
+[    6.976344] [VBLK] queue_rq req=000000009c152d8c sector=2226304 type=0
+[    6.987283] [VBLK] queue_rq req=000000003c1f0ace sector=2226552 type=0
+[    6.997003] [VPCI] notify vq=0
+[    6.997609] [VPCI] interrupt irq=9 isr=0x01
+[    6.997609] [VBLK] virtblk_done vq=0
+[    6.997609] [VBLK] request_done req=000000009c152d8c status=0
+[    6.997609] [VBLK] request_done req=000000003c1f0ace status=0
+[    7.034966] [VBLK] queue_rq req=00000000867e94b9 sector=2226560 type=0
+[    7.046477] [VBLK] queue_rq req=0000000019e680c8 sector=2226808 type=0
+[    7.062760] [VPCI] notify vq=0
+[    7.070932] [VPCI] interrupt irq=9 isr=0x01
+[    7.071202] [VBLK] virtblk_done vq=0
+[    7.071202] [VBLK] request_done req=00000000867e94b9 status=0
+[    7.071202] [VBLK] request_done req=0000000019e680c8 status=0
+[    7.103443] [VBLK] queue_rq req=00000000908902fa sector=2226912 type=0
+[    7.113943] [VBLK] queue_rq req=00000000ed670540 sector=2227160 type=0
+[    7.125275] [VPCI] notify vq=0
+[    7.132694] [VPCI] interrupt irq=9 isr=0x01
+[    7.132832] [VBLK] virtblk_done vq=0
+[    7.132832] [VBLK] request_done req=00000000908902fa status=0
+[    7.132832] [VBLK] request_done req=00000000ed670540 status=0
+[    7.167786] [VBLK] queue_rq req=00000000cb2e1d1a sector=2227184 type=0
+[    7.175755] [VBLK] queue_rq req=00000000b564a64c sector=2227432 type=0
+[    7.187296] [VPCI] notify vq=0
+[    7.192163] [VPCI] interrupt irq=9 isr=0x01
+[    7.192163] [VBLK] virtblk_done vq=0
+[    7.192163] [VBLK] request_done req=00000000cb2e1d1a status=0
+[    7.192163] [VBLK] request_done req=00000000b564a64c status=0
+[    7.232229] [VBLK] queue_rq req=000000004831b0f9 sector=2227656 type=0
+[    7.242416] [VBLK] queue_rq req=0000000081ffd19d sector=2227904 type=0
+[    7.251983] [VPCI] notify vq=0
+[    7.262128] [VPCI] interrupt irq=9 isr=0x01
+[    7.262355] [VBLK] virtblk_done vq=0
+[    7.262355] [VBLK] request_done req=000000004831b0f9 status=0
+[    7.262355] [VBLK] request_done req=0000000081ffd19d status=0
+[    7.288847] [VBLK] queue_rq req=0000000066d6af5a sector=2227968 type=0
+[    7.303861] [VBLK] queue_rq req=000000004d253571 sector=2228216 type=0
+[    7.314338] [VPCI] notify vq=0
+[    7.322199] [VPCI] interrupt irq=9 isr=0x01
+[    7.322199] [VBLK] virtblk_done vq=0
+[    7.322199] [VBLK] request_done req=0000000066d6af5a status=0
+[    7.322199] [VBLK] request_done req=000000004d253571 status=0
+[    7.362311] [VBLK] queue_rq req=0000000036c59f0f sector=2097184 type=0
+[    7.380388] [VBLK] queue_rq req=00000000ded8b82d sector=2097432 type=0
+[    7.393371] [VPCI] notify vq=0
+[    7.403921] [VPCI] interrupt irq=9 isr=0x01
+[    7.403921] [VBLK] virtblk_done vq=0
+[    7.403921] [VBLK] request_done req=0000000036c59f0f status=0
+[    7.403921] [VBLK] request_done req=00000000ded8b82d status=0
+[    7.436221] [VBLK] queue_rq req=00000000d7df72af sector=2097456 type=0
+[    7.450282] [VPCI] notify vq=0
+[    7.454422] [VPCI] interrupt irq=9 isr=0x01
+[    7.454679] [VBLK] virtblk_done vq=0
+[    7.454679] [VBLK] request_done req=00000000d7df72af status=0
+[    7.476183] [VBLK] queue_rq req=0000000040174ae2 sector=2097464 type=0
+[    7.487663] [VPCI] notify vq=0
+[    7.495996] [VPCI] interrupt irq=9 isr=0x01
+[    7.495996] [VBLK] virtblk_done vq=0
+[    7.495996] [VBLK] request_done req=0000000040174ae2 status=0
+[    7.524249] [VBLK] queue_rq req=0000000016f7b0e1 sector=2097728 type=0
+[    7.535403] [VPCI] notify vq=0
+[    7.541762] [VPCI] interrupt irq=9 isr=0x01
+[    7.541762] [VBLK] virtblk_done vq=0
+[    7.541762] [VBLK] request_done req=0000000016f7b0e1 status=0
+[    7.573944] [VBLK] queue_rq req=000000007518d8a6 sector=2097736 type=0
+[    7.585879] [VPCI] notify vq=0
+[    7.594785] [VPCI] interrupt irq=9 isr=0x01
+[    7.594785] [VBLK] virtblk_done vq=0
+[    7.594785] [VBLK] request_done req=000000007518d8a6 status=0
+[    7.625292] [VBLK] queue_rq req=00000000bff6cbd6 sector=2098120 type=0
+[    7.635992] [VPCI] notify vq=0
+[    7.643257] [VPCI] interrupt irq=9 isr=0x01
+[    7.643257] [VBLK] virtblk_done vq=0
+[    7.643257] [VBLK] request_done req=00000000bff6cbd6 status=0
+[    7.665432] [VBLK] queue_rq req=000000001cd2d650 sector=2098128 type=0
+[    7.680977] [VPCI] notify vq=0
+[    7.688950] [VPCI] interrupt irq=9 isr=0x01
+[    7.688950] [VBLK] virtblk_done vq=0
+[    7.688950] [VBLK] request_done req=000000001cd2d650 status=0
+[    7.718207] [VBLK] queue_rq req=0000000024ba02ea sector=2098432 type=0
+[    7.725239] [VBLK] queue_rq req=0000000043b18535 sector=2098680 type=0
+[    7.740279] [VPCI] notify vq=0
+[    7.746697] [VPCI] interrupt irq=9 isr=0x01
+[    7.746697] [VBLK] virtblk_done vq=0
+[    7.746697] [VBLK] request_done req=0000000024ba02ea status=0
+[    7.746697] [VBLK] request_done req=0000000043b18535 status=0
+[    7.781914] [VBLK] queue_rq req=000000009c1c16aa sector=2098704 type=0
+[    7.791662] [VBLK] queue_rq req=00000000cb69f113 sector=2098952 type=0
+[    7.801923] [VPCI] notify vq=0
+[    7.809619] [VPCI] interrupt irq=9 isr=0x01
+[    7.809619] [VBLK] virtblk_done vq=0
+[    7.809619] [VBLK] request_done req=000000009c1c16aa status=0
+[    7.809619] [VBLK] request_done req=00000000cb69f113 status=0
+[    7.844934] [VBLK] queue_rq req=000000002f775c94 sector=2098984 type=0
+[    7.864748] [VBLK] queue_rq req=000000009867cab2 sector=2099232 type=0
+[    7.875848] [VPCI] notify vq=0
+[    7.883608] [VPCI] interrupt irq=9 isr=0x01
+[    7.883608] [VBLK] virtblk_done vq=0
+[    7.883608] [VBLK] request_done req=000000002f775c94 status=0
+[    7.883608] [VBLK] request_done req=000000009867cab2 status=0
+[    7.918867] [VBLK] queue_rq req=00000000d8753bf6 sector=2099320 type=0
+[    7.931349] [VBLK] queue_rq req=00000000e1180098 sector=2099568 type=0
+[    7.944296] [VPCI] notify vq=0
+[    7.950761] [VPCI] interrupt irq=9 isr=0x01
+[    7.950761] [VBLK] virtblk_done vq=0
+[    7.950761] [VBLK] request_done req=00000000d8753bf6 status=0
+[    7.950761] [VBLK] request_done req=00000000e1180098 status=0
+[    7.985791] [VBLK] queue_rq req=000000006638071a sector=2099608 type=0
+[    8.006662] [VBLK] queue_rq req=00000000079ebec3 sector=2099856 type=0
+[    8.020244] [VPCI] notify vq=0
+[    8.030680] [VPCI] interrupt irq=9 isr=0x01
+[    8.030680] [VBLK] virtblk_done vq=0
+[    8.030680] [VBLK] request_done req=000000006638071a status=0
+[    8.030680] [VBLK] request_done req=00000000079ebec3 status=0
+[    8.083404] [VBLK] queue_rq req=00000000b593d704 sector=2099864 type=0
+[    8.104391] [VBLK] queue_rq req=000000004d2b1590 sector=2100112 type=0
+[    8.113189] [VPCI] notify vq=0
+[    8.119982] [VPCI] interrupt irq=9 isr=0x01
+[    8.119982] [VBLK] virtblk_done vq=0
+[    8.119982] [VBLK] request_done req=00000000b593d704 status=0
+[    8.119982] [VBLK] request_done req=000000004d2b1590 status=0
+[    8.148183] [VBLK] queue_rq req=00000000ad06cfb7 sector=2100144 type=0
+[    8.159225] [VPCI] notify vq=0
+[    8.165204] [VPCI] interrupt irq=9 isr=0x01
+[    8.165204] [VBLK] virtblk_done vq=0
+[    8.165204] [VBLK] request_done req=00000000ad06cfb7 status=0
+[    8.193960] [VBLK] queue_rq req=000000004443bf4a sector=2100152 type=0
+[    8.210672] [VPCI] notify vq=0
+[    8.220644] [VPCI] interrupt irq=9 isr=0x01
+[    8.220644] [VBLK] virtblk_done vq=0
+[    8.220644] [VBLK] request_done req=000000004443bf4a status=0
+[    8.242848] [VBLK] queue_rq req=0000000080966efd sector=2100432 type=0
+[    8.250429] [VBLK] queue_rq req=000000006d05ebf7 sector=2100680 type=0
+[    8.260178] [VPCI] notify vq=0
+[    8.273289] [VPCI] interrupt irq=9 isr=0x01
+[    8.273289] [VBLK] virtblk_done vq=0
+[    8.273289] [VBLK] request_done req=0000000080966efd status=0
+[    8.273289] [VBLK] request_done req=000000006d05ebf7 status=0
+[    8.307315] [VBLK] queue_rq req=0000000024c93589 sector=2100744 type=0
+[    8.316344] [VBLK] queue_rq req=00000000caa5688e sector=2100992 type=0
+[    8.328370] [VPCI] notify vq=0
+[    8.337484] [VPCI] interrupt irq=9 isr=0x01
+[    8.337976] [VBLK] virtblk_done vq=0
+[    8.337976] [VBLK] request_done req=0000000024c93589 status=0
+[    8.337976] [VBLK] request_done req=00000000caa5688e status=0
+[    8.379894] [VBLK] queue_rq req=00000000141418a8 sector=2101096 type=0
+[    8.391422] [VPCI] notify vq=0
+[    8.397164] [VPCI] interrupt irq=9 isr=0x01
+[    8.397164] [VBLK] virtblk_done vq=0
+[    8.397164] [VBLK] request_done req=00000000141418a8 status=0
+[    8.417928] [VBLK] queue_rq req=00000000309b6595 sector=2101104 type=0
+[    8.436802] [VPCI] notify vq=0
+[    8.445267] [VPCI] interrupt irq=9 isr=0x01
+[    8.445267] [VBLK] virtblk_done vq=0
+[    8.445267] [VBLK] request_done req=00000000309b6595 status=0
+[    8.466791] [VBLK] queue_rq req=0000000072279449 sector=2101360 type=0
+[    8.475926] [VPCI] notify vq=0
+[    8.480786] [VPCI] interrupt irq=9 isr=0x01
+[    8.480786] [VBLK] virtblk_done vq=0
+[    8.480786] [VBLK] request_done req=0000000072279449 status=0
+[    8.513329] [VBLK] queue_rq req=00000000bb2ab8d3 sector=2101368 type=0
+[    8.522218] [VPCI] notify vq=0
+[    8.529104] [VPCI] interrupt irq=9 isr=0x01
+[    8.529104] [VBLK] virtblk_done vq=0
+[    8.529104] [VBLK] request_done req=00000000bb2ab8d3 status=0
+[    8.560886] [VBLK] queue_rq req=000000003ee06e12 sector=2101640 type=0
+[    8.575396] [VPCI] notify vq=0
+[    8.582371] [VPCI] interrupt irq=9 isr=0x01
+[    8.582459] [VBLK] virtblk_done vq=0
+[    8.582459] [VBLK] request_done req=000000003ee06e12 status=0
+[    8.607199] [VBLK] queue_rq req=00000000c3395b66 sector=2101648 type=0
+[    8.615318] [VPCI] notify vq=0
+[    8.624038] [VPCI] interrupt irq=9 isr=0x01
+[    8.624038] [VBLK] virtblk_done vq=0
+[    8.624038] [VBLK] request_done req=00000000c3395b66 status=0
+[    8.648420] [VBLK] queue_rq req=00000000fa2288ff sector=2101920 type=0
+[    8.663675] [VPCI] notify vq=0
+[    8.670053] [VPCI] interrupt irq=9 isr=0x01
+[    8.670296] [VBLK] virtblk_done vq=0
+[    8.670296] [VBLK] request_done req=00000000fa2288ff status=0
+[    8.685267] [VBLK] queue_rq req=00000000c29a8828 sector=2101928 type=0
+[    8.707773] [VPCI] notify vq=0
+[    8.715096] [VPCI] interrupt irq=9 isr=0x01
+[    8.715096] [VBLK] virtblk_done vq=0
+[    8.715096] [VBLK] request_done req=00000000c29a8828 status=0
+[    8.736168] [VBLK] queue_rq req=00000000e273b2f7 sector=2101936 type=0
+[    8.745318] [VPCI] notify vq=0
+[    8.752452] [VPCI] interrupt irq=9 isr=0x01
+[    8.752452] [VBLK] virtblk_done vq=0
+[    8.752452] [VBLK] request_done req=00000000e273b2f7 status=0
+[    8.776426] [VBLK] queue_rq req=00000000020dce62 sector=2102240 type=0
+[    8.784804] [VPCI] notify vq=0
+[    8.792826] [VPCI] interrupt irq=9 isr=0x01
+[    8.792826] [VBLK] virtblk_done vq=0
+[    8.792826] [VBLK] request_done req=00000000020dce62 status=0
+[    8.815750] [VBLK] queue_rq req=000000004d6f7870 sector=2102248 type=0
+[    8.824274] [VPCI] notify vq=0
+[    8.829354] [VPCI] interrupt irq=9 isr=0x01
+[    8.829354] [VBLK] virtblk_done vq=0
+[    8.829354] [VBLK] request_done req=000000004d6f7870 status=0
+[    8.861044] [VBLK] queue_rq req=00000000b99bb3d0 sector=2102496 type=0
+[    8.871669] [VBLK] queue_rq req=00000000b8eed0c1 sector=2102744 type=0
+[    8.880633] [VPCI] notify vq=0
+[    8.896364] [VPCI] interrupt irq=9 isr=0x01
+[    8.896460] [VBLK] virtblk_done vq=0
+[    8.896460] [VBLK] request_done req=00000000b99bb3d0 status=0
+[    8.896460] [VBLK] request_done req=00000000b8eed0c1 status=0
+[    8.936971] [VBLK] queue_rq req=00000000cddfe6a9 sector=2102752 type=0
+[    8.947439] [VPCI] notify vq=0
+[    8.951871] [VPCI] interrupt irq=9 isr=0x01
+[    8.951871] [VBLK] virtblk_done vq=0
+[    8.951871] [VBLK] request_done req=00000000cddfe6a9 status=0
+[    8.976319] [VBLK] queue_rq req=000000007fa74ccb sector=2102760 type=0
+[    8.987830] [VPCI] notify vq=0
+[    8.996106] [VPCI] interrupt irq=9 isr=0x01
+[    8.996106] [VBLK] virtblk_done vq=0
+[    8.996106] [VBLK] request_done req=000000007fa74ccb status=0
+[    9.018751] [VBLK] queue_rq req=00000000386bed51 sector=2103008 type=0
+[    9.031433] [VBLK] queue_rq req=0000000038c9070b sector=2103256 type=0
+[    9.043430] [VPCI] notify vq=0
+[    9.051480] [VPCI] interrupt irq=9 isr=0x01
+[    9.051480] [VBLK] virtblk_done vq=0
+[    9.051480] [VBLK] request_done req=00000000386bed51 status=0
+[    9.051480] [VBLK] request_done req=0000000038c9070b status=0
+[    9.092178] [VBLK] queue_rq req=00000000b337162d sector=2103328 type=0
+[    9.103726] [VBLK] queue_rq req=00000000976ecca2 sector=2103576 type=0
+[    9.114822] [VPCI] notify vq=0
+[    9.122389] [VPCI] interrupt irq=9 isr=0x01
+[    9.122389] [VBLK] virtblk_done vq=0
+[    9.122389] [VBLK] request_done req=00000000b337162d status=0
+[    9.122389] [VBLK] request_done req=00000000976ecca2 status=0
+[    9.157395] [VBLK] queue_rq req=000000001bdcf89d sector=2103584 type=0
+[    9.167903] [VBLK] queue_rq req=000000009dbeea55 sector=2103832 type=0
+[    9.176644] [VPCI] notify vq=0
+[    9.183438] [VPCI] interrupt irq=9 isr=0x01
+[    9.183438] [VBLK] virtblk_done vq=0
+[    9.183438] [VBLK] request_done req=000000001bdcf89d status=0
+[    9.183438] [VBLK] request_done req=000000009dbeea55 status=0
+[    9.223276] [VBLK] queue_rq req=00000000d0c0bd8f sector=2103864 type=0
+[    9.231404] [VBLK] queue_rq req=00000000a0557b44 sector=2104112 type=0
+[    9.240330] [VPCI] notify vq=0
+[    9.250184] [VPCI] interrupt irq=9 isr=0x01
+[    9.250184] [VBLK] virtblk_done vq=0
+[    9.250184] [VBLK] request_done req=00000000d0c0bd8f status=0
+[    9.250184] [VBLK] request_done req=00000000a0557b44 status=0
+[    9.293895] [VBLK] queue_rq req=000000000d6658c2 sector=2104120 type=0
+[    9.306092] [VBLK] queue_rq req=0000000033a142d4 sector=2104368 type=0
+[    9.320739] [VPCI] notify vq=0
+[    9.326634] [VPCI] interrupt irq=9 isr=0x01
+[    9.326634] [VBLK] virtblk_done vq=0
+[    9.326634] [VBLK] request_done req=000000000d6658c2 status=0
+[    9.326634] [VBLK] request_done req=0000000033a142d4 status=0
+[    9.365208] [VBLK] queue_rq req=000000006cd4203a sector=2104392 type=0
+[    9.373569] [VBLK] queue_rq req=000000009c152d8c sector=2104640 type=0
+[    9.382950] [VPCI] notify vq=0
+[    9.399639] [VPCI] interrupt irq=9 isr=0x01
+[    9.399746] [VBLK] virtblk_done vq=0
+[    9.399746] [VBLK] request_done req=000000006cd4203a status=0
+[    9.399746] [VBLK] request_done req=000000009c152d8c status=0
+[    9.439322] [VBLK] queue_rq req=000000003c1f0ace sector=2104664 type=0
+[    9.451872] [VBLK] queue_rq req=00000000867e94b9 sector=2104912 type=0
+[    9.467345] [VPCI] notify vq=0
+[    9.474602] [VPCI] interrupt irq=9 isr=0x01
+[    9.474602] [VBLK] virtblk_done vq=0
+[    9.474602] [VBLK] request_done req=000000003c1f0ace status=0
+[    9.474602] [VBLK] request_done req=00000000867e94b9 status=0
+[    9.508281] [VBLK] queue_rq req=0000000019e680c8 sector=2104920 type=0
+[    9.519220] [VBLK] queue_rq req=00000000908902fa sector=2105168 type=0
+[    9.526330] [VPCI] notify vq=0
+[    9.535443] [VPCI] interrupt irq=9 isr=0x01
+[    9.535443] [VBLK] virtblk_done vq=0
+[    9.535443] [VBLK] request_done req=0000000019e680c8 status=0
+[    9.535443] [VBLK] request_done req=00000000908902fa status=0
+[    9.578678] [VBLK] queue_rq req=00000000ed670540 sector=2105224 type=0
+[    9.587892] [VBLK] queue_rq req=00000000cb2e1d1a sector=2105472 type=0
+[    9.598791] [VPCI] notify vq=0
+[    9.603166] [VPCI] interrupt irq=9 isr=0x01
+[    9.603166] [VBLK] virtblk_done vq=0
+[    9.603166] [VBLK] request_done req=00000000ed670540 status=0
+[    9.603166] [VBLK] request_done req=00000000cb2e1d1a status=0
+[    9.654169] [VBLK] queue_rq req=00000000b564a64c sector=2105552 type=0
+[    9.667596] [VBLK] queue_rq req=000000004831b0f9 sector=2105800 type=0
+[    9.683104] [VPCI] notify vq=0
+[    9.690157] [VPCI] interrupt irq=9 isr=0x01
+[    9.690157] [VBLK] virtblk_done vq=0
+[    9.690157] [VBLK] request_done req=00000000b564a64c status=0
+[    9.690157] [VBLK] request_done req=000000004831b0f9 status=0
+[    9.724631] [VBLK] queue_rq req=0000000081ffd19d sector=2105976 type=0
+[    9.733734] [VPCI] notify vq=0
+[    9.744148] [VPCI] interrupt irq=9 isr=0x01
+[    9.744148] [VBLK] virtblk_done vq=0
+[    9.744148] [VBLK] request_done req=0000000081ffd19d status=0
+[    9.779121] [VBLK] queue_rq req=000000004d253571 sector=2105984 type=0
+[    9.794187] [VPCI] notify vq=0
+[    9.809547] [VPCI] interrupt irq=9 isr=0x01
+[    9.809547] [VBLK] virtblk_done vq=0
+[    9.809547] [VBLK] request_done req=000000004d253571 status=0
+[    9.834331] [VBLK] queue_rq req=0000000036c59f0f sector=2105992 type=0
+[    9.852872] [VBLK] queue_rq req=00000000ded8b82d sector=2106376 type=0
+[    9.865160] [VBLK] queue_rq req=00000000d7df72af sector=2106624 type=0
+[    9.878145] [VPCI] notify vq=0
+[    9.887676] [VPCI] interrupt irq=9 isr=0x01
+[    9.887676] [VBLK] virtblk_done vq=0
+[    9.887676] [VBLK] request_done req=0000000036c59f0f status=0
+[    9.887676] [VBLK] request_done req=00000000ded8b82d status=0
+[    9.887676] [VBLK] request_done req=00000000d7df72af status=0
+[    9.936353] [VBLK] queue_rq req=0000000040174ae2 sector=2106688 type=0
+[    9.951813] [VBLK] queue_rq req=0000000016f7b0e1 sector=2106936 type=0
+[    9.964902] [VPCI] notify vq=0
+[    9.972362] [VPCI] interrupt irq=9 isr=0x01
+[    9.972362] [VBLK] virtblk_done vq=0
+[    9.972362] [VBLK] request_done req=0000000040174ae2 status=0
+[    9.972362] [VBLK] request_done req=0000000016f7b0e1 status=0
+[   10.010815] [VBLK] queue_rq req=000000007518d8a6 sector=2108848 type=0
+[   10.016611] [VPCI] notify vq=0
+[   10.025313] [VPCI] interrupt irq=9 isr=0x01
+[   10.025313] [VBLK] virtblk_done vq=0
+[   10.025313] [VBLK] request_done req=000000007518d8a6 status=0
+[   10.055373] [VBLK] queue_rq req=00000000bff6cbd6 sector=2108856 type=0
+[   10.071725] [VBLK] queue_rq req=000000001cd2d650 sector=2110088 type=0
+[   10.079689] [VBLK] queue_rq req=0000000024ba02ea sector=2110336 type=0
+[   10.093703] [VPCI] notify vq=0
+[   10.101582] [VPCI] interrupt irq=9 isr=0x01
+[   10.102138] [VBLK] virtblk_done vq=0
+[   10.102138] [VBLK] request_done req=00000000bff6cbd6 status=0
+[   10.102138] [VBLK] request_done req=000000001cd2d650 status=0
+[   10.102138] [VBLK] request_done req=0000000024ba02ea status=0
+[   10.149413] [VBLK] queue_rq req=0000000043b18535 sector=2219640 type=0
+[   10.162813] [VPCI] notify vq=0
+[   10.173844] [VPCI] interrupt irq=9 isr=0x01
+[   10.173844] [VBLK] virtblk_done vq=0
+[   10.173844] [VBLK] request_done req=0000000043b18535 status=0
+[   10.195807] [VBLK] queue_rq req=000000009c1c16aa sector=2219648 type=0
+[   10.208273] [VPCI] notify vq=0
+[   10.214195] [VPCI] interrupt irq=9 isr=0x01
+[   10.214195] [VBLK] virtblk_done vq=0
+[   10.214195] [VBLK] request_done req=000000009c1c16aa status=0
+[   10.235358] [VBLK] queue_rq req=00000000cb69f113 sector=2219656 type=0
+[   10.245443] [VPCI] notify vq=0
+[   10.252208] [VPCI] interrupt irq=9 isr=0x01
+[   10.252657] [VBLK] virtblk_done vq=0
+[   10.252657] [VBLK] request_done req=00000000cb69f113 status=0
+[   10.272059] [VBLK] queue_rq req=000000002f775c94 sector=2219664 type=0
+[   10.284292] [VPCI] notify vq=0
+[   10.289774] [VPCI] interrupt irq=9 isr=0x01
+[   10.289774] [VBLK] virtblk_done vq=0
+[   10.289774] [VBLK] request_done req=000000002f775c94 status=0
+[   10.317256] [VBLK] queue_rq req=000000009867cab2 sector=2219896 type=0
+[   10.333673] [VPCI] notify vq=0
+[   10.340363] [VPCI] interrupt irq=9 isr=0x01
+[   10.340363] [VBLK] virtblk_done vq=0
+[   10.340363] [VBLK] request_done req=000000009867cab2 status=0
+[   10.368352] [VBLK] queue_rq req=00000000d8753bf6 sector=2219904 type=0
+[   10.380048] [VPCI] notify vq=0
+[   10.390015] [VPCI] interrupt irq=9 isr=0x01
+[   10.390015] [VBLK] virtblk_done vq=0
+[   10.390015] [VBLK] request_done req=00000000d8753bf6 status=0
+[   10.409760] [VBLK] queue_rq req=00000000e1180098 sector=2220152 type=0
+[   10.418817] [VPCI] notify vq=0
+[   10.426105] [VPCI] interrupt irq=9 isr=0x01
+[   10.426105] [VBLK] virtblk_done vq=0
+[   10.426105] [VBLK] request_done req=00000000e1180098 status=0
+[   10.447408] [VBLK] queue_rq req=000000006638071a sector=2220160 type=0
+[   10.466924] [VPCI] notify vq=0
+[   10.476188] [VPCI] interrupt irq=9 isr=0x01
+[   10.476206] [VBLK] virtblk_done vq=0
+[   10.476206] [VBLK] request_done req=000000006638071a status=0
+[   10.500348] [VBLK] queue_rq req=00000000079ebec3 sector=2220584 type=0
+[   10.509155] [VPCI] notify vq=0
+[   10.520349] [VPCI] interrupt irq=9 isr=0x01
+[   10.520349] [VBLK] virtblk_done vq=0
+[   10.520349] [VBLK] request_done req=00000000079ebec3 status=0
+[   10.546671] [VBLK] queue_rq req=00000000b593d704 sector=2220592 type=0
+[   10.560324] [VPCI] notify vq=0
+[   10.571365] [VPCI] interrupt irq=9 isr=0x01
+[   10.571619] [VBLK] virtblk_done vq=0
+[   10.571619] [VBLK] request_done req=00000000b593d704 status=0
+[   10.597594] [VBLK] queue_rq req=000000004d2b1590 sector=2221016 type=0
+[   10.616178] [VPCI] notify vq=0
+[   10.621268] [VPCI] interrupt irq=9 isr=0x01
+[   10.621268] [VBLK] virtblk_done vq=0
+[   10.621268] [VBLK] request_done req=000000004d2b1590 status=0
+[   10.653890] [VBLK] queue_rq req=00000000ad06cfb7 sector=2221024 type=0
+[   10.664446] [VPCI] notify vq=0
+[   10.668701] [VPCI] interrupt irq=9 isr=0x01
+[   10.668701] [VBLK] virtblk_done vq=0
+[   10.668701] [VBLK] request_done req=00000000ad06cfb7 status=0
+[   10.690408] [VBLK] queue_rq req=000000004443bf4a sector=2221432 type=0
+[   10.698085] [VPCI] notify vq=0
+[   10.709586] [VPCI] interrupt irq=9 isr=0x01
+[   10.709586] [VBLK] virtblk_done vq=0
+[   10.709586] [VBLK] request_done req=000000004443bf4a status=0
+[   10.728566] [VBLK] queue_rq req=0000000080966efd sector=2221832 type=0
+[   10.738350] [VPCI] notify vq=0
+[   10.751929] [VPCI] interrupt irq=9 isr=0x01
+[   10.752059] [VBLK] virtblk_done vq=0
+[   10.752059] [VBLK] request_done req=0000000080966efd status=0
+[   10.770201] [VBLK] queue_rq req=000000006d05ebf7 sector=2222096 type=0
+[   10.784278] [VPCI] notify vq=0
+[   10.797800] [VPCI] interrupt irq=9 isr=0x01
+[   10.797800] [VBLK] virtblk_done vq=0
+[   10.797800] [VBLK] request_done req=000000006d05ebf7 status=0
+[   10.822891] [VBLK] queue_rq req=0000000024c93589 sector=2222432 type=0
+[   10.830811] [VPCI] notify vq=0
+[   10.838361] [VPCI] interrupt irq=9 isr=0x01
+[   10.838361] [VBLK] virtblk_done vq=0
+[   10.838361] [VBLK] request_done req=0000000024c93589 status=0
+[   10.865816] [VBLK] queue_rq req=00000000caa5688e sector=2222768 type=0
+[   10.877630] [VPCI] notify vq=0
+[   10.882758] [VPCI] interrupt irq=9 isr=0x01
+[   10.882758] [VBLK] virtblk_done vq=0
+[   10.882758] [VBLK] request_done req=00000000caa5688e status=0
+[   10.919697] [VBLK] queue_rq req=00000000141418a8 sector=2223040 type=0
+[   10.930405] [VPCI] notify vq=0
+[   10.940051] [VPCI] interrupt irq=9 isr=0x01
+[   10.940125] [VBLK] virtblk_done vq=0
+[   10.940125] [VBLK] request_done req=00000000141418a8 status=0
+[   10.963822] [VBLK] queue_rq req=00000000309b6595 sector=2223312 type=0
+[   10.983137] [VPCI] notify vq=0
+[   10.988758] [VPCI] interrupt irq=9 isr=0x01
+[   10.989085] [VBLK] virtblk_done vq=0
+[   10.989085] [VBLK] request_done req=00000000309b6595 status=0
+[   11.027119] [VBLK] queue_rq req=0000000072279449 sector=2223856 type=0
+[   11.037595] [VPCI] notify vq=0
+[   11.044197] [VPCI] interrupt irq=9 isr=0x01
+[   11.044197] [VBLK] virtblk_done vq=0
+[   11.044197] [VBLK] request_done req=0000000072279449 status=0
+[   11.073723] [VBLK] queue_rq req=00000000bb2ab8d3 sector=2223864 type=0
+[   11.089406] [VPCI] notify vq=0
+[   11.093040] [VPCI] interrupt irq=9 isr=0x01
+[   11.093286] [VBLK] virtblk_done vq=0
+[   11.093286] [VBLK] request_done req=00000000bb2ab8d3 status=0
+[   11.115197] [VBLK] queue_rq req=000000003ee06e12 sector=2223872 type=0
+[   11.134854] [VPCI] notify vq=0
+[   11.143625] [VPCI] interrupt irq=9 isr=0x01
+[   11.143805] [VBLK] virtblk_done vq=0
+[   11.143805] [VBLK] request_done req=000000003ee06e12 status=0
+[   11.168119] [VBLK] queue_rq req=00000000c3395b66 sector=2224136 type=0
+[   11.174709] [VPCI] notify vq=0
+[   11.181576] [VPCI] interrupt irq=9 isr=0x01
+[   11.181810] [VBLK] virtblk_done vq=0
+[   11.181810] [VBLK] request_done req=00000000c3395b66 status=0
+[   11.209296] [VBLK] queue_rq req=00000000fa2288ff sector=2224144 type=0
+[   11.218664] [VPCI] notify vq=0
+[   11.225645] [VPCI] interrupt irq=9 isr=0x01
+[   11.225645] [VBLK] virtblk_done vq=0
+[   11.225645] [VBLK] request_done req=00000000fa2288ff status=0
+[   11.250175] [VBLK] queue_rq req=00000000c29a8828 sector=2224152 type=0
+[   11.259104] [VPCI] notify vq=0
+[   11.268295] [VPCI] interrupt irq=9 isr=0x01
+[   11.268295] [VBLK] virtblk_done vq=0
+[   11.268295] [VBLK] request_done req=00000000c29a8828 status=0
+[   11.295308] [VBLK] queue_rq req=00000000e273b2f7 sector=2224160 type=0
+[   11.316782] [VPCI] notify vq=0
+[   11.323604] [VPCI] interrupt irq=9 isr=0x01
+[   11.323775] [VBLK] virtblk_done vq=0
+[   11.323775] [VBLK] request_done req=00000000e273b2f7 status=0
+[   11.353143] [VBLK] queue_rq req=00000000020dce62 sector=2224168 type=0
+[   11.362871] [VPCI] notify vq=0
+[   11.378270] [VPCI] interrupt irq=9 isr=0x01
+[   11.378330] [VBLK] virtblk_done vq=0
+[   11.378330] [VBLK] request_done req=00000000020dce62 status=0
+[   11.402159] [VBLK] queue_rq req=000000004d6f7870 sector=2224440 type=0
+[   11.416690] [VPCI] notify vq=0
+[   11.423417] [VPCI] interrupt irq=9 isr=0x01
+[   11.423417] [VBLK] virtblk_done vq=0
+[   11.423417] [VBLK] request_done req=000000004d6f7870 status=0
+[   11.448765] [VBLK] queue_rq req=00000000b99bb3d0 sector=2224712 type=0
+[   11.466848] [VPCI] notify vq=0
+[   11.475290] [VPCI] interrupt irq=9 isr=0x01
+[   11.475327] [VBLK] virtblk_done vq=0
+[   11.475327] [VBLK] request_done req=00000000b99bb3d0 status=0
+[   11.505245] [VBLK] queue_rq req=00000000b8eed0c1 sector=2225016 type=0
+[   11.517675] [VPCI] notify vq=0
+[   11.529588] [VPCI] interrupt irq=9 isr=0x01
+[   11.529797] [VBLK] virtblk_done vq=0
+[   11.529797] [VBLK] request_done req=00000000b8eed0c1 status=0
+[   11.551114] [VBLK] queue_rq req=00000000cddfe6a9 sector=2225024 type=0
+[   11.561535] [VPCI] notify vq=0
+[   11.565101] [VPCI] interrupt irq=9 isr=0x01
+[   11.565251] [VBLK] virtblk_done vq=0
+[   11.565251] [VBLK] request_done req=00000000cddfe6a9 status=0
+[   11.595164] [VBLK] queue_rq req=000000007fa74ccb sector=2225032 type=0
+[   11.609848] [VPCI] notify vq=0
+[   11.623043] [VPCI] interrupt irq=9 isr=0x01
+[   11.623194] [VBLK] virtblk_done vq=0
+[   11.623194] [VBLK] request_done req=000000007fa74ccb status=0
+[   11.645385] [VBLK] queue_rq req=00000000386bed51 sector=2225776 type=0
+[   11.661629] [VPCI] notify vq=0
+[   11.668249] [VPCI] interrupt irq=9 isr=0x01
+[   11.668249] [VBLK] virtblk_done vq=0
+[   11.668249] [VBLK] request_done req=00000000386bed51 status=0
+[   11.705776] [VBLK] queue_rq req=0000000038c9070b sector=2225784 type=0
+[   11.719752] [VPCI] notify vq=0
+[   11.727511] [VPCI] interrupt irq=9 isr=0x01
+[   11.727511] [VBLK] virtblk_done vq=0
+[   11.727511] [VBLK] request_done req=0000000038c9070b status=0
+[   11.759872] [VBLK] queue_rq req=00000000b337162d sector=2226816 type=0
+[   11.775735] [VPCI] notify vq=0
+[   11.786897] [VPCI] interrupt irq=9 isr=0x01
+[   11.786897] [VBLK] virtblk_done vq=0
+[   11.786897] [VBLK] request_done req=00000000b337162d status=0
+[   11.805152] [VBLK] queue_rq req=00000000976ecca2 sector=2227168 type=0
+[   11.820798] [VPCI] notify vq=0
+[   11.828546] [VPCI] interrupt irq=9 isr=0x01
+[   11.828546] [VBLK] virtblk_done vq=0
+[   11.828546] [VBLK] request_done req=00000000976ecca2 status=0
+[   11.856763] [VBLK] queue_rq req=000000001bdcf89d sector=2227440 type=0
+[   11.869339] [VPCI] notify vq=0
+[   11.873927] [VPCI] interrupt irq=9 isr=0x01
+[   11.873927] [VBLK] virtblk_done vq=0
+[   11.873927] [VBLK] request_done req=000000001bdcf89d status=0
+[   11.900192] [VBLK] queue_rq req=000000009dbeea55 sector=2227912 type=0
+[   11.913607] [VPCI] notify vq=0
+[   11.925266] [VPCI] interrupt irq=9 isr=0x01
+[   11.925266] [VBLK] virtblk_done vq=0
+[   11.925266] [VBLK] request_done req=000000009dbeea55 status=0
+[   11.952693] [VBLK] queue_rq req=00000000d0c0bd8f sector=2097160 type=0
+[   11.969372] [VPCI] notify vq=0
+[   11.973404] [VPCI] interrupt irq=9 isr=0x01
+[   11.973589] [VBLK] virtblk_done vq=0
+[   11.973589] [VBLK] request_done req=00000000d0c0bd8f status=0
+[   11.992594] [VBLK] queue_rq req=00000000a0557b44 sector=2097168 type=0
+[   12.004826] [VPCI] notify vq=0
+[   12.008797] [VPCI] interrupt irq=9 isr=0x01
+[   12.009105] [VBLK] virtblk_done vq=0
+[   12.009105] [VBLK] request_done req=00000000a0557b44 status=0
+[   12.030849] [VBLK] queue_rq req=000000000d6658c2 sector=2097176 type=0
+[   12.044163] [VPCI] notify vq=0
+[   12.048076] [VPCI] interrupt irq=9 isr=0x01
+[   12.048076] [VBLK] virtblk_done vq=0
+[   12.048076] [VBLK] request_done req=000000000d6658c2 status=0
+[   12.075706] [VBLK] queue_rq req=0000000033a142d4 sector=2097440 type=0
+[   12.085689] [VPCI] notify vq=0
+[   12.099866] [VPCI] interrupt irq=9 isr=0x01
+[   12.099866] [VBLK] virtblk_done vq=0
+[   12.099866] [VBLK] request_done req=0000000033a142d4 status=0
+[   12.124412] [VBLK] queue_rq req=000000006cd4203a sector=2097448 type=0
+[   12.137662] [VPCI] notify vq=0
+[   12.143994] [VPCI] interrupt irq=9 isr=0x01
+[   12.143994] [VBLK] virtblk_done vq=0
+[   12.143994] [VBLK] request_done req=000000006cd4203a status=0
+[   12.170160] [VBLK] queue_rq req=000000009c152d8c sector=2097712 type=0
+[   12.185853] [VPCI] notify vq=0
+[   12.191698] [VPCI] interrupt irq=9 isr=0x01
+[   12.191698] [VBLK] virtblk_done vq=0
+[   12.191698] [VBLK] request_done req=000000009c152d8c status=0
+[   12.212280] [VBLK] queue_rq req=000000003c1f0ace sector=2097720 type=0
+[   12.228283] [VPCI] notify vq=0
+[   12.240090] [VPCI] interrupt irq=9 isr=0x01
+[   12.240090] [VBLK] virtblk_done vq=0
+[   12.240090] [VBLK] request_done req=000000003c1f0ace status=0
+[   12.273772] [VBLK] queue_rq req=00000000867e94b9 sector=2097984 type=0
+[   12.294910] [VPCI] notify vq=0
+[   12.302847] [VPCI] interrupt irq=9 isr=0x01
+[   12.302847] [VBLK] virtblk_done vq=0
+[   12.302847] [VBLK] request_done req=00000000867e94b9 status=0
+[   12.323880] [VBLK] queue_rq req=0000000019e680c8 sector=2097992 type=0
+[   12.337628] [VPCI] notify vq=0
+[   12.348163] [VPCI] interrupt irq=9 isr=0x01
+[   12.348163] [VBLK] virtblk_done vq=0
+[   12.348163] [VBLK] request_done req=0000000019e680c8 status=0
+[   12.372213] [VBLK] queue_rq req=00000000908902fa sector=2098000 type=0
+[   12.386400] [VPCI] notify vq=0
+[   12.391818] [VPCI] interrupt irq=9 isr=0x01
+[   12.391818] [VBLK] virtblk_done vq=0
+[   12.391818] [VBLK] request_done req=00000000908902fa status=0
+[   12.424309] [VBLK] queue_rq req=00000000ed670540 sector=2098376 type=0
+[   12.433218] [VPCI] notify vq=0
+[   12.445328] [VPCI] interrupt irq=9 isr=0x01
+[   12.445328] [VBLK] virtblk_done vq=0
+[   12.445328] [VBLK] request_done req=00000000ed670540 status=0
+[   12.463311] [VBLK] queue_rq req=00000000cb2e1d1a sector=2098384 type=0
+[   12.472400] [VPCI] notify vq=0
+[   12.482797] [VPCI] interrupt irq=9 isr=0x01
+[   12.482851] [VBLK] virtblk_done vq=0
+[   12.482851] [VBLK] request_done req=00000000cb2e1d1a status=0
+[   12.509248] [VBLK] queue_rq req=00000000b564a64c sector=2098688 type=0
+[   12.515173] [VPCI] notify vq=0
+[   12.524977] [VPCI] interrupt irq=9 isr=0x01
+[   12.525087] [VBLK] virtblk_done vq=0
+[   12.525087] [VBLK] request_done req=00000000b564a64c status=0
+[   12.549643] [VBLK] queue_rq req=000000004831b0f9 sector=2098696 type=0
+[   12.561509] [VPCI] notify vq=0
+[   12.568001] [VPCI] interrupt irq=9 isr=0x01
+[   12.568004] [VBLK] virtblk_done vq=0
+[   12.568004] [VBLK] request_done req=000000004831b0f9 status=0
+[   12.594636] [VBLK] queue_rq req=0000000081ffd19d sector=2098960 type=0
+[   12.604783] [VPCI] notify vq=0
+[   12.611792] [VPCI] interrupt irq=9 isr=0x01
+[   12.611792] [VBLK] virtblk_done vq=0
+[   12.611792] [VBLK] request_done req=0000000081ffd19d status=0
+[   12.634084] [VBLK] queue_rq req=0000000066d6af5a sector=2099240 type=0
+[   12.647145] [VPCI] notify vq=0
+[   12.654221] [VPCI] interrupt irq=9 isr=0x01
+[   12.654221] [VBLK] virtblk_done vq=0
+[   12.654221] [VBLK] request_done req=0000000066d6af5a status=0
+[   12.680600] [VBLK] queue_rq req=000000004d253571 sector=2099248 type=0
+[   12.698657] [VPCI] notify vq=0
+[   12.705986] [VPCI] interrupt irq=9 isr=0x01
+[   12.705986] [VBLK] virtblk_done vq=0
+[   12.705986] [VBLK] request_done req=000000004d253571 status=0
+[   12.731897] [VBLK] queue_rq req=0000000036c59f0f sector=2099256 type=0
+[   12.754410] [VPCI] notify vq=0
+[   12.760613] [VPCI] interrupt irq=9 isr=0x01
+[   12.760613] [VBLK] virtblk_done vq=0
+[   12.760613] [VBLK] request_done req=0000000036c59f0f status=0
+[   12.780152] [VBLK] queue_rq req=00000000ded8b82d sector=2099576 type=0
+[   12.789827] [VPCI] notify vq=0
+[   12.795686] [VPCI] interrupt irq=9 isr=0x01
+[   12.795902] [VBLK] virtblk_done vq=0
+[   12.795902] [VBLK] request_done req=00000000ded8b82d status=0
+[   12.819808] [VBLK] queue_rq req=00000000d7df72af sector=2099584 type=0
+[   12.830118] [VPCI] notify vq=0
+[   12.836248] [VPCI] interrupt irq=9 isr=0x01
+[   12.836248] [VBLK] virtblk_done vq=0
+[   12.836248] [VBLK] request_done req=00000000d7df72af status=0
+[   12.865849] [VBLK] queue_rq req=0000000040174ae2 sector=2099592 type=0
+[   12.874225] [VPCI] notify vq=0
+[   12.881268] [VPCI] interrupt irq=9 isr=0x01
+[   12.881268] [VBLK] virtblk_done vq=0
+[   12.881268] [VBLK] request_done req=0000000040174ae2 status=0
+[   12.910660] [VBLK] queue_rq req=0000000016f7b0e1 sector=2100120 type=0
+[   12.934030] [VPCI] notify vq=0
+[   12.941818] [VPCI] interrupt irq=9 isr=0x01
+[   12.941818] [VBLK] virtblk_done vq=0
+[   12.941818] [VBLK] request_done req=0000000016f7b0e1 status=0
+[   12.960603] [VBLK] queue_rq req=000000007518d8a6 sector=2100128 type=0
+[   12.973293] [VPCI] notify vq=0
+[   12.983031] [VPCI] interrupt irq=9 isr=0x01
+[   12.983031] [VBLK] virtblk_done vq=0
+[   12.983031] [VBLK] request_done req=000000007518d8a6 status=0
+[   13.008752] [VBLK] queue_rq req=00000000bff6cbd6 sector=2100136 type=0
+[   13.028899] [VPCI] notify vq=0
+[   13.036161] [VPCI] interrupt irq=9 isr=0x01
+[   13.036161] [VBLK] virtblk_done vq=0
+[   13.036161] [VBLK] request_done req=00000000bff6cbd6 status=0
+[   13.060837] [VBLK] queue_rq req=000000001cd2d650 sector=2100400 type=0
+[   13.077093] [VPCI] notify vq=0
+[   13.082254] [VPCI] interrupt irq=9 isr=0x01
+[   13.082254] [VBLK] virtblk_done vq=0
+[   13.082254] [VBLK] request_done req=000000001cd2d650 status=0
+[   13.103119] [VBLK] queue_rq req=0000000024ba02ea sector=2100688 type=0
+[   13.114592] [VPCI] notify vq=0
+[   13.121719] [VPCI] interrupt irq=9 isr=0x01
+[   13.121719] [VBLK] virtblk_done vq=0
+[   13.121719] [VBLK] request_done req=0000000024ba02ea status=0
+[   13.155215] [VBLK] queue_rq req=0000000043b18535 sector=2100696 type=0
+[   13.162799] [VPCI] notify vq=0
+[   13.170580] [VPCI] interrupt irq=9 isr=0x01
+[   13.170580] [VBLK] virtblk_done vq=0
+[   13.170580] [VBLK] request_done req=0000000043b18535 status=0
+[   13.197688] [VBLK] queue_rq req=000000009c1c16aa sector=2100704 type=0
+[   13.210100] [VPCI] notify vq=0
+[   13.217337] [VPCI] interrupt irq=9 isr=0x01
+[   13.217589] [VBLK] virtblk_done vq=0
+[   13.217589] [VBLK] request_done req=000000009c1c16aa status=0
+[   13.234644] [VBLK] queue_rq req=00000000cb69f113 sector=2100712 type=0
+[   13.247864] [VPCI] notify vq=0
+[   13.257670] [VPCI] interrupt irq=9 isr=0x01
+[   13.257670] [VBLK] virtblk_done vq=0
+[   13.257670] [VBLK] request_done req=00000000cb69f113 status=0
+[   13.292757] [VBLK] queue_rq req=000000002f775c94 sector=2101000 type=0
+[   13.305356] [VPCI] notify vq=0
+[   13.312705] [VPCI] interrupt irq=9 isr=0x01
+[   13.312772] [VBLK] virtblk_done vq=0
+[   13.312772] [VBLK] request_done req=000000002f775c94 status=0
+[   13.343123] [VBLK] queue_rq req=000000009867cab2 sector=2101008 type=0
+[   13.352633] [VPCI] notify vq=0
+[   13.365175] [VPCI] interrupt irq=9 isr=0x01
+[   13.365196] [VBLK] virtblk_done vq=0
+[   13.365196] [VBLK] request_done req=000000009867cab2 status=0
+[   13.391753] [VBLK] queue_rq req=00000000d8753bf6 sector=2101016 type=0
+[   13.400797] [VPCI] notify vq=0
+[   13.414617] [VPCI] interrupt irq=9 isr=0x01
+[   13.414791] [VBLK] virtblk_done vq=0
+[   13.414791] [VBLK] request_done req=00000000d8753bf6 status=0
+[   13.441184] [VBLK] queue_rq req=00000000e1180098 sector=2101024 type=0
+[   13.452778] [VPCI] notify vq=0
+[   13.460363] [VPCI] interrupt irq=9 isr=0x01
+[   13.460363] [VBLK] virtblk_done vq=0
+[   13.460363] [VBLK] request_done req=00000000e1180098 status=0
+[   13.481716] [VBLK] queue_rq req=000000006638071a sector=2101352 type=0
+[   13.490860] [VPCI] notify vq=0
+[   13.498653] [VPCI] interrupt irq=9 isr=0x01
+[   13.498653] [VBLK] virtblk_done vq=0
+[   13.498653] [VBLK] request_done req=000000006638071a status=0
+[   13.519782] [VBLK] queue_rq req=00000000079ebec3 sector=2101616 type=0
+[   13.529606] [VPCI] notify vq=0
+[   13.535104] [VPCI] interrupt irq=9 isr=0x01
+[   13.535104] [VBLK] virtblk_done vq=0
+[   13.535104] [VBLK] request_done req=00000000079ebec3 status=0
+[   13.561839] [VBLK] queue_rq req=00000000b593d704 sector=2101624 type=0
+[   13.573392] [VPCI] notify vq=0
+[   13.578244] [VPCI] interrupt irq=9 isr=0x01
+[   13.578244] [VBLK] virtblk_done vq=0
+[   13.578244] [VBLK] request_done req=00000000b593d704 status=0
+[   13.599151] [VBLK] queue_rq req=000000004d2b1590 sector=2101632 type=0
+[   13.615662] [VPCI] notify vq=0
+[   13.621996] [VPCI] interrupt irq=9 isr=0x01
+[   13.622157] [VBLK] virtblk_done vq=0
+[   13.622157] [VBLK] request_done req=000000004d2b1590 status=0
+[   13.651594] [VBLK] queue_rq req=00000000ad06cfb7 sector=2101896 type=0
+[   13.665305] [VPCI] notify vq=0
+[   13.670792] [VPCI] interrupt irq=9 isr=0x01
+[   13.670792] [VBLK] virtblk_done vq=0
+[   13.670792] [VBLK] request_done req=00000000ad06cfb7 status=0
+[   13.703681] [VBLK] queue_rq req=000000004443bf4a sector=2101904 type=0
+[   13.713724] [VPCI] notify vq=0
+[   13.719594] [VPCI] interrupt irq=9 isr=0x01
+[   13.719594] [VBLK] virtblk_done vq=0
+[   13.719594] [VBLK] request_done req=000000004443bf4a status=0
+[   13.755709] [VBLK] queue_rq req=0000000080966efd sector=2101912 type=0
+[   13.771373] [VPCI] notify vq=0
+[   13.778171] [VPCI] interrupt irq=9 isr=0x01
+[   13.778233] [VBLK] virtblk_done vq=0
+[   13.778233] [VBLK] request_done req=0000000080966efd status=0
+[   13.800079] [VBLK] queue_rq req=000000006d05ebf7 sector=2102176 type=0
+[   13.816499] [VPCI] notify vq=0
+[   13.822089] [VPCI] interrupt irq=9 isr=0x01
+[   13.822089] [VBLK] virtblk_done vq=0
+[   13.822089] [VBLK] request_done req=000000006d05ebf7 status=0
+[   13.849309] [VBLK] queue_rq req=0000000024c93589 sector=2102184 type=0
+[   13.859860] [VPCI] notify vq=0
+[   13.866603] [VPCI] interrupt irq=9 isr=0x01
+[   13.866603] [VBLK] virtblk_done vq=0
+[   13.866603] [VBLK] request_done req=0000000024c93589 status=0
+[   13.888264] [VBLK] queue_rq req=00000000caa5688e sector=2102192 type=0
+[   13.901085] [VPCI] notify vq=0
+[   13.907292] [VPCI] interrupt irq=9 isr=0x01
+[   13.907344] [VBLK] virtblk_done vq=0
+[   13.907344] [VBLK] request_done req=00000000caa5688e status=0
+[   13.935170] [VBLK] queue_rq req=00000000141418a8 sector=2102200 type=0
+[   13.946752] [VPCI] notify vq=0
+[   13.952508] [VPCI] interrupt irq=9 isr=0x01
+[   13.952508] [VBLK] virtblk_done vq=0
+[   13.952508] [VBLK] request_done req=00000000141418a8 status=0
+[   13.987763] [VBLK] queue_rq req=00000000309b6595 sector=2103264 type=0
+[   13.997743] [VPCI] notify vq=0
+[   14.005297] [VPCI] interrupt irq=9 isr=0x01
+[   14.005297] [VBLK] virtblk_done vq=0
+[   14.005297] [VBLK] request_done req=00000000309b6595 status=0
+[   14.020237] [VBLK] queue_rq req=0000000072279449 sector=2103272 type=0
+[   14.028816] [VPCI] notify vq=0
+[   14.036057] [VPCI] interrupt irq=9 isr=0x01
+[   14.036098] [VBLK] virtblk_done vq=0
+[   14.036098] [VBLK] request_done req=0000000072279449 status=0
+[   14.065801] [VBLK] queue_rq req=00000000bb2ab8d3 sector=2103280 type=0
+[   14.072283] [VPCI] notify vq=0
+[   14.080331] [VPCI] interrupt irq=9 isr=0x01
+[   14.080368] [VBLK] virtblk_done vq=0
+[   14.080368] [VBLK] request_done req=00000000bb2ab8d3 status=0
+[   14.101044] [VBLK] queue_rq req=000000003ee06e12 sector=2103288 type=0
+[   14.113682] [VPCI] notify vq=0
+[   14.124507] [VPCI] interrupt irq=9 isr=0x01
+[   14.124507] [VBLK] virtblk_done vq=0
+[   14.124507] [VBLK] request_done req=000000003ee06e12 status=0
+[   14.150079] [VBLK] queue_rq req=00000000c3395b66 sector=2103296 type=0
+[   14.158814] [VPCI] notify vq=0
+[   14.176012] [VPCI] interrupt irq=9 isr=0x01
+[   14.176012] [VBLK] virtblk_done vq=0
+[   14.176012] [VBLK] request_done req=00000000c3395b66 status=0
+[   14.203766] [VBLK] queue_rq req=00000000fa2288ff sector=2103840 type=0
+[   14.220561] [VPCI] notify vq=0
+[   14.229494] [VPCI] interrupt irq=9 isr=0x01
+[   14.229494] [VBLK] virtblk_done vq=0
+[   14.229494] [VBLK] request_done req=00000000fa2288ff status=0
+[   14.259651] [VBLK] queue_rq req=00000000c29a8828 sector=2103848 type=0
+[   14.276575] [VPCI] notify vq=0
+[   14.285203] [VPCI] interrupt irq=9 isr=0x01
+[   14.285203] [VBLK] virtblk_done vq=0
+[   14.285203] [VBLK] request_done req=00000000c29a8828 status=0
+[   14.300225] [VBLK] queue_rq req=00000000e273b2f7 sector=2104376 type=0
+[   14.308306] [VPCI] notify vq=0
+[   14.316715] [VPCI] interrupt irq=9 isr=0x01
+[   14.316779] [VBLK] virtblk_done vq=0
+[   14.316779] [VBLK] request_done req=00000000e273b2f7 status=0
+[   14.340104] [VBLK] queue_rq req=00000000020dce62 sector=2104384 type=0
+[   14.353073] [VPCI] notify vq=0
+[   14.365773] [VPCI] interrupt irq=9 isr=0x01
+[   14.366094] [VBLK] virtblk_done vq=0
+[   14.366094] [VBLK] request_done req=00000000020dce62 status=0
+[   14.384761] [VBLK] queue_rq req=000000004d6f7870 sector=2104648 type=0
+[   14.394657] [VPCI] notify vq=0
+[   14.400787] [VPCI] interrupt irq=9 isr=0x01
+[   14.400854] [VBLK] virtblk_done vq=0
+[   14.400854] [VBLK] request_done req=000000004d6f7870 status=0
+[   14.420239] [VBLK] queue_rq req=00000000b99bb3d0 sector=2105176 type=0
+[   14.447775] [VPCI] notify vq=0
+[   14.453954] [VPCI] interrupt irq=9 isr=0x01
+[   14.453954] [VBLK] virtblk_done vq=0
+[   14.453954] [VBLK] request_done req=00000000b99bb3d0 status=0
+[   14.474331] [VBLK] queue_rq req=00000000b8eed0c1 sector=2105184 type=0
+[   14.486688] [VPCI] notify vq=0
+[   14.496754] [VPCI] interrupt irq=9 isr=0x01
+[   14.496773] [VBLK] virtblk_done vq=0
+[   14.496773] [VBLK] request_done req=00000000b8eed0c1 status=0
+[   14.521562] [VBLK] queue_rq req=00000000cddfe6a9 sector=2105192 type=0
+[   14.549303] [VPCI] notify vq=0
+[   14.556042] [VPCI] interrupt irq=9 isr=0x01
+[   14.556042] [VBLK] virtblk_done vq=0
+[   14.556042] [VBLK] request_done req=00000000cddfe6a9 status=0
+[   14.578108] [VBLK] queue_rq req=000000007fa74ccb sector=2105200 type=0
+[   14.591093] [VPCI] notify vq=0
+[   14.597459] [VPCI] interrupt irq=9 isr=0x01
+[   14.597475] [VBLK] virtblk_done vq=0
+[   14.597475] [VBLK] request_done req=000000007fa74ccb status=0
+[   14.617867] [VBLK] queue_rq req=00000000386bed51 sector=2105480 type=0
+[   14.634626] [VPCI] notify vq=0
+[   14.638532] [VPCI] interrupt irq=9 isr=0x01
+[   14.638856] [VBLK] virtblk_done vq=0
+[   14.638856] [VBLK] request_done req=00000000386bed51 status=0
+[   14.656112] [VBLK] queue_rq req=0000000038c9070b sector=2105488 type=0
+[   14.665763] [VPCI] notify vq=0
+[   14.671608] [VPCI] interrupt irq=9 isr=0x01
+[   14.671608] [VBLK] virtblk_done vq=0
+[   14.671608] [VBLK] request_done req=0000000038c9070b status=0
+[   14.699610] [VBLK] queue_rq req=00000000b337162d sector=2105496 type=0
+[   14.713012] [VPCI] notify vq=0
+[   14.721879] [VPCI] interrupt irq=9 isr=0x01
+[   14.722102] [VBLK] virtblk_done vq=0
+[   14.722102] [VBLK] request_done req=00000000b337162d status=0
+[   14.748290] [VBLK] queue_rq req=00000000976ecca2 sector=2105504 type=0
+[   14.769628] [VPCI] notify vq=0
+[   14.776527] [VPCI] interrupt irq=9 isr=0x01
+[   14.776527] [VBLK] virtblk_done vq=0
+[   14.776527] [VBLK] request_done req=00000000976ecca2 status=0
+[   14.805835] [VBLK] queue_rq req=000000001bdcf89d sector=2105512 type=0
+[   14.819187] [VPCI] notify vq=0
+[   14.825344] [VPCI] interrupt irq=9 isr=0x01
+[   14.825575] [VBLK] virtblk_done vq=0
+[   14.825575] [VBLK] request_done req=000000001bdcf89d status=0
+[   14.852204] [VBLK] queue_rq req=000000009dbeea55 sector=2105808 type=0
+[   14.865008] [VPCI] notify vq=0
+[   14.874542] [VPCI] interrupt irq=9 isr=0x01
+[   14.874542] [VBLK] virtblk_done vq=0
+[   14.874542] [VBLK] request_done req=000000009dbeea55 status=0
+[   14.897815] [VBLK] queue_rq req=00000000d0c0bd8f sector=2105816 type=0
+[   14.910100] [VPCI] notify vq=0
+[   14.923317] [VPCI] interrupt irq=9 isr=0x01
+[   14.923594] [VBLK] virtblk_done vq=0
+[   14.923594] [VBLK] request_done req=00000000d0c0bd8f status=0
+[   14.946775] [VBLK] queue_rq req=00000000a0557b44 sector=2105824 type=0
+[   14.961565] [VPCI] notify vq=0
+[   14.972170] [VPCI] interrupt irq=9 isr=0x01
+[   14.972170] [VBLK] virtblk_done vq=0
+[   14.972170] [VBLK] request_done req=00000000a0557b44 status=0
+[   14.994773] [VBLK] queue_rq req=000000000d6658c2 sector=2106232 type=0
+[   15.003600] [VPCI] notify vq=0
+[   15.010343] [VPCI] interrupt irq=9 isr=0x01
+[   15.010343] [VBLK] virtblk_done vq=0
+[   15.010343] [VBLK] request_done req=000000000d6658c2 status=0
+[   15.041576] [VBLK] queue_rq req=0000000033a142d4 sector=2106240 type=0
+[   15.053278] [VPCI] notify vq=0
+[   15.058777] [VPCI] interrupt irq=9 isr=0x01
+[   15.058777] [VBLK] virtblk_done vq=0
+[   15.058777] [VBLK] request_done req=0000000033a142d4 status=0
+[   15.086285] [VBLK] queue_rq req=000000006cd4203a sector=2106248 type=0
+[   15.099814] [VPCI] notify vq=0
+[   15.106477] [VPCI] interrupt irq=9 isr=0x01
+[   15.106477] [VBLK] virtblk_done vq=0
+[   15.106477] [VBLK] request_done req=000000006cd4203a status=0
+[   15.133348] [VBLK] queue_rq req=000000009c152d8c sector=2106256 type=0
+[   15.141717] [VPCI] notify vq=0
+[   15.150951] [VPCI] interrupt irq=9 isr=0x01
+[   15.151120] [VBLK] virtblk_done vq=0
+[   15.151120] [VBLK] request_done req=000000009c152d8c status=0
+[   15.175254] [VBLK] queue_rq req=000000003c1f0ace sector=2106632 type=0
+[   15.185737] [VPCI] notify vq=0
+[   15.194049] [VPCI] interrupt irq=9 isr=0x01
+[   15.194056] [VBLK] virtblk_done vq=0
+[   15.194056] [VBLK] request_done req=000000003c1f0ace status=0
+[   15.231307] [VBLK] queue_rq req=000000004d253571 sector=0 type=1
+[   15.241633] [VBLK] queue_rq req=0000000036c59f0f sector=2056 type=1
+[   15.254615] [VBLK] queue_rq req=00000000ded8b82d sector=2152 type=1
+[   15.266613] [VBLK] queue_rq req=00000000d7df72af sector=2312 type=1
+[   15.283696] [VBLK] queue_rq req=0000000040174ae2 sector=2536 type=1
+[   15.294788] [VBLK] queue_rq req=0000000016f7b0e1 sector=2632 type=1
+[   15.308704] [VBLK] queue_rq req=000000007518d8a6 sector=2696 type=1
+[   15.321518] [VBLK] queue_rq req=00000000bff6cbd6 sector=2712 type=1
+[   15.334277] [VBLK] queue_rq req=000000001cd2d650 sector=2752 type=1
+[   15.341221] [VBLK] queue_rq req=0000000024ba02ea sector=2776 type=1
+[   15.350052] [VBLK] queue_rq req=0000000043b18535 sector=2824 type=1
+[   15.361237] [VBLK] queue_rq req=000000009c1c16aa sector=2920 type=1
+[   15.368681] [VBLK] queue_rq req=00000000cb69f113 sector=2944 type=1
+[   15.378604] [VBLK] queue_rq req=000000002f775c94 sector=3048 type=1
+[   15.393561] [VBLK] queue_rq req=000000009867cab2 sector=3064 type=1
+[   15.410491] [VBLK] queue_rq req=00000000d8753bf6 sector=3080 type=1
+[   15.410746] [VBLK] queue_rq req=00000000e1180098 sector=3296 type=1
+[   15.424347] [VBLK] queue_rq req=000000006638071a sector=3368 type=1
+[   15.435717] [VBLK] queue_rq req=00000000079ebec3 sector=3400 type=1
+[   15.444364] [VBLK] queue_rq req=00000000b593d704 sector=3424 type=1
+[   15.460148] [VBLK] queue_rq req=000000004d2b1590 sector=3440 type=1
+[   15.468146] [VBLK] queue_rq req=00000000ad06cfb7 sector=3496 type=1
+[   15.478324] [VBLK] queue_rq req=000000004443bf4a sector=3512 type=1
+[   15.497790] [VBLK] queue_rq req=0000000080966efd sector=3528 type=1
+[   15.507199] [VBLK] queue_rq req=000000006d05ebf7 sector=3568 type=1
+[   15.522484] [VBLK] queue_rq req=0000000024c93589 sector=3584 type=1
+[   15.534183] [VBLK] queue_rq req=00000000caa5688e sector=4112 type=1
+[   15.545106] [VBLK] queue_rq req=00000000141418a8 sector=4136 type=1
+[   15.557072] [VBLK] queue_rq req=00000000309b6595 sector=4224 type=1
+[   15.569334] [VBLK] queue_rq req=0000000072279449 sector=4320 type=1
+[   15.576636] [VBLK] queue_rq req=00000000bb2ab8d3 sector=4376 type=1
+[   15.588747] [VBLK] queue_rq req=000000003ee06e12 sector=5216 type=1
+[   15.601288] [VPCI] notify vq=0
+[   15.606053] [VPCI] interrupt irq=9 isr=0x01
+[   15.606053] [VBLK] virtblk_done vq=0
+[   15.606053] [VBLK] request_done req=000000004d253571 status=0
+[   15.606053] [VBLK] request_done req=0000000036c59f0f status=0
+[   15.606053] [VBLK] request_done req=00000000ded8b82d status=0
+[   15.606053] [VBLK] request_done req=00000000d7df72af status=0
+[   15.606053] [VBLK] request_done req=0000000040174ae2 status=0
+[   15.606053] [VBLK] request_done req=0000000016f7b0e1 status=0
+[   15.606053] [VBLK] request_done req=000000007518d8a6 status=0
+[   15.606053] [VBLK] request_done req=00000000bff6cbd6 status=0
+[   15.606053] [VBLK] request_done req=000000001cd2d650 status=0
+[   15.606053] [VBLK] request_done req=0000000024ba02ea status=0
+[   15.606053] [VBLK] request_done req=0000000043b18535 status=0
+[   15.606053] [VBLK] request_done req=000000009c1c16aa status=0
+[   15.606053] [VBLK] request_done req=00000000cb69f113 status=0
+[   15.606053] [VBLK] request_done req=000000002f775c94 status=0
+[   15.606053] [VBLK] request_done req=000000009867cab2 status=0
+[   15.606053] [VBLK] request_done req=00000000d8753bf6 status=0
+[   15.606053] [VBLK] request_done req=00000000e1180098 status=0
+[   15.606053] [VBLK] request_done req=000000006638071a status=0
+[   15.606053] [VBLK] request_done req=00000000079ebec3 status=0
+[   15.606053] [VBLK] request_done req=00000000b593d704 status=0
+[   15.606053] [VBLK] request_done req=000000004d2b1590 status=0
+[   15.606053] [VBLK] request_done req=00000000ad06cfb7 status=0
+[   15.606053] [VBLK] request_done req=000000004443bf4a status=0
+[   15.606053] [VBLK] request_done req=0000000080966efd status=0
+[   15.606053] [VBLK] request_done req=000000006d05ebf7 status=0
+[   15.606053] [VBLK] request_done req=0000000024c93589 status=0
+[   15.606053] [VBLK] request_done req=00000000caa5688e status=0
+[   15.606053] [VBLK] request_done req=00000000141418a8 status=0
+[   15.606053] [VBLK] request_done req=00000000309b6595 status=0
+[   15.606053] [VBLK] request_done req=0000000072279449 status=0
+[   15.606053] [VBLK] request_done req=00000000bb2ab8d3 status=0
+[   15.606053] [VBLK] request_done req=000000003ee06e12 status=0
+[   15.891112] [VBLK] queue_rq req=00000000fa2288ff sector=2106640 type=0
+[   15.900689] [VPCI] notify vq=0
+[   15.906241] [VPCI] interrupt irq=9 isr=0x01
+[   15.906241] [VBLK] virtblk_done vq=0
+[   15.906241] [VBLK] request_done req=00000000fa2288ff status=0
+[   15.931680] [VBLK] queue_rq req=00000000c29a8828 sector=2106944 type=0
+[   15.946047] [VBLK] queue_rq req=00000000e273b2f7 sector=2107192 type=0
+[   15.962188] [VPCI] notify vq=0
+[   15.969440] [VPCI] interrupt irq=9 isr=0x01
+[   15.969440] [VBLK] virtblk_done vq=0
+[   15.969440] [VBLK] request_done req=00000000c29a8828 status=0
+[   15.969440] [VBLK] request_done req=00000000e273b2f7 status=0
+[   15.999730] [VBLK] queue_rq req=00000000020dce62 sector=2107200 type=0
+[   16.012720] [VBLK] queue_rq req=000000004d6f7870 sector=2107448 type=0
+[   16.020054] [VPCI] notify vq=0
+[   16.025923] [VPCI] interrupt irq=9 isr=0x01
+[   16.025923] [VBLK] virtblk_done vq=0
+[   16.025923] [VBLK] request_done req=00000000020dce62 status=0
+[   16.025923] [VBLK] request_done req=000000004d6f7870 status=0
+[   16.060817] [VBLK] queue_rq req=00000000b99bb3d0 sector=2107456 type=0
+[   16.080170] [VBLK] queue_rq req=00000000b8eed0c1 sector=2107704 type=0
+[   16.090806] [VPCI] notify vq=0
+[   16.095149] [VPCI] interrupt irq=9 isr=0x01
+[   16.095149] [VBLK] virtblk_done vq=0
+[   16.095149] [VBLK] request_done req=00000000b99bb3d0 status=0
+[   16.095149] [VBLK] request_done req=00000000b8eed0c1 status=0
+[   16.145246] [VBLK] queue_rq req=00000000cddfe6a9 sector=2107712 type=0
+[   16.156176] [VBLK] queue_rq req=000000007fa74ccb sector=2107960 type=0
+[   16.175739] [VPCI] notify vq=0
+[   16.190968] [VPCI] interrupt irq=9 isr=0x01
+[   16.190968] [VBLK] virtblk_done vq=0
+[   16.190968] [VBLK] request_done req=00000000cddfe6a9 status=0
+[   16.190968] [VBLK] request_done req=000000007fa74ccb status=0
+[   16.220728] [VBLK] queue_rq req=00000000386bed51 sector=2107968 type=0
+[   16.233764] [VBLK] queue_rq req=0000000038c9070b sector=2108216 type=0
+[   16.243707] [VPCI] notify vq=0
+[   16.250676] [VPCI] interrupt irq=9 isr=0x01
+[   16.250992] [VBLK] virtblk_done vq=0
+[   16.250992] [VBLK] request_done req=00000000386bed51 status=0
+[   16.250992] [VBLK] request_done req=0000000038c9070b status=0
+[   16.298225] [VBLK] queue_rq req=00000000b337162d sector=2108224 type=0
+[   16.309711] [VBLK] queue_rq req=00000000976ecca2 sector=2108472 type=0
+[   16.327738] [VPCI] notify vq=0
+[   16.334547] [VPCI] interrupt irq=9 isr=0x01
+[   16.334547] [VBLK] virtblk_done vq=0
+[   16.334547] [VBLK] request_done req=00000000b337162d status=0
+[   16.334547] [VBLK] request_done req=00000000976ecca2 status=0
+[   16.369538] [VBLK] queue_rq req=00000000c3395b66 sector=5248 type=1
+[   16.377634] [VBLK] queue_rq req=000000001bdcf89d sector=5392 type=1
+[   16.386630] [VBLK] queue_rq req=000000009dbeea55 sector=5592 type=1
+[   16.395236] [VBLK] queue_rq req=00000000976ecca2 sector=5648 type=1
+[   16.408027] [VBLK] queue_rq req=000000004d253571 sector=5768 type=1
+[   16.416486] [VBLK] queue_rq req=0000000036c59f0f sector=6024 type=1
+[   16.424728] [VBLK] queue_rq req=00000000ded8b82d sector=6064 type=1
+[   16.434206] [VBLK] queue_rq req=00000000d7df72af sector=6088 type=1
+[   16.443587] [VBLK] queue_rq req=0000000040174ae2 sector=6160 type=1
+[   16.452634] [VBLK] queue_rq req=0000000016f7b0e1 sector=6176 type=1
+[   16.467980] [VBLK] queue_rq req=000000007518d8a6 sector=6208 type=1
+[   16.480799] [VBLK] queue_rq req=00000000bff6cbd6 sector=6288 type=1
+[   16.492983] [VBLK] queue_rq req=000000001cd2d650 sector=6304 type=1
+[   16.505045] [VBLK] queue_rq req=0000000024ba02ea sector=6320 type=1
+[   16.520960] [VBLK] queue_rq req=0000000043b18535 sector=6448 type=1
+[   16.534319] [VBLK] queue_rq req=000000009c1c16aa sector=6616 type=1
+[   16.543273] [VBLK] queue_rq req=00000000cb69f113 sector=6648 type=1
+[   16.551232] [VBLK] queue_rq req=000000002f775c94 sector=7064 type=1
+[   16.563544] [VBLK] queue_rq req=000000009867cab2 sector=7296 type=1
+[   16.570985] [VBLK] queue_rq req=00000000d8753bf6 sector=7592 type=1
+[   16.589238] [VBLK] queue_rq req=00000000e1180098 sector=7712 type=1
+[   16.598845] [VBLK] queue_rq req=000000006638071a sector=7896 type=1
+[   16.609302] [VBLK] queue_rq req=00000000079ebec3 sector=7928 type=1
+[   16.617268] [VBLK] queue_rq req=00000000b593d704 sector=7960 type=1
+[   16.626221] [VBLK] queue_rq req=000000004d2b1590 sector=8184 type=1
+[   16.637693] [VBLK] queue_rq req=00000000ad06cfb7 sector=8296 type=1
+[   16.644153] [VBLK] queue_rq req=000000004443bf4a sector=8384 type=1
+[   16.657164] [VBLK] queue_rq req=0000000080966efd sector=8712 type=1
+[   16.669224] [VBLK] queue_rq req=000000006d05ebf7 sector=8752 type=1
+[   16.680036] [VBLK] queue_rq req=0000000024c93589 sector=8768 type=1
+[   16.687094] [VBLK] queue_rq req=00000000caa5688e sector=8784 type=1
+[   16.696697] [VBLK] queue_rq req=00000000141418a8 sector=8832 type=1
+[   16.707268] [VPCI] notify vq=0
+[   16.713558] [VPCI] interrupt irq=9 isr=0x01
+[   16.713558] [VBLK] virtblk_done vq=0
+[   16.713558] [VBLK] request_done req=00000000c3395b66 status=0
+[   16.713558] [VBLK] request_done req=000000001bdcf89d status=0
+[   16.713558] [VBLK] request_done req=000000009dbeea55 status=0
+[   16.713558] [VBLK] request_done req=00000000976ecca2 status=0
+[   16.713558] [VBLK] request_done req=000000004d253571 status=0
+[   16.713558] [VBLK] request_done req=0000000036c59f0f status=0
+[   16.713558] [VBLK] request_done req=00000000ded8b82d status=0
+[   16.713558] [VBLK] request_done req=00000000d7df72af status=0
+[   16.713558] [VBLK] request_done req=0000000040174ae2 status=0
+[   16.713558] [VBLK] request_done req=0000000016f7b0e1 status=0
+[   16.713558] [VBLK] request_done req=000000007518d8a6 status=0
+[   16.713558] [VBLK] request_done req=00000000bff6cbd6 status=0
+[   16.713558] [VBLK] request_done req=000000001cd2d650 status=0
+[   16.713558] [VBLK] request_done req=0000000024ba02ea status=0
+[   16.713558] [VBLK] request_done req=0000000043b18535 status=0
+[   16.713558] [VBLK] request_done req=000000009c1c16aa status=0
+[   16.713558] [VBLK] request_done req=00000000cb69f113 status=0
+[   16.713558] [VBLK] request_done req=000000002f775c94 status=0
+[   16.713558] [VBLK] request_done req=000000009867cab2 status=0
+[   16.713558] [VBLK] request_done req=00000000d8753bf6 status=0
+[   16.713558] [VBLK] request_done req=00000000e1180098 status=0
+[   16.713558] [VBLK] request_done req=000000006638071a status=0
+[   16.713558] [VBLK] request_done req=00000000079ebec3 status=0
+[   16.713558] [VBLK] request_done req=00000000b593d704 status=0
+[   16.713558] [VBLK] request_done req=000000004d2b1590 status=0
+[   16.713558] [VBLK] request_done req=00000000ad06cfb7 status=0
+[   16.713558] [VBLK] request_done req=000000004443bf4a status=0
+[   16.713558] [VBLK] request_done req=0000000080966efd status=0
+[   16.713558] [VBLK] request_done req=000000006d05ebf7 status=0
+[   16.713558] [VBLK] request_done req=0000000024c93589 status=0
+[   16.713558] [VBLK] request_done req=00000000caa5688e status=0
+[   16.713558] [VBLK] request_done req=00000000141418a8 status=0
+[   16.968931] [VBLK] queue_rq req=0000000072279449 sector=2108480 type=0
+[   16.979831] [VBLK] queue_rq req=00000000bb2ab8d3 sector=2108728 type=0
+[   16.991199] [VPCI] notify vq=0
+[   16.997527] [VPCI] interrupt irq=9 isr=0x01
+[   16.997527] [VBLK] virtblk_done vq=0
+[   16.997527] [VBLK] request_done req=0000000072279449 status=0
+[   16.997527] [VBLK] request_done req=00000000bb2ab8d3 status=0
+[   17.031035] [VBLK] queue_rq req=000000003ee06e12 sector=2108736 type=0
+[   17.046450] [VPCI] notify vq=0
+[   17.052689] [VPCI] interrupt irq=9 isr=0x01
+[   17.052689] [VBLK] virtblk_done vq=0
+[   17.052689] [VBLK] request_done req=000000003ee06e12 status=0
+[   17.080575] [VBLK] queue_rq req=00000000fa2288ff sector=2109104 type=0
+[   17.088506] [VBLK] queue_rq req=00000000c29a8828 sector=2109352 type=0
+[   17.099191] [VPCI] notify vq=0
+[   17.104041] [VPCI] interrupt irq=9 isr=0x01
+[   17.104041] [VBLK] virtblk_done vq=0
+[   17.104041] [VBLK] request_done req=00000000fa2288ff status=0
+[   17.104041] [VBLK] request_done req=00000000c29a8828 status=0
+[   17.141010] [VBLK] queue_rq req=00000000e273b2f7 sector=2109360 type=0
+[   17.169631] [VBLK] queue_rq req=00000000020dce62 sector=2109608 type=0
+[   17.183225] [VPCI] notify vq=0
+[   17.191214] [VPCI] interrupt irq=9 isr=0x01
+[   17.191696] [VBLK] virtblk_done vq=0
+[   17.191696] [VBLK] request_done req=00000000e273b2f7 status=0
+[   17.191696] [VBLK] request_done req=00000000020dce62 status=0
+[   17.231834] [VBLK] queue_rq req=000000004d6f7870 sector=2109616 type=0
+[   17.241533] [VBLK] queue_rq req=00000000b99bb3d0 sector=2109864 type=0
+[   17.248136] [VPCI] notify vq=0
+[   17.255599] [VPCI] interrupt irq=9 isr=0x01
+[   17.255599] [VBLK] virtblk_done vq=0
+[   17.255599] [VBLK] request_done req=000000004d6f7870 status=0
+[   17.255599] [VBLK] request_done req=00000000b99bb3d0 status=0
+[   17.289728] [VBLK] queue_rq req=00000000b8eed0c1 sector=2109872 type=0
+[   17.299584] [VPCI] notify vq=0
+[   17.310222] [VPCI] interrupt irq=9 isr=0x01
+[   17.310222] [VBLK] virtblk_done vq=0
+[   17.310222] [VBLK] request_done req=00000000b8eed0c1 status=0
+[   17.329563] [VBLK] queue_rq req=00000000cddfe6a9 sector=0 type=1
+[   17.344319] [VBLK] queue_rq req=000000007fa74ccb sector=2056 type=1
+[   17.353321] [VBLK] queue_rq req=00000000386bed51 sector=2160 type=1
+[   17.362957] [VBLK] queue_rq req=0000000038c9070b sector=2192 type=1
+[   17.378512] [VBLK] queue_rq req=00000000b337162d sector=2312 type=1
+[   17.388008] [VBLK] queue_rq req=00000000b8eed0c1 sector=2424 type=1
+[   17.402591] [VBLK] queue_rq req=00000000976ecca2 sector=2568 type=1
+[   17.422752] [VBLK] queue_rq req=000000001bdcf89d sector=2696 type=1
+[   17.443618] [VBLK] queue_rq req=000000009dbeea55 sector=2712 type=1
+[   17.453603] [VBLK] queue_rq req=000000004d253571 sector=2960 type=1
+[   17.469277] [VBLK] queue_rq req=0000000036c59f0f sector=2992 type=1
+[   17.479629] [VBLK] queue_rq req=00000000ded8b82d sector=3016 type=1
+[   17.488956] [VBLK] queue_rq req=00000000d7df72af sector=3072 type=1
+[   17.496826] [VBLK] queue_rq req=0000000040174ae2 sector=3096 type=1
+[   17.509073] [VBLK] queue_rq req=0000000016f7b0e1 sector=3216 type=1
+[   17.520014] [VBLK] queue_rq req=000000007518d8a6 sector=3296 type=1
+[   17.533758] [VBLK] queue_rq req=00000000bff6cbd6 sector=3328 type=1
+[   17.542208] [VBLK] queue_rq req=000000001cd2d650 sector=3360 type=1
+[   17.555033] [VBLK] queue_rq req=0000000024ba02ea sector=3384 type=1
+[   17.564259] [VBLK] queue_rq req=0000000043b18535 sector=3584 type=1
+[   17.581143] [VBLK] queue_rq req=000000009c1c16aa sector=3600 type=1
+[   17.589651] [VBLK] queue_rq req=00000000cb69f113 sector=3624 type=1
+[   17.603598] [VBLK] queue_rq req=000000002f775c94 sector=3640 type=1
+[   17.609622] [VBLK] queue_rq req=000000009867cab2 sector=3664 type=1
+[   17.618054] [VBLK] queue_rq req=00000000d8753bf6 sector=3680 type=1
+[   17.629571] [VBLK] queue_rq req=00000000e1180098 sector=3704 type=1
+[   17.635888] [VBLK] queue_rq req=000000006638071a sector=3728 type=1
+[   17.650081] [VBLK] queue_rq req=00000000079ebec3 sector=3744 type=1
+[   17.658536] [VBLK] queue_rq req=00000000b593d704 sector=3800 type=1
+[   17.670272] [VBLK] queue_rq req=000000004d2b1590 sector=3816 type=1
+[   17.683156] [VBLK] queue_rq req=00000000ad06cfb7 sector=3832 type=1
+[   17.692016] [VBLK] queue_rq req=000000004443bf4a sector=3896 type=1
+[   17.706291] [VPCI] notify vq=0
+[   17.714121] [VPCI] interrupt irq=9 isr=0x01
+[   17.714719] [VBLK] virtblk_done vq=0
+[   17.714719] [VBLK] request_done req=00000000cddfe6a9 status=0
+[   17.714719] [VBLK] request_done req=000000007fa74ccb status=0
+[   17.714719] [VBLK] request_done req=00000000386bed51 status=0
+[   17.714719] [VBLK] request_done req=0000000038c9070b status=0
+[   17.714719] [VBLK] request_done req=00000000b337162d status=0
+[   17.714719] [VBLK] request_done req=00000000b8eed0c1 status=0
+[   17.714719] [VBLK] request_done req=00000000976ecca2 status=0
+[   17.714719] [VBLK] request_done req=000000001bdcf89d status=0
+[   17.714719] [VBLK] request_done req=000000009dbeea55 status=0
+[   17.714719] [VBLK] request_done req=000000004d253571 status=0
+[   17.714719] [VBLK] request_done req=0000000036c59f0f status=0
+[   17.714719] [VBLK] request_done req=00000000ded8b82d status=0
+[   17.714719] [VBLK] request_done req=00000000d7df72af status=0
+[   17.714719] [VBLK] request_done req=0000000040174ae2 status=0
+[   17.714719] [VBLK] request_done req=0000000016f7b0e1 status=0
+[   17.714719] [VBLK] request_done req=000000007518d8a6 status=0
+[   17.714719] [VBLK] request_done req=00000000bff6cbd6 status=0
+[   17.714719] [VBLK] request_done req=000000001cd2d650 status=0
+[   17.714719] [VBLK] request_done req=0000000024ba02ea status=0
+[   17.714719] [VBLK] request_done req=0000000043b18535 status=0
+[   17.714719] [VBLK] request_done req=000000009c1c16aa status=0
+[   17.714719] [VBLK] request_done req=00000000cb69f113 status=0
+[   17.714719] [VBLK] request_done req=000000002f775c94 status=0
+[   17.714719] [VBLK] request_done req=000000009867cab2 status=0
+[   17.714719] [VBLK] request_done req=00000000d8753bf6 status=0
+[   17.714719] [VBLK] request_done req=00000000e1180098 status=0
+[   17.714719] [VBLK] request_done req=000000006638071a status=0
+[   17.714719] [VBLK] request_done req=00000000079ebec3 status=0
+[   17.714719] [VBLK] request_done req=00000000b593d704 status=0
+[   17.714719] [VBLK] request_done req=000000004d2b1590 status=0
+[   17.714719] [VBLK] request_done req=00000000ad06cfb7 status=0
+[   17.714719] [VBLK] request_done req=000000004443bf4a status=0
+[   18.017771] [VBLK] queue_rq req=00000000309b6595 sector=8864 type=1
+[   18.031211] [VBLK] queue_rq req=000000006d05ebf7 sector=8888 type=1
+[   18.043620] [VBLK] queue_rq req=0000000024c93589 sector=8912 type=1
+[   18.064571] [VBLK] queue_rq req=00000000caa5688e sector=9256 type=1
+[   18.080574] [VBLK] queue_rq req=00000000141418a8 sector=9288 type=1
+[   18.089703] [VBLK] queue_rq req=0000000072279449 sector=9336 type=1
+[   18.102005] [VBLK] queue_rq req=00000000bb2ab8d3 sector=9384 type=1
+[   18.114100] [VBLK] queue_rq req=000000003ee06e12 sector=9408 type=1
+[   18.126118] [VBLK] queue_rq req=00000000c3395b66 sector=9424 type=1
+[   18.135126] [VBLK] queue_rq req=00000000fa2288ff sector=9456 type=1
+[   18.153004] [VBLK] queue_rq req=00000000c29a8828 sector=9720 type=1
+[   18.164710] [VBLK] queue_rq req=00000000e273b2f7 sector=9744 type=1
+[   18.177182] [VBLK] queue_rq req=00000000020dce62 sector=9768 type=1
+[   18.192293] [VBLK] queue_rq req=000000004d6f7870 sector=9832 type=1
+[   18.198561] [VBLK] queue_rq req=00000000b99bb3d0 sector=9904 type=1
+[   18.207662] [VBLK] queue_rq req=000000004443bf4a sector=9976 type=1
+[   18.217656] [VBLK] queue_rq req=00000000b8eed0c1 sector=9992 type=1
+[   18.225960] [VBLK] queue_rq req=00000000cddfe6a9 sector=10032 type=1
+[   18.241262] [VBLK] queue_rq req=000000007fa74ccb sector=10360 type=1
+[   18.258665] [VBLK] queue_rq req=00000000386bed51 sector=10608 type=1
+[   18.271627] [VBLK] queue_rq req=0000000038c9070b sector=14600 type=1
+[   18.282603] [VBLK] queue_rq req=00000000b337162d sector=18696 type=1
+[   18.297058] [VBLK] queue_rq req=00000000976ecca2 sector=67848 type=1
+[   18.306009] [VBLK] queue_rq req=000000001bdcf89d sector=67920 type=1
+[   18.321169] [VBLK] queue_rq req=000000009dbeea55 sector=67952 type=1
+[   18.332266] [VBLK] queue_rq req=000000004d253571 sector=67968 type=1
+[   18.349612] [VBLK] queue_rq req=0000000036c59f0f sector=68032 type=1
+[   18.358148] [VBLK] queue_rq req=00000000ded8b82d sector=68096 type=1
+[   18.369183] [VBLK] queue_rq req=00000000d7df72af sector=68160 type=1
+[   18.379222] [VBLK] queue_rq req=0000000040174ae2 sector=68200 type=1
+[   18.391522] [VBLK] queue_rq req=0000000016f7b0e1 sector=68280 type=1
+[   18.409184] [VBLK] queue_rq req=000000007518d8a6 sector=68320 type=1
+[   18.420069] [VPCI] notify vq=0
+[   18.431644] [VPCI] interrupt irq=9 isr=0x01
+[   18.432205] [VBLK] virtblk_done vq=0
+[   18.432205] [VBLK] request_done req=00000000309b6595 status=0
+[   18.432205] [VBLK] request_done req=000000006d05ebf7 status=0
+[   18.432205] [VBLK] request_done req=0000000024c93589 status=0
+[   18.432205] [VBLK] request_done req=00000000caa5688e status=0
+[   18.432205] [VBLK] request_done req=00000000141418a8 status=0
+[   18.432205] [VBLK] request_done req=0000000072279449 status=0
+[   18.432205] [VBLK] request_done req=00000000bb2ab8d3 status=0
+[   18.432205] [VBLK] request_done req=000000003ee06e12 status=0
+[   18.432205] [VBLK] request_done req=00000000c3395b66 status=0
+[   18.432205] [VBLK] request_done req=00000000fa2288ff status=0
+[   18.432205] [VBLK] request_done req=00000000c29a8828 status=0
+[   18.432205] [VBLK] request_done req=00000000e273b2f7 status=0
+[   18.432205] [VBLK] request_done req=00000000020dce62 status=0
+[   18.432205] [VBLK] request_done req=000000004d6f7870 status=0
+[   18.432205] [VBLK] request_done req=00000000b99bb3d0 status=0
+[   18.432205] [VBLK] request_done req=000000004443bf4a status=0
+[   18.432205] [VBLK] request_done req=00000000b8eed0c1 status=0
+[   18.432205] [VBLK] request_done req=00000000cddfe6a9 status=0
+[   18.432205] [VBLK] request_done req=000000007fa74ccb status=0
+[   18.432205] [VBLK] request_done req=00000000386bed51 status=0
+[   18.432205] [VBLK] request_done req=0000000038c9070b status=0
+[   18.432205] [VBLK] request_done req=00000000b337162d status=0
+[   18.432205] [VBLK] request_done req=00000000976ecca2 status=0
+[   18.432205] [VBLK] request_done req=000000001bdcf89d status=0
+[   18.432205] [VBLK] request_done req=000000009dbeea55 status=0
+[   18.432205] [VBLK] request_done req=000000004d253571 status=0
+[   18.432205] [VBLK] request_done req=0000000036c59f0f status=0
+[   18.432205] [VBLK] request_done req=00000000ded8b82d status=0
+[   18.432205] [VBLK] request_done req=00000000d7df72af status=0
+[   18.432205] [VBLK] request_done req=0000000040174ae2 status=0
+[   18.432205] [VBLK] request_done req=0000000016f7b0e1 status=0
+[   18.432205] [VBLK] request_done req=000000007518d8a6 status=0
+[   18.678075] [VBLK] queue_rq req=00000000bff6cbd6 sector=68344 type=1
+[   18.685102] [VBLK] queue_rq req=000000001cd2d650 sector=69328 type=1
+[   18.694150] [VBLK] queue_rq req=0000000024ba02ea sector=69472 type=1
+[   18.703741] [VBLK] queue_rq req=0000000043b18535 sector=69600 type=1
+[   18.715545] [VBLK] queue_rq req=000000009c1c16aa sector=69640 type=1
+[   18.730592] [VBLK] queue_rq req=00000000cb69f113 sector=70176 type=1
+[   18.742490] [VBLK] queue_rq req=000000002f775c94 sector=70296 type=1
+[   18.749502] [VBLK] queue_rq req=000000009867cab2 sector=70320 type=1
+[   18.762666] [VBLK] queue_rq req=00000000d8753bf6 sector=72632 type=1
+[   18.773184] [VBLK] queue_rq req=00000000e1180098 sector=72880 type=1
+[   18.787219] [VBLK] queue_rq req=000000006638071a sector=73144 type=1
+[   18.799083] [VBLK] queue_rq req=00000000079ebec3 sector=73224 type=1
+[   18.811509] [VBLK] queue_rq req=00000000b593d704 sector=73240 type=1
+[   18.822663] [VBLK] queue_rq req=000000004d2b1590 sector=73400 type=1
+[   18.834177] [VBLK] queue_rq req=00000000ad06cfb7 sector=73456 type=1
+[   18.843496] [VBLK] queue_rq req=000000007518d8a6 sector=73952 type=1
+[   18.855165] [VBLK] queue_rq req=000000004443bf4a sector=74440 type=1
+[   18.875255] [VBLK] queue_rq req=000000006d05ebf7 sector=74504 type=1
+[   18.887212] [VBLK] queue_rq req=0000000024c93589 sector=74696 type=1
+[   18.899179] [VBLK] queue_rq req=00000000caa5688e sector=75136 type=1
+[   18.918031] [VBLK] queue_rq req=00000000141418a8 sector=75176 type=1
+[   18.933034] [VBLK] queue_rq req=00000000309b6595 sector=75312 type=1
+[   18.939710] [VBLK] queue_rq req=0000000072279449 sector=77240 type=1
+[   18.952147] [VBLK] queue_rq req=00000000bb2ab8d3 sector=77440 type=1
+[   18.965908] [VBLK] queue_rq req=000000003ee06e12 sector=78248 type=1
+[   18.989135] [VBLK] queue_rq req=00000000c3395b66 sector=78504 type=1
+[   18.999238] [VBLK] queue_rq req=00000000fa2288ff sector=78584 type=1
+[   19.009106] [VBLK] queue_rq req=00000000c29a8828 sector=79736 type=1
+[   19.023289] [VBLK] queue_rq req=00000000e273b2f7 sector=80024 type=1
+[   19.031660] [VBLK] queue_rq req=00000000020dce62 sector=81912 type=1
+[   19.047719] [VBLK] queue_rq req=000000004d6f7870 sector=81952 type=1
+[   19.065214] [VBLK] queue_rq req=00000000b99bb3d0 sector=82200 type=1
+[   19.074018] [VPCI] notify vq=0
+[   19.083182] [VPCI] interrupt irq=9 isr=0x01
+[   19.083674] [VBLK] virtblk_done vq=0
+[   19.083674] [VBLK] request_done req=00000000bff6cbd6 status=0
+[   19.083674] [VBLK] request_done req=000000001cd2d650 status=0
+[   19.083674] [VBLK] request_done req=0000000024ba02ea status=0
+[   19.083674] [VBLK] request_done req=0000000043b18535 status=0
+[   19.083674] [VBLK] request_done req=000000009c1c16aa status=0
+[   19.083674] [VBLK] request_done req=00000000cb69f113 status=0
+[   19.083674] [VBLK] request_done req=000000002f775c94 status=0
+[   19.083674] [VBLK] request_done req=000000009867cab2 status=0
+[   19.083674] [VBLK] request_done req=00000000d8753bf6 status=0
+[   19.083674] [VBLK] request_done req=00000000e1180098 status=0
+[   19.083674] [VBLK] request_done req=000000006638071a status=0
+[   19.083674] [VBLK] request_done req=00000000079ebec3 status=0
+[   19.083674] [VBLK] request_done req=00000000b593d704 status=0
+[   19.083674] [VBLK] request_done req=000000004d2b1590 status=0
+[   19.083674] [VBLK] request_done req=00000000ad06cfb7 status=0
+[   19.083674] [VBLK] request_done req=000000007518d8a6 status=0
+[   19.083674] [VBLK] request_done req=000000004443bf4a status=0
+[   19.083674] [VBLK] request_done req=000000006d05ebf7 status=0
+[   19.083674] [VBLK] request_done req=0000000024c93589 status=0
+[   19.083674] [VBLK] request_done req=00000000caa5688e status=0
+[   19.083674] [VBLK] request_done req=00000000141418a8 status=0
+[   19.083674] [VBLK] request_done req=00000000309b6595 status=0
+[   19.083674] [VBLK] request_done req=0000000072279449 status=0
+[   19.083674] [VBLK] request_done req=00000000bb2ab8d3 status=0
+[   19.083674] [VBLK] request_done req=000000003ee06e12 status=0
+[   19.083674] [VBLK] request_done req=00000000c3395b66 status=0
+[   19.083674] [VBLK] request_done req=00000000fa2288ff status=0
+[   19.083674] [VBLK] request_done req=00000000c29a8828 status=0
+[   19.083674] [VBLK] request_done req=00000000e273b2f7 status=0
+[   19.083674] [VBLK] request_done req=00000000020dce62 status=0
+[   19.083674] [VBLK] request_done req=000000004d6f7870 status=0
+[   19.083674] [VBLK] request_done req=00000000b99bb3d0 status=0
+[   19.361270] [VBLK] queue_rq req=0000000080966efd sector=3928 type=1
+[   19.367708] [VBLK] queue_rq req=00000000cddfe6a9 sector=4016 type=1
+[   19.374582] [VBLK] queue_rq req=000000007fa74ccb sector=4056 type=1
+[   19.387490] [VBLK] queue_rq req=00000000386bed51 sector=4088 type=1
+[   19.399698] [VBLK] queue_rq req=0000000038c9070b sector=4144 type=1
+[   19.411177] [VBLK] queue_rq req=00000000b337162d sector=4160 type=1
+[   19.417579] [VBLK] queue_rq req=00000000976ecca2 sector=4232 type=1
+[   19.432081] [VBLK] queue_rq req=000000001bdcf89d sector=4264 type=1
+[   19.449610] [VBLK] queue_rq req=000000009dbeea55 sector=4288 type=1
+[   19.462195] [VBLK] queue_rq req=000000004d253571 sector=4392 type=1
+[   19.477010] [VBLK] queue_rq req=0000000036c59f0f sector=4472 type=1
+[   19.488750] [VBLK] queue_rq req=00000000ded8b82d sector=4584 type=1
+[   19.501094] [VBLK] queue_rq req=00000000d7df72af sector=4600 type=1
+[   19.513034] [VBLK] queue_rq req=0000000040174ae2 sector=4648 type=1
+[   19.523022] [VBLK] queue_rq req=0000000016f7b0e1 sector=4696 type=1
+[   19.545521] [VBLK] queue_rq req=00000000b99bb3d0 sector=5120 type=1
+[   19.558452] [VBLK] queue_rq req=000000007518d8a6 sector=5232 type=1
+[   19.566989] [VBLK] queue_rq req=00000000bff6cbd6 sector=5248 type=1
+[   19.579212] [VBLK] queue_rq req=000000001cd2d650 sector=5336 type=1
+[   19.588231] [VBLK] queue_rq req=0000000024ba02ea sector=5392 type=1
+[   19.597031] [VBLK] queue_rq req=0000000043b18535 sector=5544 type=1
+[   19.610740] [VBLK] queue_rq req=000000009c1c16aa sector=5640 type=1
+[   19.622545] [VBLK] queue_rq req=00000000cb69f113 sector=5680 type=1
+[   19.630570] [VBLK] queue_rq req=000000002f775c94 sector=5776 type=1
+[   19.639451] [VBLK] queue_rq req=000000009867cab2 sector=6040 type=1
+[   19.648164] [VBLK] queue_rq req=00000000d8753bf6 sector=6168 type=1
+[   19.656898] [VBLK] queue_rq req=00000000e1180098 sector=6192 type=1
+[   19.671245] [VBLK] queue_rq req=000000006638071a sector=6296 type=1
+[   19.686208] [VBLK] queue_rq req=00000000079ebec3 sector=7064 type=1
+[   19.698761] [VBLK] queue_rq req=00000000b593d704 sector=7216 type=1
+[   19.708009] [VBLK] queue_rq req=000000004d2b1590 sector=7248 type=1
+[   19.720031] [VBLK] queue_rq req=00000000ad06cfb7 sector=7288 type=1
+[   19.731635] [VPCI] notify vq=0
+[   19.744170] [VPCI] interrupt irq=9 isr=0x01
+[   19.744668] [VBLK] virtblk_done vq=0
+[   19.744668] [VBLK] request_done req=0000000080966efd status=0
+[   19.744668] [VBLK] request_done req=00000000cddfe6a9 status=0
+[   19.744668] [VBLK] request_done req=000000007fa74ccb status=0
+[   19.744668] [VBLK] request_done req=00000000386bed51 status=0
+[   19.744668] [VBLK] request_done req=0000000038c9070b status=0
+[   19.744668] [VBLK] request_done req=00000000b337162d status=0
+[   19.744668] [VBLK] request_done req=00000000976ecca2 status=0
+[   19.744668] [VBLK] request_done req=000000001bdcf89d status=0
+[   19.744668] [VBLK] request_done req=000000009dbeea55 status=0
+[   19.744668] [VBLK] request_done req=000000004d253571 status=0
+[   19.744668] [VBLK] request_done req=0000000036c59f0f status=0
+[   19.744668] [VBLK] request_done req=00000000ded8b82d status=0
+[   19.744668] [VBLK] request_done req=00000000d7df72af status=0
+[   19.744668] [VBLK] request_done req=0000000040174ae2 status=0
+[   19.744668] [VBLK] request_done req=0000000016f7b0e1 status=0
+[   19.744668] [VBLK] request_done req=00000000b99bb3d0 status=0
+[   19.744668] [VBLK] request_done req=000000007518d8a6 status=0
+[   19.744668] [VBLK] request_done req=00000000bff6cbd6 status=0
+[   19.744668] [VBLK] request_done req=000000001cd2d650 status=0
+[   19.744668] [VBLK] request_done req=0000000024ba02ea status=0
+[   19.744668] [VBLK] request_done req=0000000043b18535 status=0
+[   19.744668] [VBLK] request_done req=000000009c1c16aa status=0
+[   19.744668] [VBLK] request_done req=00000000cb69f113 status=0
+[   19.744668] [VBLK] request_done req=000000002f775c94 status=0
+[   19.744668] [VBLK] request_done req=000000009867cab2 status=0
+[   19.744668] [VBLK] request_done req=00000000d8753bf6 status=0
+[   19.744668] [VBLK] request_done req=00000000e1180098 status=0
+[   19.744668] [VBLK] request_done req=000000006638071a status=0
+[   19.744668] [VBLK] request_done req=00000000079ebec3 status=0
+[   19.744668] [VBLK] request_done req=00000000b593d704 status=0
+[   19.744668] [VBLK] request_done req=000000004d2b1590 status=0
+[   19.744668] [VBLK] request_done req=00000000ad06cfb7 status=0
+[   20.026506] [VBLK] queue_rq req=00000000b8eed0c1 sector=82216 type=1
+[   20.037492] [VPCI] notify vq=0
+[   20.042972] [VPCI] interrupt irq=9 isr=0x01
+[   20.042972] [VBLK] virtblk_done vq=0
+[   20.042972] [VBLK] request_done req=00000000b8eed0c1 status=0
+[   20.110038] [VBLK] queue_rq req=000000004443bf4a sector=7312 type=1
+[   20.125023] [VBLK] queue_rq req=000000006d05ebf7 sector=7336 type=1
+[   20.136758] [VBLK] queue_rq req=0000000024c93589 sector=7360 type=1
+[   20.149140] [VBLK] queue_rq req=00000000caa5688e sector=7408 type=1
+[   20.169179] [VBLK] queue_rq req=00000000141418a8 sector=7432 type=1
+[   20.181592] [VBLK] queue_rq req=00000000309b6595 sector=7520 type=1
+[   20.200709] [VBLK] queue_rq req=0000000072279449 sector=7536 type=1
+[   20.223709] [VBLK] queue_rq req=00000000bb2ab8d3 sector=7960 type=1
+[   20.236506] [VBLK] queue_rq req=000000003ee06e12 sector=8168 type=1
+[   20.256982] [VBLK] queue_rq req=00000000c3395b66 sector=8192 type=1
+[   20.264691] [VBLK] queue_rq req=00000000fa2288ff sector=8216 type=1
+[   20.279698] [VBLK] queue_rq req=00000000c29a8828 sector=8288 type=1
+[   20.288187] [VBLK] queue_rq req=00000000e273b2f7 sector=8328 type=1
+[   20.305917] [VBLK] queue_rq req=00000000020dce62 sector=8368 type=1
+[   20.317101] [VBLK] queue_rq req=000000004d6f7870 sector=8392 type=1
+[   20.336978] [VBLK] queue_rq req=00000000b8eed0c1 sector=8432 type=1
+[   20.344246] [VBLK] queue_rq req=00000000cddfe6a9 sector=8488 type=1
+[   20.357988] [VBLK] queue_rq req=000000007fa74ccb sector=8512 type=1
+[   20.367615] [VBLK] queue_rq req=00000000386bed51 sector=8552 type=1
+[   20.374555] [VBLK] queue_rq req=0000000038c9070b sector=8584 type=1
+[   20.392162] [VBLK] queue_rq req=00000000b337162d sector=8632 type=1
+[   20.407744] [VBLK] queue_rq req=00000000976ecca2 sector=8664 type=1
+[   20.431086] [VBLK] queue_rq req=000000001bdcf89d sector=8688 type=1
+[   20.437749] [VPCI] notify vq=0
+[   20.445484] [VPCI] interrupt irq=9 isr=0x01
+[   20.445484] [VBLK] virtblk_done vq=0
+[   20.445484] [VBLK] request_done req=000000004443bf4a status=0
+[   20.445484] [VBLK] request_done req=000000006d05ebf7 status=0
+[   20.445484] [VBLK] request_done req=0000000024c93589 status=0
+[   20.445484] [VBLK] request_done req=00000000caa5688e status=0
+[   20.445484] [VBLK] request_done req=00000000141418a8 status=0
+[   20.445484] [VBLK] request_done req=00000000309b6595 status=0
+[   20.445484] [VBLK] request_done req=0000000072279449 status=0
+[   20.445484] [VBLK] request_done req=00000000bb2ab8d3 status=0
+[   20.445484] [VBLK] request_done req=000000003ee06e12 status=0
+[   20.445484] [VBLK] request_done req=00000000c3395b66 status=0
+[   20.445484] [VBLK] request_done req=00000000fa2288ff status=0
+[   20.445484] [VBLK] request_done req=00000000c29a8828 status=0
+[   20.445484] [VBLK] request_done req=00000000e273b2f7 status=0
+[   20.445484] [VBLK] request_done req=00000000020dce62 status=0
+[   20.445484] [VBLK] request_done req=000000004d6f7870 status=0
+[   20.445484] [VBLK] request_done req=00000000b8eed0c1 status=0
+[   20.445484] [VBLK] request_done req=00000000cddfe6a9 status=0
+[   20.445484] [VBLK] request_done req=000000007fa74ccb status=0
+[   20.445484] [VBLK] request_done req=00000000386bed51 status=0
+[   20.445484] [VBLK] request_done req=0000000038c9070b status=0
+[   20.445484] [VBLK] request_done req=00000000b337162d status=0
+[   20.445484] [VBLK] request_done req=00000000976ecca2 status=0
+[   20.445484] [VBLK] request_done req=000000001bdcf89d status=0
+[   20.692112] [VBLK] queue_rq req=00000000a93f31df sector=18446744073709551615 type=2
+[   20.705486] [VPCI] notify vq=0
+[   20.756287] [VPCI] interrupt irq=9 isr=0x01
+[   20.756758] [VBLK] virtblk_done vq=0
+[   20.756758] [VBLK] request_done req=00000000a93f31df status=0
+[   20.785584] [VBLK] queue_rq req=000000004d253571 sector=2097152 type=1
+[   20.799052] [VPCI] notify vq=0
+[   20.805365] [VPCI] interrupt irq=9 isr=0x01
+[   20.805365] [VBLK] virtblk_done vq=0
+[   20.805365] [VBLK] request_done req=000000004d253571 status=0
+[   20.832162] [VBLK] queue_rq req=00000000a93f31df sector=18446744073709551615 type=2
+[   20.843052] [VPCI] notify vq=0
+[   20.885088] [VPCI] interrupt irq=9 isr=0x01
+[   20.885569] [VBLK] virtblk_done vq=0
+[   20.885569] [VBLK] request_done req=00000000a93f31df status=0
+[   20.905749] [VBLK] queue_rq req=0000000036c59f0f sector=0 type=1
+[   20.920697] [VPCI] notify vq=0
+[   20.930926] [VPCI] interrupt irq=9 isr=0x01
+[   20.930992] [VBLK] virtblk_done vq=0
+[   20.930992] [VBLK] request_done req=0000000036c59f0f status=0
+[   20.952748] [VBLK] queue_rq req=00000000a93f31df sector=18446744073709551615 type=2
+[   20.966477] [VPCI] notify vq=0
+[   21.001974] [VPCI] interrupt irq=9 isr=0x01
+[   21.002514] [VBLK] virtblk_done vq=0
+[   21.002514] [VBLK] request_done req=00000000a93f31df status=0
+[   21.036530] EXT4-fs (vda): recovery complete
+[   21.046549] [VBLK] queue_rq req=00000000ded8b82d sector=2097152 type=1
+[   21.052725] [VPCI] notify vq=0
+[   21.061031] [VPCI] interrupt irq=9 isr=0x01
+[   21.061031] [VBLK] virtblk_done vq=0
+[   21.061031] [VBLK] request_done req=00000000ded8b82d status=0
+[   21.089540] [VBLK] queue_rq req=00000000a93f31df sector=18446744073709551615 type=2
+[   21.100728] [VPCI] notify vq=0
+[   21.136085] [VPCI] interrupt irq=9 isr=0x01
+[   21.136542] [VBLK] virtblk_done vq=0
+[   21.136542] [VBLK] request_done req=00000000a93f31df status=0
+[   21.160650] EXT4-fs (vda): mounted filesystem e14a481d-f8a9-4cb3-9c55-39ba5362dde1 r/w with ordered data mode. Quota mode: none.
+[   21.183187] mount (54) used greatest stack depth: 13000 bytes left
+
+=== INITRD SHELL ===
+You are now in a busybox shell with Ubuntu rootfs mounted at /sysroot
+
+Background stack dump running every 30 seconds
+
+To start systemd manually, run:
+  chroot /sysroot /lib/systemd/systemd
+
+Or for a shell in the chroot:
+  chroot /sysroot /bin/bash
+
+sh: can't access tty; job control turned off
+/ # [6nls ls 
+[   45.273668] rcu: INFO: rcu_preempt self-detected stall on CPU
+[   45.273668] rcu: 	0-...!: (1 ticks this GP) idle=004c/0/0x1 softirq=744/744 fqs=0
+[   45.273668] rcu: 	(t=23975 jiffies g=-919 q=7 ncpus=1)
+[   45.273668] rcu: rcu_preempt kthread timer wakeup didn't happen for 23972 jiffies! g-919 f0x0 RCU_GP_WAIT_FQS(5) ->state=0x402
+[   45.273668] rcu: 	Possible timer handling issue on cpu=0 timer-softirq=311
+[   45.273668] rcu: rcu_preempt kthread starved for 23975 jiffies! g-919 f0x0 RCU_GP_WAIT_FQS(5) ->state=0x402 ->cpu=0
+[   45.273668] rcu: 	Unless rcu_preempt kthread gets sufficient CPU time, OOM is now expected behavior.
+[   45.273668] rcu: RCU grace-period kthread stack dump:
+[   45.273668] task:rcu_preempt     state:I stack:15504 pid:15    ppid:2      flags:0x00004000
+[   45.273668] Call Trace:
+[   45.273668]  <TASK>
+[   45.273668]  __schedule+0x2fd/0x850
+[   45.273668]  ? __pfx_rcu_gp_kthread+0x10/0x10
+[   45.273668]  schedule+0x56/0xa0
+[   45.273668]  schedule_timeout+0x93/0x160
+[   45.273668]  ? __pfx_process_timeout+0x10/0x10
+[   45.273668]  rcu_gp_fqs_loop+0x11c/0x630
+[   45.273668]  rcu_gp_kthread+0x177/0x200
+[   45.273668]  kthread+0xe0/0x110
+[   45.273668]  ? __pfx_kthread+0x10/0x10
+[   45.273668]  ret_from_fork+0x2c/0x50
+[   45.273668]  ? __pfx_kthread+0x10/0x10
+[   45.273668]  ret_from_fork_asm+0x1b/0x30
+[   45.273668]  </TASK>
+[   45.273668] rcu: Stack dump where RCU GP kthread last ran:
+[   45.273668] CPU: 0 PID: 0 Comm: swapper/0 Tainted: G        W          6.6.14 #13
+[   45.273668] RIP: 0010:default_idle+0xf/0x20
+[   45.273668] Code: 4c 01 c7 4c 29 c2 e9 72 ff ff ff 90 90 90 90 90 90 90 90 90 90 90 90 90 90 90 90 f3 0f 1e fa eb 07 0f 00 2d c3 c2 34 00 fb f4 <fa> c3 cc cc cc cc 66 66 2e 0f 1f 84 00 00 00 00 00 90 90 90 90 90
+[   45.273668] RSP: 0018:ffffffff82a03e88 EFLAGS: 00000202
+[   45.273668] RAX: ffff888007a28000 RBX: 0000000000000000 RCX: 4000000000000000
+[   45.273668] RDX: 0000000000000001 RSI: ffffffff826f88e6 RDI: 0000000000000044
+[   45.273668] RBP: ffffffff82a0c900 R08: 0000000000000044 R09: ffff888003938080
+[   45.273668] R10: 0000000000000000 R11: 0000000000004f57 R12: 0000000000000000
+[   45.273668] R13: 0000000000000000 R14: ffffffff82a0c900 R15: 0000000000007000
+[   45.273668] FS:  0000000000000000(0000) GS:ffff888007a00000(0000) knlGS:0000000000000000
+[   45.273668] CS:  0010 DS: 0000 ES: 0000 CR0: 0000000080050033
+[   45.273668] CR2: 00007f7aa0bbb050 CR3: 0000000004b18000 CR4: 00000000003406b0
+[   45.273668] Call Trace:
+[   45.273668]  <IRQ>
+[   45.273668]  ? rcu_check_gp_kthread_starvation+0x11b/0x1a0
+[   45.273668]  ? rcu_sched_clock_irq+0x5e2/0x1050
+[   45.273668]  ? timekeeping_update+0xaa/0x280
+[   45.273668]  ? timekeeping_advance+0x372/0x590
+[   45.273668]  ? calc_global_load+0x1de/0x220
+[   45.273668]  ? update_process_times+0x6f/0xb0
+[   45.273668]  ? update_wall_time+0xb/0x20
+[   45.273668]  ? tick_sched_handle+0x2e/0x40
+[   45.273668]  ? tick_sched_timer+0x6a/0x80
+[   45.273668]  ? __pfx_tick_sched_timer+0x10/0x10
+[   45.273668]  ? __hrtimer_run_queues+0x10a/0x2a0
+[   45.273668]  ? hrtimer_interrupt+0xf3/0x230
+[   45.273668]  ? timer_interrupt+0x10/0x20
+[   45.273668]  ? __handle_irq_event_percpu+0x42/0x190
+[   45.273668]  ? handle_irq_event+0x33/0x70
+[   45.273668]  ? handle_edge_irq+0x86/0x220
+[   45.273668]  ? __common_interrupt+0x37/0xa0
+[   45.273668]  ? common_interrupt+0x79/0xa0
+[   45.273668]  </IRQ>
+[   45.273668]  <TASK>
+[   45.273668]  ? asm_common_interrupt+0x26/0x40
+[   45.273668]  ? default_idle+0xf/0x20
+[   45.273668]  default_idle_call+0x2c/0xd0
+[   45.273668]  do_idle+0x1d9/0x220
+[   45.273668]  cpu_startup_entry+0x25/0x30
+[   45.273668]  rest_init+0xc0/0xc0
+[   45.273668]  arch_call_rest_init+0x9/0x30
+[   45.273668]  start_kernel+0x414/0x670
+[   45.273668]  x86_64_start_reservations+0x18/0x30
+[   45.273668]  x86_64_start_kernel+0xc5/0xd0
+[   45.273668]  secondary_startup_64_no_verify+0x178/0x17b
+[   45.273668]  </TASK>
+[   45.273668] CPU: 0 PID: 0 Comm: swapper/0 Tainted: G        W          6.6.14 #13
+[   45.273668] RIP: 0010:default_idle+0xf/0x20
+[   45.273668] Code: 4c 01 c7 4c 29 c2 e9 72 ff ff ff 90 90 90 90 90 90 90 90 90 90 90 90 90 90 90 90 f3 0f 1e fa eb 07 0f 00 2d c3 c2 34 00 fb f4 <fa> c3 cc cc cc cc 66 66 2e 0f 1f 84 00 00 00 00 00 90 90 90 90 90
+[   45.273668] RSP: 0018:ffffffff82a03e88 EFLAGS: 00000202
+[   45.273668] RAX: ffff888007a28000 RBX: 0000000000000000 RCX: 4000000000000000
+[   45.273668] RDX: 0000000000000001 RSI: ffffffff826f88e6 RDI: 0000000000000044
+[   45.273668] RBP: ffffffff82a0c900 R08: 0000000000000044 R09: ffff888003938080
+[   45.273668] R10: 0000000000000000 R11: 0000000000004f57 R12: 0000000000000000
+[   45.273668] R13: 0000000000000000 R14: ffffffff82a0c900 R15: 0000000000007000
+[   45.273668] FS:  0000000000000000(0000) GS:ffff888007a00000(0000) knlGS:0000000000000000
+[   45.273668] CS:  0010 DS: 0000 ES: 0000 CR0: 0000000080050033
+[   45.273668] CR2: 00007f7aa0bbb050 CR3: 0000000004b18000 CR4: 00000000003406b0
+[   45.273668] Call Trace:
+[   45.273668]  <IRQ>
+[   45.273668]  ? rcu_dump_cpu_stacks+0xe5/0x170
+[   45.273668]  ? rcu_sched_clock_irq+0x5e7/0x1050
+[   45.273668]  ? timekeeping_update+0xaa/0x280
+[   45.273668]  ? timekeeping_advance+0x372/0x590
+[   45.273668]  ? calc_global_load+0x1de/0x220
+[   45.273668]  ? update_process_times+0x6f/0xb0
+[   45.273668]  ? update_wall_time+0xb/0x20
+[   45.273668]  ? tick_sched_handle+0x2e/0x40
+[   45.273668]  ? tick_sched_timer+0x6a/0x80
+[   45.273668]  ? __pfx_tick_sched_timer+0x10/0x10
+[   45.273668]  ? __hrtimer_run_queues+0x10a/0x2a0
+[   45.273668]  ? hrtimer_interrupt+0xf3/0x230
+[   45.273668]  ? timer_interrupt+0x10/0x20
+[   45.273668]  ? __handle_irq_event_percpu+0x42/0x190
+[   45.273668]  ? handle_irq_event+0x33/0x70
+[   45.273668]  ? handle_edge_irq+0x86/0x220
+[   45.273668]  ? __common_interrupt+0x37/0xa0
+[   45.273668]  ? common_interrupt+0x79/0xa0
+[   45.273668]  </IRQ>
+[   45.273668]  <TASK>
+[   45.273668]  ? asm_common_interrupt+0x26/0x40
+[   45.273668]  ? default_idle+0xf/0x20
+[   45.273668]  default_idle_call+0x2c/0xd0
+[   45.273668]  do_idle+0x1d9/0x220
+[   45.273668]  cpu_startup_entry+0x25/0x30
+[   45.273668]  rest_init+0xc0/0xc0
+[   45.273668]  arch_call_rest_init+0x9/0x30
+[   45.273668]  start_kernel+0x414/0x670
+[   45.273668]  x86_64_start_reservations+0x18/0x30
+[   45.273668]  x86_64_start_kernel+0xc5/0xd0
+[   45.273668]  secondary_startup_64_no_verify+0x178/0x17b
+[   45.273668]  </TASK>
+ls[   46.126675] [VBLK] queue_rq req=00000000d7df72af sector=2072 type=0
+[   46.136306] [VBLK] queue_rq req=0000000040174ae2 sector=2120 type=0
+[   46.146331] [VPCI] notify vq=0
+[   46.157963] [VPCI] interrupt irq=9 isr=0x01
+[   46.157963] [VBLK] virtblk_done vq=0
+[   46.157963] [VBLK] request_done req=00000000d7df72af status=0
+[   46.157963] [VBLK] request_done req=0000000040174ae2 status=0
+ 
+[90m[[0m2026-03-07T19:01:55Z [32mINFO [0m vmm::os::linux[90m][0m Received signal 2, requesting VCPU stop...
+[90m[[0m2026-03-07T19:01:55Z [32mINFO [0m vmm::os::linux[90m][0m VCPU Pausing for Debug Dump
+[90m[[0m2026-03-07T19:01:55Z [32mINFO [0m vmm::os::linux[90m][0m VCPU Paused (or timeout), dumping state...
++ VCPU id=0
+| -> RAX=ffff888007a28000
+| -> RCX=4000000000000000
+| -> RDX=1
+| -> RBX=0
+| -> RSP=ffffffff82a03e58
+| -> RBP=ffffffff82a0c900
+| -> RSI=ffffffff826f88e6
+| -> RDI=54
+| -> RIP=ffffffff82000350
+| -> RFLAGS=6
+| -> ES: sel=0x0 base=0, limit=0, attrib=c000 [type=0,l=0,def=0]
+| -> CS: sel=0x10 base=0, limit=fffff, attrib=a29b [type=11,l=1,def=0]
+| -> SS: sel=0x18 base=0, limit=ffffffff, attrib=cc93 [type=3,l=0,def=1]
+| -> DS: sel=0x0 base=0, limit=0, attrib=c000 [type=0,l=0,def=0]
+| -> FS: sel=0x0 base=0, limit=0, attrib=c000 [type=0,l=0,def=0]
+| -> GS: sel=0x0 base=ffff888007a00000, limit=0, attrib=c000 [type=0,l=0,def=0]
+| -> GDT: sel=0x0 base=fffffe0000001000, limit=7f, attrib=0 [type=0,l=0,def=0]
+| -> IDT: sel=0x0 base=fffffe0000000000, limit=fff, attrib=0 [type=0,l=0,def=0]
+| -> LDT: sel=0x0 base=0, limit=0, attrib=0 [type=0,l=0,def=0]
+| -> TR: sel=0x40 base=fffffe0000003000, limit=4087, attrib=89 [type=9,l=0,def=0]
+| -> MSR_EFER=d01
+| -> CR0=80050033
+| -> CR3=4b18000
+| -> CR4=3406b0
+| -> CR8=0
+VMM EXITED CODE 0
+

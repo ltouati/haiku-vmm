@@ -1,0 +1,1388 @@
+Checking Docker image...
+Copying libnvmm.so to docker context...
+Docker image 'haiku-rust-builder' found.
+Compiling vmm-cli for Haiku (Docker)...
+warning: profiles for the non root package will be ignored, specify profiles at the workspace root:
+package:   /src/linux-loader/Cargo.toml
+workspace: /src/Cargo.toml
+    Updating crates.io index
+    Updating git repository `https://github.com/rust-vmm/vm-virtio`
+    Updating git submodule `https://github.com/rust-vmm/rust-vmm-ci.git`
+ Downloading crates ...
+  Downloaded anstream v0.6.21
+  Downloaded errno v0.3.14
+  Downloaded clap_lex v0.7.6
+  Downloaded colorchoice v1.0.4
+  Downloaded anstyle-query v1.1.5
+  Downloaded cfg-if v1.0.4
+  Downloaded byte-unit v4.0.19
+  Downloaded env_filter v0.1.4
+  Downloaded anstyle v1.0.13
+  Downloaded bitflags v1.3.2
+  Downloaded autocfg v1.5.0
+  Downloaded anstyle-parse v0.2.7
+  Downloaded find-msvc-tools v0.1.6
+  Downloaded env_logger v0.11.8
+  Downloaded utf8parse v0.2.2
+  Downloaded pin-utils v0.1.0
+  Downloaded futures-sink v0.3.31
+  Downloaded strsim v0.11.1
+  Downloaded futures-macro v0.3.31
+  Downloaded lazy_static v1.5.0
+  Downloaded iana-time-zone-haiku v0.1.2
+  Downloaded futures-task v0.3.31
+  Downloaded clap v4.5.54
+  Downloaded managed v0.8.0
+  Downloaded is_terminal_polyfill v1.70.2
+  Downloaded anyhow v1.0.100
+  Downloaded futures-io v0.3.31
+  Downloaded bitflags v2.10.0
+  Downloaded clap_derive v4.5.49
+  Downloaded utf8-width v0.1.8
+  Downloaded byteorder v1.5.0
+  Downloaded futures-core v0.3.31
+  Downloaded rand_chacha v0.9.0
+  Downloaded shlex v1.3.0
+  Downloaded thiserror-impl v2.0.17
+  Downloaded thiserror v2.0.17
+  Downloaded pin-project-lite v0.2.16
+  Downloaded vm-superio v0.8.1
+  Downloaded ppv-lite86 v0.2.21
+  Downloaded vm-memory v0.17.2
+  Downloaded unicode-ident v1.0.22
+  Downloaded vm-device v0.1.0
+  Downloaded zerocopy-derive v0.7.35
+  Downloaded slab v0.4.11
+  Downloaded cc v1.2.51
+  Downloaded quote v1.0.43
+  Downloaded heck v0.5.0
+  Downloaded futures-executor v0.3.31
+  Downloaded iana-time-zone v0.1.64
+  Downloaded gdbstub_arch v0.3.2
+  Downloaded rand_core v0.9.3
+  Downloaded paste v1.0.15
+  Downloaded signal-hook-registry v1.4.8
+  Downloaded num-traits v0.2.19
+  Downloaded serde_core v1.0.228
+  Downloaded log v0.4.29
+  Downloaded vmm-sys-util v0.15.0
+  Downloaded serde_derive v1.0.228
+  Downloaded proc-macro2 v1.0.105
+  Downloaded futures-channel v0.3.31
+  Downloaded signal-hook v0.4.1
+  Downloaded signal-hook v0.3.18
+  Downloaded getrandom v0.3.4
+  Downloaded futures v0.3.31
+  Downloaded serde v1.0.228
+  Downloaded zerocopy-derive v0.8.31
+  Downloaded aho-corasick v1.1.4
+  Downloaded vm-memory v0.18.0
+  Downloaded rand v0.9.2
+  Downloaded raw-cpuid v11.6.0
+  Downloaded clap_builder v4.5.54
+  Downloaded zerocopy v0.7.35
+  Downloaded regex v1.12.2
+  Downloaded futures-util v0.3.31
+  Downloaded gdbstub v0.7.8
+  Downloaded chrono v0.4.42
+  Downloaded memchr v2.7.6
+  Downloaded zerocopy v0.8.31
+  Downloaded syn v2.0.113
+  Downloaded regex-syntax v0.8.8
+  Downloaded regex-automata v0.4.13
+  Downloaded jiff v0.2.18
+  Downloaded libc v1.0.0-alpha.1
+  Downloaded libc v0.2.179
+  Downloaded iced-x86 v1.21.0
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded foldhash v0.2.0
+  Downloaded adler2 v2.0.1
+  Downloaded rustc-literal-escaper v0.0.7
+  Downloaded rustc-demangle v0.1.27
+  Downloaded addr2line v0.25.1
+  Downloaded miniz_oxide v0.8.9
+  Downloaded getopts v0.2.24
+  Downloaded hashbrown v0.16.1
+  Downloaded object v0.37.3
+  Downloaded gimli v0.32.3
+  Downloaded libc v0.2.178
+warning: value assigned to `injected_any` is never read
+    --> vmm/src/os/linux.rs:2097:37
+     |
+2097 | ...                   injected_any = true;
+     |                       ^^^^^^^^^^^^^^^^^^^
+     |
+     = help: maybe it is overwritten before being read?
+     = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `lapic`
+    --> vmm/src/os/linux.rs:2137:21
+     |
+2137 |                 let lapic = lapic_for_intwindow.clone();
+     |                     ^^^^^ help: if this is intentional, prefix it with an underscore: `_lapic`
+     |
+     = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: direct cast of function item into an integer
+    --> vmm/src/os/linux.rs:2330:43
+     |
+2330 |             sa.sa_sigaction = sigusr1_nop as usize;
+     |                                           ^^^^^^^^
+     |
+     = note: `#[warn(function_casts_as_integer)]` on by default
+help: first cast to a pointer `as *const ()`
+     |
+2330 |             sa.sa_sigaction = sigusr1_nop as *const () as usize;
+     |                                           ++++++++++++
+
+warning: `vmm` (lib) generated 3 warnings (run `cargo fix --lib -p vmm` to apply 2 suggestions)
+   Compiling vmm-cli v0.1.0 (/src/vmm-cli)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 5.62s
+=== Haiku VMM SSH Deploy & Run ===
+Waiting for Haiku SSH (localhost:10022)...
+Connection to localhost (127.0.0.1) 10022 port [tcp/*] succeeded!
+SSH is up! Deploying code...
+==========================================
+DEPLOYING VMM FIXES TO HAIKU...
+==========================================
+Connecting to Haiku (Polling)...
+SSH_READY
+Copying binary from /home/ltouati/projects/haiku/vmm/target/x86_64-unknown-haiku/debug/vmm-cli to Haiku /tmp...
+Syncing kernels directory...
+sending incremental file list
+
+sent 168 bytes  received 12 bytes  360,00 bytes/sec
+total size is 2.199.817.611  speedup is 12.221.208,95
+Running vmm-cli from /tmp...
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm_cli[90m][0m Initialize NVMM...
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m Loading kernel from "kernels/vmlinux-6.6.14"
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m Detected ELF Kernel. Entry: 0x1000000
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m DEBUG: Memory at 0x3231b7d post-load: [e8, de, 27, 34, fe, eb, a7, 66, 66, 2e, 0f, 1f, 84, 00, 00, 00]
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m Loading initrd from "kernels/initrd.img"
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m Final cmdline: console=ttyS0 earlyprintk=serial i8042.nopnp i8042.noaux reboot=k panic=1 pci=conf1 root=/dev/vda rw acpi=off no_timer_check lpj=1000000 tsc=reliable tsc_early_khz=3000000 ignore_loglevel mitigations=off rcu_nocbs=0-63 rcupdate.rcu_cpu_stall_timeout=60 initcall_debug virtio_blk.dyndbg=+p keep_bootcon clocksource=jiffies
+SIGHUP handler registered. PID: 402
+VMM-CLI: Calling guest.run()...
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m Starting VCPU...
+VMM: Configuring KVM CPUID Leaf 0x40000001 with EAX=0x1000009
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m Initializing VirtIO Block (PCI Legacy) with kernels/ubuntu-jammy.ext4
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m on_pre_run called 0 times
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [1m[31mERROR[0m vmm::os::linux[90m][0m PIT fired #0: IF=false, IOAPIC Pin2=vec=0 mask=true trigger=edge remote_irr=false pending_edge=true level=false, PIC peek=Some(32), PIC=irr=0x01 imr=0x00 isr=0x00 base=0x20 elcr=0x00
+[90m[[0m2026-02-15T08:33:35Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: Requesting INT_READY window (IF=false, PIC=Some(32), TimerExpired=false, IOAPICPending=false)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [1m[31mERROR[0m vmm::os::linux[90m][0m PIT fired #1: IF=false, IOAPIC Pin2=vec=0 mask=true trigger=edge remote_irr=false pending_edge=true level=false, PIC peek=Some(32), PIC=irr=0x01 imr=0x00 isr=0x00 base=0x20 elcr=0x00
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[    0[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+.000000] Linux version 6.6.14 [90m[[0m2026-02-15T08:33:35Z [1m[31mERROR[0m vmm::os::linux[90m][0m PIT fired #2: IF=false, IOAPIC Pin2=vec=0 mask=true trigger=edge remote_irr=false pending_edge=true level=false, PIC peek=Some(32), PIC=irr=0x01 imr=0x00 isr=0x00 base=0x20 elcr=0x00
+(ltouati@ltouati-B650E-AORUS-ELITE-X-AX-ICE) (gcc (Ubuntu 13.3.0-6ubuntu2~24.04) 13.3.0, GNU ld (GNU Binutils for Ubuntu) 2.42) #57 SMP PREEMPT_DYNAMIC Sat Feb 14 18:08:20 CET 2026
+[    0.000000] Command line: console=ttyS0 earlyprintk=serial i8042.nopnp i8042.noaux reboot=k panic=1 pci=conf1 root=/dev/vda rw acpi=off no_timer_check lpj=1000000 tsc=reliable tsc_early_khz=3000000 ignore_loglevel miti[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+gations=off rcu_nocb[90m[[0m2026-02-15T08:33:35Z [1m[31mERROR[0m vmm::os::linux[90m][0m PIT fired #3: IF=false, IOAPIC Pin2=vec=0 mask=true trigger=edge remote_irr=false pending_edge=true level=false, PIC peek=Some(32), PIC=irr=0x01 imr=0x00 isr=0x00 base=0x20 elcr=0x00
+s=0-63 rcupdate.rcu_cpu_stall_timeout=60 initcall_debug virtio_blk.dyndbg=+p keep_bootcon clocksource=jiffies
+[    0.000000] BIOS-provided physical RAM map:
+[  [90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+  0.000000] BIOS-e820: [mem 0x0000000000000000-0x000000000009fbff] usable
+[    0.000000] BIOS-e820: [mem 0x00000000000e0000-0x00000000000fffff] reserved
+[    0.000000] BIOS-e820: [mem 0x0000000000100000-0x0000000007ffffff] usable
+[    0.000000] printk: bootconsole [earlyser0] e[90m[[0m2026-02-15T08:33:35Z [1m[31mERROR[0m vmm::os::linux[90m][0m PIT fired #4: IF=false, IOAPIC Pin2=vec=0 mask=true trigger=edge remote_irr=false pending_edge=true level=false, PIC peek=Some(32), PIC=irr=0x01 imr=0x00 isr=0x00 base=0x20 elcr=0x00
+nabled
+[    0.000000] printk: debug: ignoring loglevel setting.
+[    0.000000] printk: debug: skip boot console de-registration.
+[    0.000000] NX (Execute Disable) protection: active
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[    0.000000] APIC: Static calls initialized
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[    0.000000] DMI not present or invalid.
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::devices::pit[90m][0m PIT Write Port 0x61 Val 0x11
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::devices::pit[90m][0m PIT Write Port 0x43 Val 0xb0
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::devices::pit[90m][0m PIT Write Port 0x42 Val 0xff
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::devices::pit[90m][0m PIT Write Port 0x42 Val 0xff
+[    0.000000] tsc: Fast TSC calibration failed
+[    0.000000] tsc: Detected 3000.000 MHz processor
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[    0.002877] e820: upd[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+a[90m[[0m2026-02-15T08:33:35Z [1m[31mERROR[0m vmm::os::linux[90m][0m PIT fired #5: IF=false, IOAPIC Pin2=vec=0 mask=true trigger=edge remote_irr=false pending_edge=true level=false, PIC peek=Some(32), PIC=irr=0x01 imr=0x00 isr=0x00 base=0x20 elcr=0x00
+te [mem 0x00000000-0x00000fff] usable ==> reserved
+[    0.016179] e820: remove [mem 0x000a0000-0x000fffff] usable
+[    0.027457] last_pfn = 0x8000 max_arch_pf[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+n = 0x400000000
+[    0.037879] MTRRs disabled (not available)
+[    0.045815] x86/PAT: Configuration [0-7]: WB  WC  UC- UC  WB  WP  UC- WT  
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[    0.061467] found SMP MP-table at [mem 0x0009fc00-0x0009fc0f]
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[    0.074871] Using GB pages for direct mapping
+[    0.082885][90m[[0m2026-02-15T08:33:35Z [1m[31mERROR[0m vmm::os::linux[90m][0m PIT fired #6: IF=false, IOAPIC Pin2=vec=0 mask=true trigger=edge remote_irr=false pending_edge=true level=false, PIC peek=Some(32), PIC=irr=0x01 imr=0x00 isr=0x00 base=0x20 elcr=0x00
+ RAMDISK: [mem 0x04000000-0x04189fff[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+]
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::devices::virtio::virtio_pci[90m][0m VirtIO PCI Config READ: offset=0x0 val=0x10021af4 (DevType=2)
+[90m[[0m2026-02-15T08:33:35Z [1m[31mERROR[0m vmm::devices::pci[90m][0m PCI Config READ: Bus=0 Dev=4 Off=0x0 Val=0x10021af4
+[    0.100808] No NUMA configuration found
+[    0.108400] Faking a node at [mem 0x0000000000000000-0x0000000007ffffff]
+[    0.121260] NODE_DATA(0) allocated [mem 0x07ffc000-0x07ffffff]
+[    0.133091] Zone ranges:
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[    0.138755]   DMA      [mem 0x0000000000001000-0x0000000000ffffff]
+[    0.150445]   DMA32    [mem 0x0000000001000000-0x0000000007ffffff]
+[    0.162305]  [90m[[0m2026-02-15T08:33:35Z [1m[31mERROR[0m vmm::os::linux[90m][0m PIT fired #7: IF=false, IOAPIC Pin2=vec=0 mask=true trigger=edge remote_irr=false pending_edge=true level=false, PIC peek=Some(32), PIC=irr=0x01 imr=0x00 isr=0x00 base=0x20 elcr=0x00
+ Normal   empty
+[    0.167358] Movable zone start for each node
+[    0.175415] Early memory node ranges
+[    0.182989]   node   0: [mem 0x0000000000001000-0x000000000009efff]
+[    0.196308]   node   0: [mem 0x0000000000100000-0x0000000007ffffff]
+[    0.207959] Initmem setup node 0 [mem 0[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+x0000000000001000-0x0000000007ffffff]
+[    0.221402] On node 0, zone DMA: 1 pages in unavailable ranges
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [1m[31mERROR[0m vmm::os::linux[90m][0m PIT fired #8: IF=false, IOAPIC Pin2=vec=0 mask=true trigger=edge remote_irr=false pending_edge=true level=false, PIC peek=Some(32), PIC=irr=0x01 imr=0x00 isr=0x00 base=0x20 elcr=0x00
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::devices::virtio::virtio_pci[90m][0m VirtIO PCI Config READ: offset=0x8 val=0x1800000 (DevType=2)
+[90m[[0m2026-02-15T08:33:35Z [1m[31mERROR[0m vmm::devices::pci[90m][0m PCI Config READ: Bus=0 Dev=4 Off=0x8 Val=0x1800000
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::devices::virtio::virtio_pci[90m][0m VirtIO PCI Config READ: offset=0x0 val=0x10021af4 (DevType=2)
+[90m[[0m2026-02-15T08:33:35Z [1m[31mERROR[0m vmm::devices::pci[90m][0m PCI Config READ: Bus=0 Dev=4 Off=0x0 Val=0x10021af4
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::devices::virtio::virtio_pci[90m][0m VirtIO PCI Config READ: offset=0x0 val=0x10021af4 (DevType=2)
+[90m[[0m2026-02-15T08:33:35Z [1m[31mERROR[0m vmm::devices::pci[90m][0m PCI Config READ: Bus=0 Dev=4 Off=0x0 Val=0x10021af4
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::devices::virtio::virtio_pci[90m][0m VirtIO PCI Config READ: offset=0xc val=0x4008 (DevType=2)
+[90m[[0m2026-02-15T08:33:35Z [1m[31mERROR[0m vmm::devices::pci[90m][0m PCI Config READ: Bus=0 Dev=4 Off=0xc Val=0x4008
+[    0.224365] On node 0, zone DMA: 97 pages in unavailable ranges
+[    0.276839] Intel MultiProcessor Specification v1.4
+[    0.299651] MPTABLE: OEM ID: HAIKU   
+[    0.306262] MPTABLE: Product ID: VMM         
+[    0.315388] MPTABLE: APIC at: 0xFEE[90m[[0m2026-02-15T08:33:35Z [1m[31mERROR[0m vmm::os::linux[90m][0m PIT fired #9: IF=false, IOAPIC Pin2=vec=0 mask=true trigger=edge remote_irr=false pending_edge=true level=false, PIC peek=Some(32), PIC=irr=0x01 imr=0x00 isr=0x00 base=0x20 elcr=0x00
+00000
+[    0.328629] Processor #0 (Bootup-CPU)
+[    0.337741] IOAPIC[0]: apic_id 2, version 32, address 0xfec00000, GSI 0-23
+[    0.351121] Processors: 1
+[    0.356783] smpboot: Allowing 1 CPUs, 0 hotplug CPUs
+[    0.366218] PM: hibernation: Registered nosave memory: [mem 0x00000000-0x00000fff]
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[    0.381732] PM: hibernation: Registered nosave memory: [mem 0x0009f000-0x000dffff]
+[    0.397596] PM: hibernation: Registered nosave memory: [mem 0x000e0000-0x000fffff]
+[    0.413357] [mem 0x08000000-0xffffffff] available for PCI devices
+[    0.425509] clocksource: refined-jiffies: mask: 0xffffffff max_cycles: 0xffffffff, max_idle_ns: 1910969940391419 ns
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[    0.484529] setup_percpu: NR_CPUS:64 nr_cpumask_bits:1 nr_cpu_ids:1 nr_node_ids:1
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[    0.536915] percpu: Embedded 54 pages/cpu s182696 r8192 d30296 u2097152
+[    0.551135] pcpu-alloc: s182696 r8192 d30296 u2097152 alloc=1*2097152
+[    0.564041] pcpu-alloc: [0] 0 
+[    0.570648] Kernel command line: console=ttyS0 earlyprintk=serial i8042.nopnp i8042.noaux reboot=k panic=1 pci=conf1 root=/dev/vda rw acpi=off no_timer_check lpj=1000000 tsc=reliable tsc_early_khz=3000000 ignore_lo[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+glevel[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:35Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+ mitigations=off rcu_nocbs=0-63 rcupdate.rcu_cpu_stall_timeout=60 initcall_debug virtio_blk.dyndbg=+p keep_bootcon clocksource=jiffies
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[    0.644253] Unknown kernel command line parameters "rcu_nocbs=0-63", will be passed to user space.
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[    0.665505] Dentry cache hash table entries:[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+ 16384 (order: 5, 131072 bytes, linear)
+[    0.684165] Inode-cache hash table entries: 8192 (order: 4, 65536 bytes, linear)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[    0.698317] Fallback order for Node 0: 0 
+[    0.699561] [90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+Built 1 zonelists, mobility grouping on.  Total pages: 32000
+[    0.723405] Policy zone: DMA32
+[    0.728692] mem auto-init: stack:all(zero), heap alloc:off, heap free:off
+[    0.747654] Memory: 86720K/130680K available (18432K kernel code, 2750K rwdata, 6576K rodata, 2644K init, 1496K bss, 43704K reserved, 0K cma-reserved)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[    0.777373] SLUB: HWalign=64, Order=0-3, MinObjects=0, CPUs=1, Nodes=1
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+Poking KASLR using RDTSC...
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[    0.803437] Dynamic Preempt: voluntary
+[    0.810809] rcu: Preemptible hierarchical RCU implementation.
+[    0.823346] rcu: [90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+	RCU event tracing is enabled.
+[    0.834004] rcu: 	RCU restricting CPUs from NR_CPUS=64 to nr_cpu_ids=1.
+[    0.848223] 	RCU CPU stall warnings timeout set to 60 (rcu_cpu_stall_timeout).
+[    0.863610] 	Trampoline variant of Tasks RCU enabled.
+[    0.873215] rcu: RCU calculated value of scheduler-enlistment delay is 100 jiffies.
+[    0.889413] rcu: Adjusting geometry for rcu_fanout_leaf=16, nr_cpu_ids=1
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[    0.926047] NR_IRQS: 4352, nr_irqs: 256, preallocated irqs: 16
+PIC Primary Base update: 0x30 (Raw val: 0x30)
+PIC Secondary Base update: 0x38 (Raw val: 0x38)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[    0.940455] rcu: srcu_init: Setting srcu_struct sizes based on contention.
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: INT_READY exit - draining pending interrupts
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: INT_READY - no pending vectors found
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[    0.960254] calling  con_init+0x0/0x250 @ 0
+[    0.969978] Console: colour dummy device 80x25
+[    0.979415] initcall con_init+0x0/0x250 [90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+returned 0 after 0 usecs
+[    0.991064] calling  hvc_console_init+0x0/0x20 @ 0
+[    1.000990] initcall hvc_console_init+0x0/0x20 returned 0 after 0 usecs
+[    1.013952] calling  univ8250_console_init+0x0/0x30 @ 0
+[    1.025348] printk: console [ttyS0] enabled
+[    1.025348] printk: console [ttyS0] enabled
+[    1.042352] initcall univ8250_console_init+0x0/0x30 returned 0 after 0 usecs
+[    1.042352] initcall univ8250_console_init[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
++0x0/0x30 returned 0 after 0 usecs
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::devices::pit[90m][0m PIT Write Port 0x43 Val 0x34
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::devices::pit[90m][0m PIT Write Port 0x40 Val 0xa9
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::devices::pit[90m][0m PIT Write Port 0x40 Val 0x4
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: Requesting INT_READY window (IF=false, PIC=Some(48), TimerExpired=false, IOAPICPending=false)
+[    1.070195] APIC: Switch to symmetric I/O mode setup
+[    1.070195] APIC: Switch to symmetric I/O mode setup
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: PIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::devices::ioapic[90m][0m IOAPIC: Guest wrote Redirection Entry for Pin 0. Vector: 0, Mask: true, Trigger: 0, Polarity: 0, DestMode: 0, DeliveryMode: 0
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::devices::ioapic[90m][0m IOAPIC: Guest wrote Redirection Entry for Pin 1. Vector: 0, Mask: true, Trigger: 0, Polarity: 0, DestMode: 0, DeliveryMode: 0
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::devices::ioapic[90m][0m IOAPIC: Guest wrote Redirection Entry for Pin 2. Vector: 0, Mask: true, Trigger: 0, Polarity: 0, DestMode: 0, DeliveryMode: 0
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::devices::ioapic[90m][0m IOAPIC: Guest wrote Redirection Entry for Pin 3. Vector: 0, Mask: true, Trigger: 0, Polarity: 0, DestMode: 0, DeliveryMode: 0
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::devices::ioapic[90m][0m IOAPIC: Guest wrote Redirection Entry for Pin 4. Vector: 0, Mask: true, Trigger: 0, Polarity: 0, DestMode: 0, DeliveryMode: 0
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::devices::ioapic[90m][0m IOAPIC: Guest wrote Redirection Entry for Pin 5. Vector: 0, Mask: true, Trigger: 0, Polarity: 0, DestMode: 0, DeliveryMode: 0
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::devices::ioapic[90m][0m IOAPIC: Guest wrote Redirection Entry for Pin 6. Vector: 0, Mask: true, Trigger: 0, Polarity: 0, DestMode: 0, DeliveryMode: 0
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::devices::ioapic[90m][0m IOAPIC: Guest wrote Redirection Entry for Pin 7. Vector: 0, Mask: true, Trigger: 0, Polarity: 0, DestMode: 0, DeliveryMode: 0
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::devices::ioapic[90m][0m IOAPIC: Guest wrote Redirection Entry for Pin 8. Vector: 0, Mask: true, Trigger: 0, Polarity: 0, DestMode: 0, DeliveryMode: 0
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::devices::ioapic[90m][0m IOAPIC: Guest wrote Redirection Entry for Pin 9. Vector: 0, Mask: true, Trigger: 0, Polarity: 0, DestMode: 0, DeliveryMode: 0
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::devices::ioapic[90m][0m IOAPIC: Guest wrote Redirection Entry for Pin 10. Vector: 0, Mask: true, Trigger: 0, Polarity: 0, DestMode: 0, DeliveryMode: 0
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::devices::ioapic[90m][0m IOAPIC: Guest wrote Redirection Entry for Pin 11. Vector: 0, Mask: true, Trigger: 0, Polarity: 0, DestMode: 0, DeliveryMode: 0
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::devices::ioapic[90m][0m IOAPIC: Guest wrote Redirection Entry for Pin 12. Vector: 0, Mask: true, Trigger: 0, Polarity: 0, DestMode: 0, DeliveryMode: 0
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::devices::ioapic[90m][0m IOAPIC: Guest wrote Redirection Entry for Pin 13. Vector: 0, Mask: true, Trigger: 0, Polarity: 0, DestMode: 0, DeliveryMode: 0
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::devices::ioapic[90m][0m IOAPIC: Guest wrote Redirection Entry for Pin 14. Vector: 0, Mask: true, Trigger: 0, Polarity: 0, DestMode: 0, DeliveryMode: 0
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::devices::ioapic[90m][0m IOAPIC: Guest wrote Redirection Entry for Pin 15. Vector: 0, Mask: true, Trigger: 0, Polarity: 0, DestMode: 0, DeliveryMode: 0
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::devices::ioapic[90m][0m IOAPIC: Guest wrote Redirection Entry for Pin 16. Vector: 0, Mask: true, Trigger: 0, Polarity: 0, DestMode: 0, DeliveryMode: 0
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::devices::ioapic[90m][0m IOAPIC: Guest wrote Redirection Entry for Pin 17. Vector: 0, Mask: true, Trigger: 0, Polarity: 0, DestMode: 0, DeliveryMode: 0
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::devices::ioapic[90m][0m IOAPIC: Guest wrote Redirection Entry for Pin 18. Vector: 0, Mask: true, Trigger: 0, Polarity: 0, DestMode: 0, DeliveryMode: 0
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::devices::ioapic[90m][0m IOAPIC: Guest wrote Redirection Entry for Pin 19. Vector: 0, Mask: true, Trigger: 0, Polarity: 0, DestMode: 0, DeliveryMode: 0
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::devices::ioapic[90m][0m IOAPIC: Guest wrote Redirection Entry for Pin 20. Vector: 0, Mask: true, Trigger: 0, Polarity: 0, DestMode: 0, DeliveryMode: 0
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::devices::ioapic[90m][0m IOAPIC: Guest wrote Redirection Entry for Pin 21. Vector: 0, Mask: true, Trigger: 0, Polarity: 0, DestMode: 0, DeliveryMode: 0
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::devices::ioapic[90m][0m IOAPIC: Guest wrote Redirection Entry for Pin 22. Vector: 0, Mask: true, Trigger: 0, Polarity: 0, DestMode: 0, DeliveryMode: 0
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::devices::ioapic[90m][0m IOAPIC: Guest wrote Redirection Entry for Pin 23. Vector: 0, Mask: true, Trigger: 0, Polarity: 0, DestMode: 0, DeliveryMode: 0
+PIC Primary Base update: 0x30 (Raw val: 0x30)
+PIC Secondary Base update: 0x38 (Raw val: 0x38)
+[    1.161875] ..TIMER: vector=0x30 apic1=0 pin1=2 apic2=-1 pin2=-1
+[    1.161875] ..TIMER: vector=0x30 apic1=0 pin1=2 apic2=-1 pi[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m PIT fired #100: IF=false, IOAPIC Pin2=vec=0 mask=true trigger=edge remote_irr=false pending_edge=true level=false, PIC peek=None, PIC=irr=0x01 imr=0xfb isr=0x00 base=0x30 elcr=0x00
+n2=-1
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::devices::ioapic[90m][0m IOAPIC: Guest wrote Redirection Entry for Pin 2. Vector: 0, Mask: true, Trigger: 0, Polarity: 0, DestMode: 0, DeliveryMode: 0
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::devices::ioapic[90m][0m IOAPIC: Guest wrote Redirection Entry for Pin 2. Vector: 48, Mask: false, Trigger: 0, Polarity: 0, DestMode: 1, DeliveryMode: 0
+[    1.190121] clocksource: tsc-early: mask: 0xffffffffffffffff max_cycles: 0x2b3e459bf4c, max_idle_ns: 440795289890 ns
+[    1.190121] clocksource: tsc-early: mask: 0xffff[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+ffffffffffff max_cycles: 0x2b3e459bf4c, max_idle_ns: 440795289890 ns
+[    1.234045] Calibrating delay loop (skipped) preset value.. 2000.00 BogoMIPS (lpj=1000000)
+[    1.234045] Calibrating delay loop (skipped) preset value.. 2000.00 BogoMIPS (lpj=1000000)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[    1.235035] Last level iTLB entries: 4KB 512, 2MB 255, 4MB 127
+[    1.235035] Last level iTLB entries: 4KB 512, 2MB 255, 4MB 127
+[    1.235035] Last level dTLB entries: 4KB 512, 2MB 255, 4MB 127, 1GB 0
+[    1.235035] Last level dTLB entries: 4KB[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m PIT fired #200: IF=false, IOAPIC Pin2=vec=48 mask=false trigger=edge remote_irr=false pending_edge=true level=false, PIC peek=None, PIC=irr=0x01 imr=0xfb isr=0x00 base=0x30 elcr=0x00
+ 512, 2MB 255, 4MB 127, 1GB 0
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[    1.235035] Spectre V2 : User space: Vulnerable
+[    1.235035] Spectre V2 : User space: Vulnerable
+[    1.235035] Speculative Store Bypass: Vulnerable
+[    1.235035] Speculative Store Bypass: Vulnerable
+[    1.235035] x86/fpu: x87 FPU will use FXSAVE
+[    1.235035] x86/fpu: x87 FPU will use FXSAVE
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m PIT fired #300: IF=true, IOAPIC Pin2=vec=48 mask=false trigger=edge remote_irr=false pending_edge=true level=false, PIC peek=None, PIC=irr=0x01 imr=0xfb isr=0x00 base=0x30 elcr=0x00
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[    1.235[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+035] Freeing SMP alternatives memory: 48K
+[    1.235035] Freeing SMP alternatives memory: 48K
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[    1.235035] pid_max: default: 32768 minimum: 301
+[    1.235035] pid_max: default: 32768 minimum: 301
+[    1.235035] LSM: initializing lsm=capability,selinux,integrity
+[    1.235035] LSM: initializing lsm=capability,selinux,integrity
+[    1.235035] SELinux:  Initializing.
+[    1.235035] SELinux:  Initializing.
+[    1.235035] Mount-cache hash table entries: 512 (order: 0, 4096 bytes, linear)
+[    1.235035] Mount-cache hash table entries: 512 (order: 0, 4096 bytes, linear)
+[    1.235035] Mountpoint-cache hash table entries: 512 (order: 0, 4096 bytes, linear)
+[    1.2350[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+35] Mountpoint-cache hash table entries[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m PIT fired #400: IF=false, IOAPIC Pin2=vec=48 mask=false trigger=edge remote_irr=false pending_edge=true level=false, PIC peek=None, PIC=irr=0x01 imr=0xfb isr=0x00 base=0x30 elcr=0x00
+: 512 (order: 0, 4096 bytes, linear)
+[    1.235035] VMM-TRACE: mnt_init: starting kernfs_init
+[    1.235035] VMM-TRACE: mnt_init: starting kernfs_init
+[    1.235035] VMM-TRACE: mnt_init: starting sysfs_init
+[    1.235035] VMM-TRACE: mnt_init: starting sysfs_init
+[    1.235035] VMM-TRACE: mnt_init: starting kobject_create_and_add fs
+[    1.235035] VMM-TRACE: mnt_init: starting kobject_create_and_add fs
+[    1.235035] VMM-TRACE: mnt_init: starting shmem_init
+[    1.235035] VMM-TRACE: mnt_init: starting shmem_init
+[    1.235035] VMM-TRACE: mnt_init: starting init_rootfs
+[    1.235035] VMM-TRACE: mnt_init: starting init_rootfs
+[    1.235035] VMM-TRACE: mnt_init: starting init_mount_tree
+[    1.235035] VMM-TRACE: mnt_init: starting init_mount_tree
+[    1[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m PIT fired #500: IF=false, IOAPIC Pin2=vec=48 mask=false trigger=edge remote_irr=false pending_edge=true level=false, PIC peek=None, PIC=irr=0x01 imr=0xfb isr=0x00 base=0x30 elcr=0x00
+.235035] VMM-TRACE: mnt_init: done
+[    1.2350[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+35] VMM-TRACE: mnt_init: done
+[    1.235035] VMM-TRACE: vfs_caches_init: mnt_init done, starting bdev_cache_[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+init
+[    1.235035] VMM-TRACE: vfs_caches_init: mnt_init done, starting bdev_cache_init
+[    1.235035] VMM-TRACE: vfs_caches_init: bdev_cache_init done, starting chrdev_init
+[    1.235035] VMM-TRACE: vfs_caches_init: bdev_cache_init done, starting chrdev_init
+[    1.235035] VMM-TRACE: vfs_caches_init: chrde[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+v_init done
+[    1.235035] VMM-TRACE: vfs_caches_init: chr[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:36Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+dev_init done
+[    1.235035] VMM-TRACE: start_kernel: vfs_caches_init done, starting pagecache_init
+[    1.235035] VMM-TRACE: start_kernel: vfs_caches_init done, starting pagecache_init
+[    1.235035] V[90m[[0m2026-02-15T08:33:36Z [1m[31mERROR[0m vmm::os::linux[90m][0m PIT fired #600: IF=false, IOAPIC Pin2=vec=48 mask=false trigger=edge remote_irr=false pending_edge=true level=false, PIC peek=None, PIC=irr=0x01 imr=0xfb isr=0x00 base=0x30 elcr=0x00
+MM-TRACE: start_kernel: pagecache_init done, starting signals_init
+[    1.235035] VMM-TRACE: start_kernel: pagecache_init done, starting signals_init
+[    1.235035] VMM-TRACE: start_kernel: signals_init done, starting seq_file_init
+[    1.235035] VMM-TRACE: start_kernel: signals_init done, starting seq_file_init
+[    1.235035] VMM-TRACE: start_kernel: seq_file_init done, starting proc_root_init
+[    1.235035] VMM-TRACE: start_kernel: seq_file_init done, starting proc_root_init
+[   [90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+ 1.235035] VMM-TRACE: start_kernel: proc_root_init done, starting nsfs_init
+[    1.235035] VMM-TRACE: start_kernel: proc_root_init done, starting nsfs_init
+[    1.235035] VMM-TRACE: start_kernel: nsfs_init done, starting cpuset_init
+[    1.235035] VMM-TRACE:[90m[[0m2026-02-15T08:33:37Z [1m[31mERROR[0m vmm::os::linux[90m][0m PIT fired #700: IF=false, IOAPIC Pin2=vec=48 mask=false trigger=edge remote_irr=false pending_edge=true level=false, PIC peek=None, PIC=irr=0x01 imr=0xfb isr=0x00 base=0x30 elcr=0x00
+ start_kernel: nsfs_init done, starting cpuset_init
+[ [90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+   1.235035] VMM-TRACE: start_kernel: cpuset_init done, starting cgroup_init
+[    1.235035] VMM-TRACE: start_kernel: cpuset_init done, starting cgroup_init
+[    1.235035] VMM-TRACE: start_kernel: cgroup_init done, starting taskstats_init_early
+[    1.235035] VMM-TRACE: start_kernel: cgroup_init done, starting taskstats_init_early
+[    1.235035] VMM-TRACE:[90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+ start_kernel: taskstats_init_early done, starting delayacct_init
+[    1.235035] VMM-TRACE: start_kernel: taskstats_init_early done, starting delayacct_init
+[    1.235035] VMM-TRACE: start_kernel: delayacct_init done, starting acpi_subsystem_init
+[    1.235035] VMM-TRACE: start_kernel: delayacct_init done, starting acpi_subsystem_init
+[    1.235035] VMM-T[90m[[0m2026-02-15T08:33:37Z [1m[31mERROR[0m vmm::os::linux[90m][0m PIT fired #800: IF=false, IOAPIC Pin2=vec=48 mask=false trigger=edge remote_irr=false pending_edge=true level=false, PIC peek=None, PIC=irr=0x01 imr=0xfb isr=0x00 base=0x30 elcr=0x00
+RACE: start_kernel: acpi_subsystem_init done
+[    1.235035] VMM-TRACE: start_kernel: acpi_subsystem_init done
+[    1.235035] VMM-TRACE: start_kernel: arch_post_acpi_subsys_init (SKIPPED) done, starting kcsan_init
+[    1.235035] VMM-TRACE: start_kernel: arch_post_acpi_subsys_init (SKIPPED) done, starting kcsan_init
+[    1.235035] VMM-TRACE: start_kernel: kcsan_init done, calling arch_call_rest_init
+[    1[90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+.235035] VMM-TRACE: start_kernel: kcsan_init done, calling arch_call_rest_init
+[    1.235035] VMM-TRACE: rest_init: entry
+[    1.235035] VMM-TRACE: rest_init: entry
+[    1.235035] VMM-TRACE: rest_init: rcu_scheduler_starting done
+[    1.235035] VMM-TRACE: rest_init: rcu_scheduler_starting done
+[90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:37Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+IOAPIC: Pending interrupts: [48]
+[90m[[0m2026-02-15T08:33:37Z [1m[31mERROR[0m vmm::os::linux[90m][0m VMM: IOAPIC injected vector 48
+[    1.235035] VMM-TRACE: rest_init: init thread created, pid=1
+[    1.235035] VMM-[90m[[0m2026-02-15T08:33:37Z [1m[31mERROR[0m vmm::os::linux[90m][0m PIT fired #900: IF=false, IOAPIC Pin2=vec=48 mask=false trigger=edge remote_irr=false pending_edge=true level=false, PIC peek=None, PIC=irr=0x01 imr=0xfb isr=0x00 base=0x30 elcr=0x00
+TRACE: rest_init: init thread created, pid=1
+[    1.235035] VMM-TRACE: rest_init: kthreadd created, pid=2
+[    1.235035] VMM-TRACE: rest_init: kthreadd created, pid=2
+[    1.235035] VMM-TRACE: rest_init: complete kthreadd_done
+[    1.235035] VMM-TRACE: rest_init: complete kthreadd_done
+[    1.235035] VMM-TRACE: rest_init: schedule_preempt_disabled
+[    1.235035] VMM-TRACE: rest_init: schedule_preempt_disabled
+[    1.235035] VMM-TRACE: __schedule: entry
+[    1.235035] VMM-TRACE: __schedule: entry
+[    [90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+1.235035] VMM-TRACE: __schedule: picking next task
+[    1.235035] VMM-TRACE: __schedule: picking next task
+[    1.235035] VMM-TRACE: __schedule: picked next task: (____ptrval____)
+[    1.235035] VMM-TRACE: __sche[90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+dule: picked next[90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+ task: (____ptrval____)
+[    1.235035] VMM-TRACE: __schedule[90m[[0m2026-02-15T08:33:37Z [1m[31mERROR[0m vmm::os::linux[90m][0m PIT fired #1000: IF=false, IOAPIC Pin2=vec=48 mask=false trigger=edge remote_irr=false pending_edge=true level=false, PIC peek=None, PIC=irr=0x01 imr=0xfb isr=0x00 base=0x30 elcr=0x00
+: entering context_switch
+[    1.235035] VMM-TRACE: __schedule: entering context_switch
+[    1.235035] VMM-TRACE: contex[90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+t_switch: enter_lazy_tlb
+[    1.235035] VMM-TRACE: context_switch: enter_lazy_tlb
+[    1.235035] VMM-TRACE: c[90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+ontext_switch: calling switch_to
+[    1.235035] VMM-TRACE: context_switch: calling switch_to
+[    1.235035] VMM[90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+-TRACE: Entering __switch_to (prev=(____ptrval____), next=(____ptrval____))
+[    1.235035] VMM-TRACE: Entering __switch_to (prev=(____ptrval____), next=(____ptrval____))
+[    1.235035] VMM-TRACE: __switch_to: calling load_TLS
+[    1.235035] VMM-TRACE: __switch_to: calling load_TLS
+[    1.235035] VMM-TRACE: __switch_to: segments loaded
+[    1.235035] VMM-TRACE: __switch_to: segments loaded
+[    1.235035] VMM-TRACE: __switch_to: fsgsbase loaded
+[ [90m[[0m2026-02-15T08:33:37Z [1m[31mERROR[0m vmm::os::linux[90m][0m PIT fired #1100: IF=false, IOAPIC Pin2=vec=48 mask=false trigger=edge remote_irr=false pending_edge=true level=false, PIC peek=None, PIC=irr=0x01 imr=0xfb isr=0x00 base=0x30 elcr=0x00
+   1.235035] VMM-TRACE: __switch_to: fsgsbase loaded
+[    1.235035] VMM-TRACE: __switch_to: fpu finished
+[    1.235035] VMM-TRACE: __switch_to: fpu finished
+[    1.235035] VMM-TRACE: __switch_to: returning
+[    1.235035] VMM-TRACE: __switch_to: returning
+[    1.235035] VMM-TRACE: schedule_tail: entry
+[    1.235035] VMM-TRACE: schedule_tail: entry
+[    1.235035] VMM-TRACE: finish_task_switch: entry (prev=(____ptrval____))
+[    1.235035] VMM-TRACE: finish_task_switch: entry (prev=(____ptrval____))
+[    1.235035] VMM-TRACE: finish_task_switch: calling finish_lock_switch
+[    1.235035] VMM-TRACE: finish_task_switch: calling finish_lock_switch
+[    1.235035] VMM-TRACE: finish_task_switch: returned from finish_lock_switch
+[    1.235035] VMM-TRACE: finish_task_switch: returned from finish_lock_switch
+[ [90m[[0m2026-02-15T08:33:37Z [1m[31mERROR[0m vmm::os::linux[90m][0m PIT fired #1200: IF=false, IOAPIC Pin2=vec=48 mask=false trigger=edge remote_irr=false pending_edge=true level=false, PIC peek=None, PIC=irr=0x01 imr=0xfb isr=0x00 base=0x30 elcr=0x00
+   1.235035] VMM-TRACE: schedule_tail: finish_task_switch done
+[    1.235035] VMM-TRACE: schedule_tail: finish_task_switch done
+[    1.235035] VMM-TRACE: schedule_tail: preempt_enable done
+[    1.235035] VMM-TRACE: schedule_tail: preempt_enable done
+[    1.235035] VMM-TRACE: r[90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+et_from_fork: schedule_tail returned
+[    1.235035] VMM-TRACE: ret_from_fork: schedule_tail returned
+[    1.235035] VMM-TRACE: ret_from_fork: fn=(____ptrval____) arg=0000000000000000
+[    1.235035] VMM-TRACE: ret_from_fork: fn=(____ptrval____) arg=0000000000000000
+[    1.235035] VMM-TRACE: ret_from_fork: calling fn
+[    1.235035] VMM-TRACE: ret_from_fork: calling fn
+[    1.235035] VMM-TRACE: kernel_init: entry
+[    1.235035] VMM-TRACE: kernel_init: entry
+[    1.235035] VMM-TRACE: kernel_init: calling ker[90m[[0m2026-02-15T08:33:37Z [1m[31mERROR[0m vmm::os::linux[90m][0m PIT fired #1300: IF=false, IOAPIC Pin2=vec=48 mask=false trigger=edge remote_irr=false pending_edge=true level=false, PIC peek=None, PIC=irr=0x01 imr=0xfb isr=0x00 base=0x30 elcr=0x00
+nel_init_freeable
+[    1.235035] VMM-TRACE: kernel_init: calling kernel_init_freeable
+[    1.235035] VMM-TRACE: kernel_init_freeable: [90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+entry
+[    1.235035] VMM-TRACE: kernel_init_freeable: entry
+[    1.235035] VMM-TRACE: kernel_init_freeable: set[90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+_mems[90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+_allowed done
+[    1.235035] VMM-TRACE: kernel_init_freeable: set_mems_allowed done
+[    1.235035] VMM-TRACE: kernel_init_freeable: calling smp_prepare_cpus
+[    1.235035] VMM-TRACE: kernel_init_freeable: calling smp_prepare_cpus
+[    1.235035] VMM-TRACE: native_smp_prepare_cpus: entry
+[    1.235035] VMM-TRACE: native_smp_prepare_cpus: entry
+[    1.235035] VMM-TRACE: smp_prepare_cpus_common: entry
+[    1.235035] VMM-TRACE: smp_prepare_cpus_common: entry
+[    1.235035] VMM-TRACE: smp_prepare_cpus_common: smp_store_boot_cpu_in[90m[[0m2026-02-15T08:33:37Z [1m[31mERROR[0m vmm::os::linux[90m][0m PIT fired #1400: IF=false, IOAPIC Pin2=vec=48 mask=false trigger=edge remote_irr=false pending_edge=true level=false, PIC peek=None, PIC=irr=0x01 imr=0xfb isr=0x00 base=0x30 elcr=0x00
+fo done
+[    1.235035] VMM-TRACE: smp_prepare_cpus_common: smp_store_boot_cpu_info done
+[90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+[    1.235035] VMM-TRACE: native_smp_prepare_cpus: smp_prepare_cpus_common done
+[    1.235035] VMM-TRACE: native_smp_prepare_cpus: smp_prepare_cpus_common done
+[    1.235035] VMM-TRACE: native_smp_prepare_cpus: calling setup_percpu_clockev
+[    1.235035] VMM-TRACE: native_smp_prepare_cpus: calling setup_percpu_clockev
+[    1.235035] VMM-TRACE: setup_boot_APIC_clock: entry
+[    1.235035] VMM-TRACE: setup_boot_APIC_clock: entry
+[    1.235035] VMM-TRACE: calibrate_APIC_clock: entry
+[    1.235035] VMM-TRACE: calibrate_APIC_clock: entry
+[90m[[0m2026-02-15T08:33:37Z [1m[31mERROR[0m vmm::devices::lapic[90m][0m LAPIC Timer Armed: InitCount=268435455, Divide=16, Period=4.29496728s
+[90m[[0m2026-02-15T08:33:37Z [1m[31mERROR[0m vmm::os::linux[90m][0m PIT fired #1500: IF=false, IOAPIC Pin2=vec=48 mask=false trigger=edge remote_irr=false pending_edge=true level=false, PIC peek=None, PIC=irr=0x01 imr=0xfb isr=0x00 base=0x30 elcr=0x00
+[    1.235035] VMM-TRACE: calibrate_APIC_clock: calibration loop done
+[    1.235035] VMM-TRACE: calibrate_APIC_clock: calibration loop done
+[    1.235035] VMM-TRACE: calibrate_APIC_clock: irqs disabled
+[    1.235035] VMM-TRACE: calibrate_APIC_clock: irqs disabled
+[    1.235035] VMM-TRACE: calibrate_APIC_clock: calling calibrate_by_p[90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:37Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+mtimer
+[    1[90m[[0m2026-02-15T08:33:37Z [1m[31mERROR[0m vmm::os::linux[90m][0m PIT fired #1600: IF=false, IOAPIC Pin2=vec=48 mask=false trigger=edge remote_irr=false pending_edge=true level=false, PIC peek=None, PIC=irr=0x01 imr=0xfb isr=0x00 base=0x30 elcr=0x00
+.235035] VMM-TRACE: calibrate_APIC_clock: calling calibrate_by_pmtimer
+[    1.235035] VMM-TRACE: calibrate_by_pmtimer: entry, deltapm=0
+[    1.235035] VMM-TRACE: calibrate_by_pmtimer: entry, del[90m[[0m2026-02-15T08:33:38Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:38Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+tapm=0
+[    1.235035] VMM-TRACE: calibrate_APIC_clock: calibrate_by_pmtimer returned
+[    1.235035] VMM-TRACE: calibrate_APIC_clock: calibrate_by_pmtimer [90m[[0m2026-02-15T08:33:38Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:38Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+returned
+[    1.235035] VMM-TRACE: calibrate_APIC_clock: calling lapic_init_clockevent
+[    1.235035] VMM-TRACE: calibrate_APIC_clock: calling lapic_init_clockevent
+[    1.235035] VMM-TRACE: calibrate_APIC_clock: lapic_init_clockevent done
+[    1.235035] VMM-TRACE: calibrate_APIC_clock: lapic_init_clockevent done
+[    1.235035] VMM-TRACE: calibrate_APIC_clock: delta=69943000 timer_period=11190880
+[[90m[[0m2026-02-15T08:33:38Z [1m[31mERROR[0m vmm::os::linux[90m][0m PIT fired #1700: IF=false, IOAPIC Pin2=vec=48 mask=false trigger=edge remote_irr=false pending_edge=true level=false, PIC peek=None, PIC=irr=0x01 imr=0xfb isr=0x00 base=0x30 elcr=0x00
+    [90m[[0m2026-02-15T08:33:38Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread returned from runner.run(): Ok(Interrupted)
+[90m[[0m2026-02-15T08:33:38Z [32mINFO [0m vmm::os::linux[90m][0m VMM: VCPU thread entering runner.run()
+1.235035] VMM-TRACE: calibrate_APIC_clock: delta=69943000 timer_period=11190880
+[    1.235035] VMM-TRACE: calibrate_APIC_clock: sanity check passed
+[    1.235035] VMM-TRACE: calibrate_APIC_clock: sanity check passed
+[    1.235035] VMM-TRACE: calibrate_APIC_clock: pm_referenced=0 global_clock_event=(____ptrval____)
+[    1.235035] VMM-TRACE: calibrate_APIC_clock: pm_referenced=0 global_clock_event=(____ptrval____)
+[    1.235035] VMM-TRACE: calibrate_APIC_clock: entering verification loop
+[    1.235035] VMM-TRACE: calibrate_APIC_clock: entering verification loop
+[    1.235035] VMM-TRACE: lapic_timer_set_periodic: entry, period=11190880
+[    1.235035] VMM-TRACE: lapic_timer_set_periodic: entry, Connection to localhost closed by remote host.
