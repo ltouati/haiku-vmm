@@ -13,3 +13,4 @@ initramfs*
 scripts/vm_build/
 *.rc
 bzimage
+*.log
