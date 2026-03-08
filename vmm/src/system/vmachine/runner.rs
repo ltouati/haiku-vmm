@@ -434,7 +434,16 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
                     log::debug!("VCPU: Entering Wait Loop (Count {current_interrupt_count})");
                     (self.stats_handler)(VmStatsEvent::Halted(true));
                     while *halted {
-                        halted = self.vcpu.condvar.wait(halted).unwrap();
+                        let res = self
+                            .vcpu
+                            .condvar
+                            .wait_timeout(halted, std::time::Duration::from_micros(500))
+                            .unwrap();
+                        halted = res.0;
+                        if res.1.timed_out() {
+                            *halted = false;
+                            break;
+                        }
                     }
                     (self.stats_handler)(VmStatsEvent::Halted(false));
                     log::debug!("VCPU: Woke from Wait Loop");
@@ -519,7 +528,16 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
                         // log::debug!("VCPU: MWAIT - Entering Wait Loop");
                         (self.stats_handler)(VmStatsEvent::Halted(true));
                         while *halted {
-                            halted = self.vcpu.condvar.wait(halted).unwrap();
+                            let res = self
+                                .vcpu
+                                .condvar
+                                .wait_timeout(halted, std::time::Duration::from_micros(500))
+                                .unwrap();
+                            halted = res.0;
+                            if res.1.timed_out() {
+                                *halted = false;
+                                break;
+                            }
                         }
                         (self.stats_handler)(VmStatsEvent::Halted(false));
                         // log::debug!("VCPU: MWAIT - Woke from Wait Loop");
