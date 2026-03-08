@@ -25,7 +25,7 @@ docker run --rm \
     -v "$VMM_SRC:/src" \
     -w /src \
     haiku-rust-builder \
-    env RUSTFLAGS="-C linker=x86_64-unknown-haiku-gcc -C link-arg=-lroot -C link-arg=-L/src" cargo build -Z build-std=std,panic_abort --target x86_64-unknown-haiku --bin vmm-cli
+    env RUSTFLAGS="-C linker=x86_64-unknown-haiku-gcc -C link-arg=-lroot -C link-arg=-L/src" cargo build --release -Z build-std=std,panic_abort --target x86_64-unknown-haiku --bin vmm-cli
 
 echo "=== Haiku VMM SSH Deploy & Run ==="
 echo "Waiting for Haiku SSH (localhost:$SSH_PORT)..."
@@ -57,8 +57,8 @@ done
 ssh -p $SSH_PORT $SSH_OPTS $SSH_USER@$SSH_HOST "mkdir -p $REMOTE_DIR"
 
 # 4. Copy the compiled binary
-BIN_PATH="$VMM_SRC/target/x86_64-unknown-haiku/debug/vmm-cli"
-echo "Copying binary from $BIN_PATH to Haiku /tmp..."
+BIN_PATH="$VMM_SRC/target/x86_64-unknown-haiku/release/vmm-cli"
+echo "Copying binary from $BIN_PATH to Haiku /$REMOTE_DIR..."
 
 if [ ! -f "$BIN_PATH" ]; then
     echo "Error: Binary not found at $BIN_PATH"
@@ -79,4 +79,4 @@ fi
 # 5. Run the binary
 echo "Running vmm-cli from /tmp..."
 # We keep cd $REMOTE_DIR so that kernel paths (relative) are still found if they exist there.
-ssh -p $SSH_PORT $SSH_OPTS -t $SSH_USER@$SSH_HOST "cd $REMOTE_DIR && RUST_BACKTRACE=1 RUST_LOG=info /tmp/vmm-cli --kernel kernels/vmlinux-6.6.14 --disk kernels/ubuntu-jammy.ext4  --cmdline \"console=ttyS0 earlyprintk=serial,ttyS0,115200\" --gdb-port 1235 $@; echo \"VMM EXITED CODE $?\"; sleep 2"
+ssh -p $SSH_PORT $SSH_OPTS -t $SSH_USER@$SSH_HOST "cd $REMOTE_DIR && killall vmm-cli || true; sleep 1; RUST_BACKTRACE=1 RUST_LOG=info /tmp/vmm-cli --kernel kernels/vmlinux-6.6.14 --disk kernels/ubuntu-jammy.ext4  --cmdline \"console=ttyS0 earlyprintk=serial,ttyS0,115200\" --gdb-port 1235 $@; echo \"VMM EXITED CODE $?\"; sleep 2"

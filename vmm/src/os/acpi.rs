@@ -200,14 +200,14 @@ const COM1_AML: &[u8] = &[
 ];
 
 #[rustfmt::skip]
-const I8042_AML: &[u8] = &[
+const KBD0_AML: &[u8] = &[
     // Scope(_SB)
     0x10, 0x3B,                               // ScopeOp, PkgLength=59 (1 self + 4 "_SB_" + 54 devices)
     0x5F, 0x53, 0x42, 0x5F,                   // "_SB_"
 
         // Device(KBD0)
         0x5B, 0x82,                           // ExtOpPrefix + DeviceOp
-        0x2B,                                 // PkgLength=43 (1 self + 4 "KBD0" + 38 body)
+        0x34,                                 // PkgLength=52
         0x4B, 0x42, 0x44, 0x30,               // "KBD0"
 
             // Name(_HID, EisaId("PNP0303")) = 0x0303D041 LE
@@ -230,10 +230,17 @@ const I8042_AML: &[u8] = &[
             0x22, 0x02, 0x00,
             // End Tag
             0x79, 0x00,
+];
+
+#[rustfmt::skip]
+const MOU0_AML: &[u8] = &[
+    // Scope(_SB)
+    0x10, 0x24,                               // ScopeOp, PkgLength=36
+    0x5F, 0x53, 0x42, 0x5F,                   // "_SB_"
 
         // Device(MOU0)
         0x5B, 0x82,                           // ExtOpPrefix + DeviceOp
-        0x17,                                 // PkgLength=23 (1 self + 4 "MOU0" + 18 body)
+        0x1D,                                 // PkgLength=29
         0x4D, 0x4F, 0x55, 0x30,               // "MOU0"
 
             // Name(_HID, EisaId("PNP0F13")) = 0x130FD041 LE
@@ -253,12 +260,12 @@ const I8042_AML: &[u8] = &[
 #[rustfmt::skip]
 const PCI0_AML: &[u8] = &[
     // Scope(_SB)
-    0x10, 0x1F,                               // ScopeOp, PkgLength=31
+    0x10, 0x24,                               // ScopeOp, PkgLength=36
     0x5F, 0x53, 0x42, 0x5F,                   // "_SB_"
 
         // Device(PCI0)
         0x5B, 0x82,                           // ExtOpPrefix + DeviceOp
-        0x1A,                                 // PkgLength=26
+        0x1D,                                 // PkgLength=29
         0x50, 0x43, 0x49, 0x30,               // "PCI0"
 
             // Name(_HID, EisaId("PNP0A03"))
@@ -274,6 +281,37 @@ const PCI0_AML: &[u8] = &[
             0x0A, 0x00,
 ];
 
+#[rustfmt::skip]
+const RTC_AML: &[u8] = &[
+    // Scope(_SB)
+    0x10, 0x33,                               // ScopeOp, PkgLength=51
+    0x5F, 0x53, 0x42, 0x5F,                   // "_SB_"
+
+        // Device(RTC0)
+        0x5B, 0x82,                           // ExtOpPrefix + DeviceOp
+        0x2C,                                 // PkgLength=44
+        0x52, 0x54, 0x43, 0x30,               // "RTC0"
+
+            // Name(_HID, EisaId("PNP0B00")) = 0x000BD041 LE
+            0x08, 0x5F, 0x48, 0x49, 0x44,     // NameOp + "_HID"
+            0x0C, 0x41, 0xD0, 0x0B, 0x00,     // DWordConst + EISAID
+
+            // Name(_STA, 0x0F)
+            0x08, 0x5F, 0x53, 0x54, 0x41,     // NameOp + "_STA"
+            0x0A, 0x0F,                       // ByteConst 15
+
+            // Name(_CRS, ResourceTemplate() { IO(Decode16,0x70,0x70,1,2) IRQNoFlags(){8} })
+            0x08, 0x5F, 0x43, 0x52, 0x53,     // NameOp + "_CRS"
+            0x11, 0x10,                       // BufferOp + PkgLength=16
+            0x0A, 0x0D,                       // ByteConst: 13 bytes
+            // IO(0x70, 0x70, size 2)
+            0x47, 0x01, 0x70, 0x00, 0x70, 0x00, 0x01, 0x02,
+            // IRQNoFlags(){8}
+            0x22, 0x00, 0x01,
+            // End Tag
+            0x79, 0x00,
+];
+
 pub fn write_acpi_tables(mem: &GuestMemoryMmap, base_addr: u64, cpus: u8) -> anyhow::Result<u64> {
     let mut current_addr = base_addr;
 
@@ -282,9 +320,12 @@ pub fn write_acpi_tables(mem: &GuestMemoryMmap, base_addr: u64, cpus: u8) -> any
     // 1. DSDT — contains AML for COM1, PS/2, and PCI0.
 
     let dsdt_addr = current_addr;
-    let dsdt_len =
-        (std::mem::size_of::<AcpiHeader>() + COM1_AML.len() + I8042_AML.len() + PCI0_AML.len())
-            as u32;
+    let dsdt_len = (std::mem::size_of::<AcpiHeader>()
+        + COM1_AML.len()
+        + KBD0_AML.len()
+        + MOU0_AML.len()
+        + PCI0_AML.len()
+        + RTC_AML.len()) as u32;
     let dsdt_header = AcpiHeader {
         signature: *b"DSDT",
         length: dsdt_len,
@@ -298,8 +339,10 @@ pub fn write_acpi_tables(mem: &GuestMemoryMmap, base_addr: u64, cpus: u8) -> any
     };
     let mut dsdt_bytes = dsdt_header.as_bytes().to_vec();
     dsdt_bytes.extend_from_slice(COM1_AML);
-    dsdt_bytes.extend_from_slice(I8042_AML);
+    dsdt_bytes.extend_from_slice(KBD0_AML);
+    dsdt_bytes.extend_from_slice(MOU0_AML);
     dsdt_bytes.extend_from_slice(PCI0_AML);
+    dsdt_bytes.extend_from_slice(RTC_AML);
     let checksum = compute_checksum(&dsdt_bytes);
     dsdt_bytes[9] = checksum;
     mem.write_slice(&dsdt_bytes, GuestAddress(dsdt_addr))?;
@@ -423,7 +466,7 @@ pub fn write_acpi_tables(mem: &GuestMemoryMmap, base_addr: u64, cpus: u8) -> any
         duty_width: 0,
         day_alrm: 0,
         mon_alrm: 0,
-        century: 0,
+        century: 50,
         iapc_boot_arch: 0x3, // Legacy Devices | 8042
         reserved2: 0,
         flags: 0,

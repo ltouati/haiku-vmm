@@ -654,7 +654,23 @@ impl Linux64Guest {
         // CMOS/RTC with real time and memory size info
         let mem_below_4g = 512 * 1024 * 1024; // 512 MB
         let mem_above_4g = 0;
-        let cmos = Arc::new(Mutex::new(Cmos::new(mem_below_4g, mem_above_4g)));
+        let cmos = Arc::new(Mutex::new(Cmos::new(
+            mem_below_4g,
+            mem_above_4g,
+            Some(pic.clone()),
+            Some(ioapic.clone()),
+        )));
+
+        // Spawn a background thread to generate 1-second RTC ticks if UIE or PIE is enabled
+        let cmos_thread = cmos.clone();
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(1000));
+                if let Ok(mut c) = cmos_thread.lock() {
+                    c.tick_seconds();
+                }
+            }
+        });
         let lapic = Arc::new(Mutex::new(Lapic::new(
             mach_ptr,
             &raw mut vcpu.raw,

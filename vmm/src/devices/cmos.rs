@@ -45,18 +45,30 @@ const RTC_REG_B_DATA_MODE: u8 = 0x04; // 0 = BCD, 1 = Binary
 // Status Register D flags
 const RTC_REG_D_VRT: u8 = 0x80; // RAM and time valid
 
+use crate::devices::ioapic::Ioapic;
+use crate::devices::pic::Pic;
+use crate::system::backend::HypervisorBackend;
+use std::sync::{Arc, Mutex};
+
 /// CMOS/RTC device commonly seen on x86 I/O port 0x70/0x71.
-pub struct Cmos {
+pub struct Cmos<B: HypervisorBackend> {
     index: u8,
     data: [u8; DATA_LEN],
+    pic: Option<Arc<Mutex<Pic<B>>>>,
+    ioapic: Option<Arc<Mutex<Ioapic<B>>>>,
 }
 
-impl Cmos {
+impl<B: HypervisorBackend> Cmos<B> {
     /// Creates a new CMOS device.
     /// `mem_below_4g` is the size of memory in bytes below the 32-bit gap.
     /// `mem_above_4g` is the size of memory in bytes above the 32-bit gap.
     #[must_use]
-    pub fn new(mem_below_4g: u64, mem_above_4g: u64) -> Self {
+    pub fn new(
+        mem_below_4g: u64,
+        mem_above_4g: u64,
+        pic: Option<Arc<Mutex<Pic<B>>>>,
+        ioapic: Option<Arc<Mutex<Ioapic<B>>>>,
+    ) -> Self {
         let mut data = [0u8; DATA_LEN];
 
         // Status Register A: Normal operation, divider set
@@ -94,7 +106,12 @@ impl Cmos {
         data[0x5c] = (high_mem_64k >> 8) as u8;
         data[0x5d] = (high_mem_64k >> 16) as u8;
 
-        Cmos { index: 0, data }
+        Cmos {
+            index: 0,
+            data,
+            pic,
+            ioapic,
+        }
     }
 
     /// Convert a value to BCD format
@@ -131,16 +148,33 @@ impl Cmos {
 
         if is_bcd { Self::to_bcd(value) } else { value }
     }
-}
 
-impl Default for Cmos {
-    fn default() -> Self {
-        // Default: 512 MB below 4G, 0 above
-        Self::new(512 * 1024 * 1024, 0)
+    pub fn tick_seconds(&mut self) {
+        let interrupts_enabled = (self.data[RTC_REG_B as usize] & 0x70) != 0;
+        if interrupts_enabled {
+            self.data[RTC_REG_C as usize] |= 0x90; // IRQF | UF
+            if let Some(pic) = &self.pic {
+                if let Ok(mut pic_locked) = pic.lock() {
+                    pic_locked.set_irq(8, true);
+                }
+            }
+            if let Some(ioapic) = &self.ioapic {
+                if let Ok(mut ioapic_locked) = ioapic.lock() {
+                    ioapic_locked.set_irq(8, true);
+                }
+            }
+        }
     }
 }
 
-impl MutDevicePio for Cmos {
+impl<B: HypervisorBackend> Default for Cmos<B> {
+    fn default() -> Self {
+        // Default: 512 MB below 4G, 0 above
+        Self::new(512 * 1024 * 1024, 0, None, None)
+    }
+}
+
+impl<B: HypervisorBackend> MutDevicePio for Cmos<B> {
     fn pio_read(&mut self, _base: PioAddress, offset: u16, data: &mut [u8]) {
         if data.len() != 1 {
             return;
@@ -167,6 +201,16 @@ impl MutDevicePio for Cmos {
                     RTC_REG_C => {
                         let val = self.data[RTC_REG_C as usize];
                         self.data[RTC_REG_C as usize] = 0;
+                        if let Some(pic) = &self.pic {
+                            if let Ok(mut pic_locked) = pic.lock() {
+                                pic_locked.set_irq(8, false);
+                            }
+                        }
+                        if let Some(ioapic) = &self.ioapic {
+                            if let Ok(mut ioapic_locked) = ioapic.lock() {
+                                ioapic_locked.set_irq(8, false);
+                            }
+                        }
                         val
                     }
 
@@ -199,9 +243,22 @@ impl MutDevicePio for Cmos {
                 let value = data[0];
 
                 match self.index {
-                    // Status Register B - enforce 24-hour mode
+                    // Status Register B
                     RTC_REG_B => {
+                        let old_b = self.data[RTC_REG_B as usize];
                         self.data[RTC_REG_B as usize] = value | RTC_REG_B_24_HOUR_MODE;
+
+                        // Check if UIE (Update-Ended Interrupt Enable) or PIE was enabled
+                        let uie = (value & 0x10) != 0;
+                        let old_uie = (old_b & 0x10) != 0;
+                        // PIE (Periodic Interrupt Enable)
+                        let pie = (value & 0x40) != 0;
+                        let old_pie = (old_b & 0x40) != 0;
+
+                        if (uie && !old_uie) || (pie && !old_pie) {
+                            log::info!("CMOS: UIE or PIE enabled! uie={} pie={}", uie, pie);
+                            self.tick_seconds();
+                        }
                     }
 
                     // Status Register C/D are read-only
@@ -226,7 +283,8 @@ mod tests {
 
     #[test]
     fn test_cmos_index() {
-        let mut cmos = Cmos::new(512 * 1024 * 1024, 0);
+        let mut cmos =
+            Cmos::<crate::system::backend::MockBackend>::new(512 * 1024 * 1024, 0, None, None);
 
         // Write index 0x00 (seconds)
         cmos.pio_write(PioAddress(0x70), 0, &[0x00]);
@@ -239,7 +297,8 @@ mod tests {
 
     #[test]
     fn test_cmos_status_registers() {
-        let mut cmos = Cmos::new(512 * 1024 * 1024, 0);
+        let mut cmos =
+            Cmos::<crate::system::backend::MockBackend>::new(512 * 1024 * 1024, 0, None, None);
         let mut data = [0u8];
 
         // Read Status Register D - should have VRT bit set
@@ -255,7 +314,8 @@ mod tests {
 
     #[test]
     fn test_cmos_time_read() {
-        let mut cmos = Cmos::new(512 * 1024 * 1024, 0);
+        let mut cmos =
+            Cmos::<crate::system::backend::MockBackend>::new(512 * 1024 * 1024, 0, None, None);
         let mut data = [0u8];
 
         // Read seconds - should be a valid BCD value (0x00-0x59)
@@ -273,7 +333,12 @@ mod tests {
     #[test]
     fn test_cmos_memory_size() {
         // Test with 512 MB below 4G, 1 GB above 4G
-        let cmos = Cmos::new(512 * 1024 * 1024, 1024 * 1024 * 1024);
+        let cmos = Cmos::<crate::system::backend::MockBackend>::new(
+            512 * 1024 * 1024,
+            1024 * 1024 * 1024,
+            None,
+            None,
+        );
 
         // Extended memory 16MB-4GB in 64KB units at 0x34-0x35
         // (512 MB - 16 MB) / 64 KB = 7936 = 0x1F00
