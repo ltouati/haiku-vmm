@@ -68,10 +68,10 @@ fi
 scp -P $SSH_PORT $SSH_OPTS -C "$BIN_PATH" "$SSH_USER@$SSH_HOST:/tmp/vmm-cli"
 
 # 4b. Sync kernels directory
-# 4b. Sync kernels directory
 if [ -d "$VMM_SRC/kernels" ] && [ "$(ls -A $VMM_SRC/kernels)" ]; then
-    echo "Syncing kernels directory..."
-    rsync -avzL -e "ssh -p $SSH_PORT $SSH_OPTS" "$VMM_SRC/kernels/" "$SSH_USER@$SSH_HOST:$REMOTE_DIR/kernels/"
+    echo "Syncing kernels directory via explicit scp to avoid rsync sparse bugs..."
+    ssh -p $SSH_PORT $SSH_OPTS $SSH_USER@$SSH_HOST "rm -rf $REMOTE_DIR/kernels && mkdir -p $REMOTE_DIR/kernels"
+    scp -P $SSH_PORT $SSH_OPTS -r "$VMM_SRC/kernels/"* "$SSH_USER@$SSH_HOST:$REMOTE_DIR/kernels/"
 else
     echo "WARNING: Local kernels directory missing or empty. Skipping sync (assuming remote has kernels)."
 fi
