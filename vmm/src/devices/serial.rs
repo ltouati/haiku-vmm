@@ -53,11 +53,55 @@ pub struct SerialConsole<B: HypervisorBackend> {
     injector: Arc<Mutex<Option<VcpuInjector<B>>>>,
 }
 
+pub struct AsyncStdout {
+    tx: std::sync::mpsc::Sender<Vec<u8>>,
+}
+
+impl Default for AsyncStdout {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AsyncStdout {
+    #[must_use]
+    pub fn new() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            let mut stdout = io::stdout();
+            while let Ok(data) = rx.recv() {
+                if let Err(e) = stdout.write_all(&data) {
+                    log::error!("AsyncStdout write error: {e}");
+                    break;
+                }
+                let _ = stdout.flush();
+            }
+        });
+        Self { tx }
+    }
+}
+
+impl Write for AsyncStdout {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.tx.send(buf.to_vec()).is_err() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "AsyncStdout thread receiver disconnected",
+            ));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 impl<B: HypervisorBackend> SerialConsole<B> {
     /// Create a new `SerialConsole` instance.
     #[must_use]
     pub fn new(pic: Arc<Mutex<Pic<B>>>, output: Option<Box<dyn Write + Send>>) -> Self {
-        let out: Box<dyn Write + Send> = output.unwrap_or_else(|| Box::new(io::stdout()));
+        let out: Box<dyn Write + Send> = output.unwrap_or_else(|| Box::new(AsyncStdout::new()));
         let pic_clone = pic.clone();
         let irq = 4; // COM1
         let mcr = Arc::new(AtomicU8::new(0));
