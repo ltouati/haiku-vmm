@@ -66,7 +66,7 @@ use crate::devices::i8042::I8042Wrapper;
 use crate::devices::lapic::{self, Lapic};
 use crate::devices::pci::PciHost;
 use crate::devices::pic::Pic;
-use crate::devices::pit::Pit;
+
 use crate::devices::serial::SerialConsole;
 use crate::devices::virtio::virtio_blk::BlockDevice;
 
@@ -209,7 +209,18 @@ impl Linux64Guest {
         machine: &mut Machine<B>,
     ) -> anyhow::Result<GuestMemoryMmap> {
         let mem_size = self.memory_size_mib * 1024 * 1024;
-        let guest_mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), mem_size as usize)])
+        let region = vm_memory::MmapRegion::build(
+            None,
+            mem_size as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+        )
+        .map_err(|e| io::Error::other(format!("Failed to build MmapRegion: {e:?}")))?;
+
+        let guest_region = vm_memory::GuestRegionMmap::new(region, GuestAddress(0))
+            .ok_or_else(|| io::Error::other("Failed to build GuestRegionMmap"))?;
+
+        let guest_mem = GuestMemoryMmap::from_regions(vec![guest_region])
             .map_err(|e| io::Error::other(format!("{e:?}")))?;
         machine.map_guest_memory(&guest_mem)?;
         Ok(guest_mem)
@@ -501,9 +512,15 @@ impl Linux64Guest {
                     entry.edx = 0;
                 }
                 0x1 => {
-                    // Filter MONITOR/MWAIT (Bit 3), x2APIC (Bit 21) and TSC Deadline (Bit 24)
-                    // XSAVE (Bit 26) filtered to prevent GPF.
-                    entry.ecx &= !((1 << 3) | (1 << 21) | (1 << 24) | (1 << 26));
+                    // Filter MONITOR/MWAIT (Bit 3), FMA (Bit 12), x2APIC (Bit 21), TSC Deadline (Bit 24)
+                    // XSAVE (Bit 26), AVX (Bit 28), and F16C (Bit 29) filtered to prevent GPF or #UD.
+                    entry.ecx &= !((1 << 3)
+                        | (1 << 12)
+                        | (1 << 21)
+                        | (1 << 24)
+                        | (1 << 26)
+                        | (1 << 28)
+                        | (1 << 29));
 
                     // Filter MCE (Bit 7) and MCA (Bit 14) to prevent usage of unimplemented MSRs
                     entry.edx &= !((1 << 7) | (1 << 14));
@@ -537,6 +554,16 @@ impl Linux64Guest {
 
                     // Filter EDX:
                     // Block everything (AVX512, AMX, etc.).
+                    entry.edx = 0;
+                }
+                0xD => {
+                    // Filter XSAVE state sizes and features completely.
+                    // We disabled XSAVE in Leaf 1, but if we don't clear Leaf 0xD,
+                    // Linux will still enumerate AVX state sizes and mistakenly enable AVX,
+                    // causing YMM register corruption and crashing user-mode programs (like dynamic linkers).
+                    entry.eax = 0;
+                    entry.ebx = 0;
+                    entry.ecx = 0;
                     entry.edx = 0;
                 }
                 0x8000_0001 => {
@@ -612,8 +639,7 @@ impl Linux64Guest {
         ioapic.lock().expect("Poisoned").set_id(2); // Match MP Table ID
         let pic = Arc::new(Mutex::new(Pic::new(mach_ptr, vcpu.machine.backend.clone())));
 
-        // Initialize Devices (Thread-Safe)
-        let pit = Arc::new(Mutex::new(Pit::new()));
+        // PIT is handled in-kernel by nvmm_vpit (nvmm_vpit.c). No userspace device needed.
 
         // Setup Shared Console Writer
         let use_stdio = console_out.is_none();
@@ -657,20 +683,7 @@ impl Linux64Guest {
             // Capture a clone for the handler
 
             // Register PIO Devices
-            device_mgr
-                .register_pio(
-                    PioRange::new(PioAddress(0x40), 4)
-                        .map_err(|e| anyhow!("Invalid PIO Range: {e:?}"))?,
-                    pit.clone(),
-                )
-                .context("PIT")?;
-            device_mgr
-                .register_pio(
-                    PioRange::new(PioAddress(0x61), 1)
-                        .map_err(|e| anyhow!("Invalid PIO Range: {e:?}"))?,
-                    pit.clone(),
-                )
-                .context("Speaker")?;
+            // Note: PIT (0x40-0x43) and speaker (0x61) are handled in-kernel by nvmm_vpit.
             device_mgr
                 .register_pio(
                     PioRange::new(PioAddress(0x3F8), 8)

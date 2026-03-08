@@ -25,7 +25,7 @@ struct Args {
     cmdline: String,
 
     /// RAM size in MiB
-    #[arg(long, default_value_t = 128)]
+    #[arg(long, default_value_t = 512)]
     memory: u64,
 
     /// Path to a raw disk image

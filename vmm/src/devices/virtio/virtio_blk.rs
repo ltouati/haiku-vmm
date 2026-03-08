@@ -339,7 +339,6 @@ impl<B: HypervisorBackend> VirtioMmioDevice for BlockDevice<B> {
                 };
 
                 let _ = queue.add_used(&mem, head_index, used_len);
-                self.injector.as_ref().map(VcpuInjector::kick);
                 log::debug!("VirtIO Block Request Processed (head={head_index})");
                 needs_interrupt = true; // A request was processed, so an interrupt might be needed
             }
@@ -355,6 +354,12 @@ impl<B: HypervisorBackend> VirtioMmioDevice for BlockDevice<B> {
             } else {
                 log::debug!("VirtIO Block Signaling Edge Interrupt {irq_line}");
                 default_signal_interrupt(&mut state.config, pic.as_ref(), irq_line);
+            }
+            // Kick VCPU *after* the interrupt is signaled and used ring is committed,
+            // so the guest always sees a consistent view (no torn data races).
+            drop(state);
+            if let Some(inj) = self.injector.as_ref() {
+                let _ = inj.kick();
             }
         }
     }
