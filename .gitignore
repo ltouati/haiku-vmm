@@ -11,6 +11,7 @@ vmlinux*
 initrd*
 initramfs*
 scripts/vm_build/
+scripts/ssh_deploy.sh
 *.rc
 bzimage
 *.log
