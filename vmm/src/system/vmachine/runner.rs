@@ -20,9 +20,9 @@ pub type InterruptWindowHandler<'b> = dyn FnMut() -> Result<VmAction> + 'b;
 pub type PreRunHandler<'b, B> = dyn FnMut(VcpuInjector<B>) -> Result<()> + 'b;
 pub type StatsHandler<'b> = dyn FnMut(VmStatsEvent) + 'b;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub enum VmStatsEvent {
-    Exit(String),
+    Exit(&'static str),
     Halted(bool),
 }
 
@@ -37,7 +37,8 @@ pub struct VcpuRunner<'a, 'b, B: HypervisorBackend> {
     mwait_handler: Box<MwaitHandler<'b>>,
     interrupt_window_handler: Box<InterruptWindowHandler<'b>>,
     pre_run_handler: Box<PreRunHandler<'b, B>>,
-    stats_handler: Box<StatsHandler<'b>>,
+    stats_handler: Option<Box<StatsHandler<'b>>>,
+    stop_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
     last_unknown_rip: u64,
     unknown_exit_count: u64,
 }
@@ -58,7 +59,8 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
             mwait_handler: Box::new(|_| Ok(VmAction::Continue)),
             interrupt_window_handler: Box::new(|| Ok(VmAction::Continue)),
             pre_run_handler: Box::new(|_| Ok(())),
-            stats_handler: Box::new(|_| {}),
+            stats_handler: None,
+            stop_flag: None,
             last_unknown_rip: 0,
             unknown_exit_count: 0,
         }
@@ -69,21 +71,20 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
     ) -> Box<IoHandler<'b>> {
         Box::new(move |port, is_in, data, op_size, npc| {
             let device_mgr = device_mgr.clone();
-            let data = data.to_vec();
 
             if is_in {
-                // Read
-                // Default to 0xFF (Unmapped)
-                let mut read_data = vec![0xffu8; op_size as usize];
+                // Read (default to 0xFF for unmapped ports)
+                let len = usize::from(op_size).min(8);
+                let mut read_data = [0xffu8; 8];
 
                 // Attempt read, ignore errors
                 let _ = device_mgr
                     .lock()
                     .map_err(|_| anyhow!("Failed to lock device manager"))?
-                    .pio_read(vm_device::bus::PioAddress(port), &mut read_data);
+                    .pio_read(vm_device::bus::PioAddress(port), &mut read_data[..len]);
 
                 let mut val = 0u64;
-                for (i, byte) in read_data.iter().enumerate() {
+                for (i, byte) in read_data[..len].iter().enumerate() {
                     val |= u64::from(*byte) << (i * 8);
                 }
 
@@ -100,12 +101,11 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
                     next_rip: npc,
                 })
             } else {
-                // Write
-                // Ignore errors (e.g. unmapped ports)
+                // Write (ignore errors e.g. unmapped ports)
                 let _ = device_mgr
                     .lock()
                     .map_err(|_| anyhow!("Failed to lock device manager"))?
-                    .pio_write(vm_device::bus::PioAddress(port), &data);
+                    .pio_write(vm_device::bus::PioAddress(port), data);
 
                 Ok(VmAction::SetRip(npc))
             }
@@ -132,65 +132,25 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
         Box::new(move |gpa, is_write, inst_len, inst_bytes, value| {
             let device_mgr = device_mgr.clone();
 
-            let inst_slice = &inst_bytes[..inst_len as usize];
+            let inst_len_clamped = std::cmp::min(inst_len as usize, inst_bytes.len());
+            let inst_slice = &inst_bytes[..inst_len_clamped];
             let mut decoder = Decoder::with_ip(64, inst_slice, 0, DecoderOptions::NONE);
             let instruction = decoder.iter().next();
             let size = instruction.map_or(4, |i| i.memory_size().size());
-            let (reg, mask) = instruction
+            if !matches!(size, 1 | 2 | 4 | 8) {
+                return Err(anyhow!(
+                    "Unsupported MMIO access width {size} at GPA {gpa:#x}"
+                ));
+            }
+            let (reg, mask, shift) = instruction
                 .and_then(|i| {
                     if is_write {
                         None
                     } else {
-                        // Determine size/mask
-                        use iced_x86::Register;
-                        let op0 = i.op0_register();
-                        let gpr = regs::reg_to_gpr(op0);
-                        let mask = match op0 {
-                            // 8-bit
-                            Register::AL
-                            | Register::CL
-                            | Register::DL
-                            | Register::BL
-                            | Register::SPL
-                            | Register::BPL
-                            | Register::SIL
-                            | Register::DIL
-                            | Register::R8L
-                            | Register::R9L
-                            | Register::R10L
-                            | Register::R11L
-                            | Register::R12L
-                            | Register::R13L
-                            | Register::R14L
-                            | Register::R15L
-                            | Register::AH
-                            | Register::CH
-                            | Register::DH
-                            | Register::BH => 0xFFu64,
-                            // 16-bit
-                            Register::AX
-                            | Register::CX
-                            | Register::DX
-                            | Register::BX
-                            | Register::SP
-                            | Register::BP
-                            | Register::SI
-                            | Register::DI
-                            | Register::R8W
-                            | Register::R9W
-                            | Register::R10W
-                            | Register::R11W
-                            | Register::R12W
-                            | Register::R13W
-                            | Register::R14W
-                            | Register::R15W => 0xFFFFu64,
-                            // 32-bit (zero extend to 64) and 64-bit
-                            _ => 0xFFFF_FFFF_FFFF_FFFF,
-                        };
-                        Some((gpr, mask))
+                        Some(regs::reg_write_mask_and_shift(i.op0_register()))
                     }
                 })
-                .unwrap_or((regs::GPR_RAX, 0xFFFF_FFFF_FFFF_FFFF));
+                .unwrap_or((regs::GPR_RAX, u64::MAX, 0));
 
             // CRITICAL FIX: Use actual decoded length, not the 'fetched length' (buffer size) from NVMM.
             // NVMM often returns 15 (max size). If we advance 15 for a 3-byte valid instruction, we skip code.
@@ -219,7 +179,8 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
                     .map_err(|_| anyhow!("Failed to lock device manager"))?
                     .mmio_read(vm_device::bus::MmioAddress(gpa), &mut data[..size])
                     .map_err(|e| anyhow!("MMIO Read Error: gpa={gpa:#x}, error={e:?}"))?;
-                let val = u64::from_le_bytes(data);
+                let raw = u64::from_le_bytes(data);
+                let val = regs::extend_mmio_read(instruction, raw, size) << shift;
 
                 Ok(VmAction::WriteRegAndContinue {
                     reg,
@@ -297,7 +258,13 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
     where
         F: FnMut(VmStatsEvent) + 'b,
     {
-        self.stats_handler = Box::new(handler);
+        self.stats_handler = Some(Box::new(handler));
+        self
+    }
+
+    #[must_use]
+    pub fn with_stop_flag(mut self, flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.stop_flag = Some(flag);
         self
     }
 
@@ -336,8 +303,57 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
         }
     }
 
+    fn is_stopped(&self) -> bool {
+        self.stop_flag
+            .as_ref()
+            .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    fn wait_for_interrupt(&mut self, last_interrupt_count: usize) -> Result<()> {
+        let mut halted = self
+            .vcpu
+            .halted
+            .lock()
+            .map_err(|_| anyhow!("Poisoned VCPU halted mutex"))?;
+
+        let current_interrupt_count = self
+            .vcpu
+            .interrupt_request_count
+            .load(std::sync::atomic::Ordering::Acquire);
+
+        if current_interrupt_count != last_interrupt_count || self.is_stopped() {
+            *halted = false;
+            return Ok(());
+        }
+
+        *halted = true;
+        if let Some(stats_handler) = self.stats_handler.as_mut() {
+            stats_handler(VmStatsEvent::Halted(true));
+        }
+        while *halted && !self.is_stopped() {
+            let res = self
+                .vcpu
+                .condvar
+                .wait_timeout(halted, std::time::Duration::from_micros(500))
+                .map_err(|_| anyhow!("Poisoned VCPU condvar mutex"))?;
+            halted = res.0;
+            if res.1.timed_out() {
+                *halted = false;
+                break;
+            }
+        }
+        if let Some(stats_handler) = self.stats_handler.as_mut() {
+            stats_handler(VmStatsEvent::Halted(false));
+        }
+        Ok(())
+    }
+
     pub fn step(&mut self) -> Result<Option<VmExit>> {
         use log::error;
+
+        if self.is_stopped() {
+            return Ok(Some(VmExit::Shutdown));
+        }
 
         // Execute Pre-Run Hook (e.g., Interrupt Injection)
         (self.pre_run_handler)(self.vcpu.injector())?;
@@ -345,35 +361,39 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
         let last_interrupt_count = self
             .vcpu
             .interrupt_request_count
-            .load(std::sync::atomic::Ordering::Relaxed);
+            .load(std::sync::atomic::Ordering::Acquire);
 
         let exit = self.vcpu.run()?;
-        if let VmExit::Io { port: _port, .. } = exit {
-            // TEMP: Log ALL IO, even serial, to catch the panic message byte-by-byte
-            if true {
+        if log::log_enabled!(log::Level::Debug) {
+            if let VmExit::Io { .. } = exit {
                 let rflags = self
                     .vcpu
                     .get_state(crate::system::vmachine::regs::STATE_GPRS)
-                    .unwrap()
-                    .gprs[crate::system::vmachine::regs::GPR_RFLAGS];
+                    .map(|s| s.gprs[crate::system::vmachine::regs::GPR_RFLAGS])
+                    .unwrap_or(0);
                 log::debug!(
                     "VCPU Exit: {exit:?} (RFLAGS={rflags:#x}, IF={})",
                     (rflags & 0x200) != 0
                 );
+            } else {
+                log::debug!("VCPU Exit: {exit:?}");
             }
-        } else {
-            log::debug!("VCPU Exit: {exit:?}");
         }
-        (self.stats_handler)(VmStatsEvent::Exit(format!("{exit:?}")));
+        if let Some(stats_handler) = self.stats_handler.as_mut() {
+            stats_handler(VmStatsEvent::Exit(exit.kind()));
+        }
 
         let action = match exit {
             VmExit::Io {
                 port,
                 is_in,
-                ref data,
+                data,
                 op_size,
                 npc,
-            } => (self.io_handler)(port, is_in, data, op_size, npc)?,
+            } => {
+                let len = usize::from(op_size).min(data.len());
+                (self.io_handler)(port, is_in, &data[..len], op_size, npc)?
+            }
             VmExit::Memory {
                 gpa,
                 is_write,
@@ -413,42 +433,15 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
             VmExit::Monitor { npc } => (self.monitor_handler)(npc)?,
             VmExit::Mwait { npc } => (self.mwait_handler)(npc)?,
             VmExit::InterruptWindow => (self.interrupt_window_handler)()?,
-            VmExit::Halted => {
-                let mut halted = self.vcpu.halted.lock().unwrap();
-
-                // Check if an interrupt was requested while we were running
-                let current_interrupt_count = self
-                    .vcpu
-                    .interrupt_request_count
-                    .load(std::sync::atomic::Ordering::Relaxed);
-
-                #[allow(clippy::if_not_else)]
-                if current_interrupt_count != last_interrupt_count {
-                    *halted = false;
-                    log::debug!(
-                        "VCPU: Interrupt pending (Count {last_interrupt_count} -> {current_interrupt_count}), skipping halt"
-                    );
-                    VmAction::Continue
-                } else {
-                    *halted = true;
-                    log::debug!("VCPU: Entering Wait Loop (Count {current_interrupt_count})");
-                    (self.stats_handler)(VmStatsEvent::Halted(true));
-                    while *halted {
-                        let res = self
-                            .vcpu
-                            .condvar
-                            .wait_timeout(halted, std::time::Duration::from_micros(500))
-                            .unwrap();
-                        halted = res.0;
-                        if res.1.timed_out() {
-                            *halted = false;
-                            break;
-                        }
-                    }
-                    (self.stats_handler)(VmStatsEvent::Halted(false));
-                    log::debug!("VCPU: Woke from Wait Loop");
-                    VmAction::Continue
+            VmExit::Halted {
+                interrupts_disabled,
+            } => {
+                if interrupts_disabled {
+                    info!("VCPU halted with interrupts disabled (IF=0); stopping VM");
+                    return Ok(Some(VmExit::Shutdown));
                 }
+                self.wait_for_interrupt(last_interrupt_count)?;
+                VmAction::Continue
             }
             VmExit::Interrupted => VmAction::Return(VmExit::Interrupted),
             VmExit::Unknown(0) => {
@@ -468,9 +461,17 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
                 Ok(None)
             }
             VmAction::SetRip(rip) => {
-                let mut state = self.vcpu.get_state(NVMM_X64_STATE_ALL)?;
+                let mut state = self.vcpu.get_state(regs::STATE_GPRS)?;
                 state.gprs[regs::GPR_RIP] = rip;
-                self.vcpu.set_state(&state, NVMM_X64_STATE_ALL)?;
+                self.vcpu.set_state(&state, regs::STATE_GPRS)?;
+                Ok(None)
+            }
+            VmAction::WriteRdmsr { val, next_rip } => {
+                let mut state = self.vcpu.get_state(regs::STATE_GPRS)?;
+                state.gprs[regs::GPR_RAX] = val & 0xFFFF_FFFF;
+                state.gprs[regs::GPR_RDX] = val >> 32;
+                state.gprs[regs::GPR_RIP] = next_rip;
+                self.vcpu.set_state(&state, regs::STATE_GPRS)?;
                 Ok(None)
             }
             VmAction::WriteRegAndContinue {
@@ -506,44 +507,7 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
                 Ok(None)
             }
             VmAction::WaitForInterrupt { inst_len } => {
-                {
-                    let mut halted = self.vcpu.halted.lock().unwrap();
-
-                    let last_interrupt_count = self
-                        .vcpu
-                        .interrupt_request_count
-                        .load(std::sync::atomic::Ordering::Relaxed);
-
-                    let current_interrupt_count = self
-                        .vcpu
-                        .interrupt_request_count
-                        .load(std::sync::atomic::Ordering::Relaxed);
-
-                    #[allow(clippy::if_not_else)]
-                    if current_interrupt_count != last_interrupt_count {
-                        *halted = false;
-                        log::debug!("VCPU: MWAIT - Interrupt pending, skipping wait.");
-                    } else {
-                        *halted = true;
-                        // log::debug!("VCPU: MWAIT - Entering Wait Loop");
-                        (self.stats_handler)(VmStatsEvent::Halted(true));
-                        while *halted {
-                            let res = self
-                                .vcpu
-                                .condvar
-                                .wait_timeout(halted, std::time::Duration::from_micros(500))
-                                .unwrap();
-                            halted = res.0;
-                            if res.1.timed_out() {
-                                *halted = false;
-                                break;
-                            }
-                        }
-                        (self.stats_handler)(VmStatsEvent::Halted(false));
-                        // log::debug!("VCPU: MWAIT - Woke from Wait Loop");
-                    }
-                } // MutexGuard dropped here
-
+                self.wait_for_interrupt(last_interrupt_count)?;
                 // Always advance RIP after MWAIT (instruction retires)
                 self.vcpu.advance_rip(inst_len)?;
                 Ok(None)
@@ -573,23 +537,23 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
             self.unknown_exit_count = 1;
         }
 
-        if self.unknown_exit_count > 1 && self.unknown_exit_count % 1000 == 0 {
+        if self.unknown_exit_count > 1 && self.unknown_exit_count.is_multiple_of(1000) {
             log::warn!(
                 "Unknown Exit Loop detected at {rip:#x} count={} reason={reason:#x}",
                 self.unknown_exit_count
             );
         }
 
-        if let Ok(state) = self.vcpu.get_state(NVMM_X64_STATE_ALL) {
-            // Only log VERBOSELY on first few occurrences
-            if self.unknown_exit_count <= 1 {
-                log::debug!(
-                    "Unknown({reason:#x}) State: RIP={:#x} RSP={:#x} RFLAGS={:#x}",
-                    state.gprs[regs::GPR_RIP],
-                    state.gprs[regs::GPR_RSP],
-                    state.gprs[regs::GPR_RFLAGS]
-                );
-            }
+        if self.unknown_exit_count <= 1
+            && log::log_enabled!(log::Level::Debug)
+            && let Ok(state) = self.vcpu.get_state(regs::STATE_GPRS)
+        {
+            log::debug!(
+                "Unknown({reason:#x}) State: RIP={:#x} RSP={:#x} RFLAGS={:#x}",
+                state.gprs[regs::GPR_RIP],
+                state.gprs[regs::GPR_RSP],
+                state.gprs[regs::GPR_RFLAGS]
+            );
         }
         (self.unknown_handler)(reason)
     }
@@ -791,5 +755,60 @@ mod tests {
 
         runner.run().unwrap();
         assert!(*shutdown_called.lock().unwrap());
+    }
+
+    #[test]
+    fn test_runner_mmio_unsupported_width_returns_err() {
+        let device_mgr = Arc::new(Mutex::new(vm_device::device_manager::IoManager::new()));
+        let mut handler = VcpuRunner::<MockBackend>::create_memory_handler(device_mgr);
+
+        // `movaps xmm0, [rbx]` -> 0F 28 03 (16-byte access; must return Err, not panic)
+        let mut inst_bytes = [0u8; 15];
+        inst_bytes[..3].copy_from_slice(&[0x0F, 0x28, 0x03]);
+        let res = handler(0xFEE0_0000, false, 3, inst_bytes, 0);
+        assert!(res.is_err());
+
+        // `nop` -> 90 (0-byte memory size; must return Err, not panic)
+        inst_bytes[0] = 0x90;
+        let res0 = handler(0xFEE0_0000, false, 1, inst_bytes, 0);
+        assert!(res0.is_err());
+    }
+
+    #[test]
+    fn test_runner_permanent_halt_stops_vm() {
+        let backend = Arc::new(MockBackend::new());
+        backend.queue_run_behavior(|exit| {
+            exit.reason = crate::system::nvmm::sys::NVMM_EXIT_HALTED;
+            exit.exitstate.rflags = 0x0002; // Reserved bit 1 set, IF (0x200) cleared -> cli; hlt
+            0
+        });
+
+        let mut test_machine = Machine {
+            backend: backend.clone(),
+            raw: crate::system::backend::NvmmMachineHandle(Box::new(unsafe { std::mem::zeroed() })),
+            device_mgr: Arc::new(std::sync::Mutex::new(
+                vm_device::device_manager::IoManager::new(),
+            )),
+        };
+        let mut vcpu = Vcpu {
+            _id: 0,
+            machine: &mut test_machine,
+            raw: crate::system::backend::NvmmVcpuHandle(Box::new(unsafe { std::mem::zeroed() })),
+            tid: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            halted: Arc::new(std::sync::Mutex::new(false)),
+            condvar: Arc::new(std::sync::Condvar::new()),
+            interrupt_request_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        let mut exit_struct = Box::new(unsafe { std::mem::zeroed::<NvmmX64Exit>() });
+        let mut event_struct = Box::new(unsafe { std::mem::zeroed::<NvmmX64Event>() });
+        let mut state_struct = Box::new(unsafe { std::mem::zeroed::<NvmmX64State>() });
+
+        vcpu.raw.0.exit = &mut *exit_struct;
+        vcpu.raw.0.event = &mut *event_struct;
+        vcpu.raw.0.state = &mut *state_struct;
+
+        let mut runner = VcpuRunner::new(&mut vcpu);
+        let exit = runner.run().expect("runner should exit cleanly");
+        assert!(matches!(exit, VmExit::Shutdown));
     }
 }

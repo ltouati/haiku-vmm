@@ -45,7 +45,9 @@ pub struct I8042Wrapper<B: HypervisorBackend> {
     control: u8,
     outp: u8,
     cmd: u8,
-    buf: VecDeque<u8>,
+    kbd_cmd: u8,
+    aux_cmd: u8,
+    buf: VecDeque<(u8, bool)>,
     reset_evt: Arc<AtomicBool>,
     pic: Option<Arc<Mutex<Pic<B>>>>,
     irq_line: u8,
@@ -56,6 +58,8 @@ impl<B: HypervisorBackend> I8042Wrapper<B> {
         I8042Wrapper {
             control: CB_POST_OK | CB_KBD_INT | CB_AUX_DIS,
             cmd: 0,
+            kbd_cmd: 0,
+            aux_cmd: 0,
             outp: 0x0,
             status: SB_SYS | SB_KBD_LOCKED, // Start with self-test passed and UNLOCKED
             buf: VecDeque::new(),
@@ -65,32 +69,59 @@ impl<B: HypervisorBackend> I8042Wrapper<B> {
         }
     }
 
-    fn push_byte(&mut self, byte: u8, is_aux: bool) {
-        self.status |= SB_OUT_DATA_AVAIL;
-        if is_aux {
-            self.status |= SB_AUX_OUT_FULL;
+    fn update_front_status_and_irq(&mut self) {
+        if let Some(&(byte, is_aux)) = self.buf.front() {
+            self.status |= SB_OUT_DATA_AVAIL;
+            if is_aux {
+                self.status |= SB_AUX_OUT_FULL;
+            } else {
+                self.status &= !SB_AUX_OUT_FULL;
+            }
+
+            let ctrl_bit = if is_aux { CB_AUX_INT } else { CB_KBD_INT };
+            let irq = if is_aux { 12 } else { self.irq_line };
+
+            if let Some(pic) = self.pic.as_ref().filter(|_| (self.control & ctrl_bit) != 0)
+                && let Ok(mut p) = pic.lock()
+            {
+                debug!("I8042: Pulsing IRQ {irq} (val: {byte:#x}, aux: {is_aux})");
+                p.set_irq(irq, true);
+                p.set_irq(irq, false);
+            }
         } else {
-            self.status &= !SB_AUX_OUT_FULL;
+            self.status &= !(SB_OUT_DATA_AVAIL | SB_AUX_OUT_FULL);
         }
-        self.buf.push_back(byte);
+    }
 
-        // Trigger IRQ if enabled
-        let ctrl_bit = if is_aux { CB_AUX_INT } else { CB_KBD_INT };
-        let irq = if is_aux { 12 } else { self.irq_line };
+    const MAX_BUF_LEN: usize = 64;
 
-        if let Some(pic) = self.pic.as_ref().filter(|_| (self.control & ctrl_bit) != 0) {
-            let mut p = pic.lock().unwrap();
-            debug!("I8042: Pulsing IRQ {irq} (val: {byte:#x}, aux: {is_aux})");
-            p.set_irq(irq, true);
-            p.set_irq(irq, false);
+    fn push_byte(&mut self, byte: u8, is_aux: bool) {
+        if self.buf.len() >= Self::MAX_BUF_LEN {
+            return;
+        }
+        let was_empty = self.buf.is_empty();
+        self.buf.push_back((byte, is_aux));
+        if was_empty {
+            self.update_front_status_and_irq();
+        }
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8], is_aux: bool) {
+        let was_empty = self.buf.is_empty();
+        for &b in bytes {
+            if self.buf.len() >= Self::MAX_BUF_LEN {
+                break;
+            }
+            self.buf.push_back((b, is_aux));
+        }
+        if was_empty && !self.buf.is_empty() {
+            self.update_front_status_and_irq();
         }
     }
 
     fn pop_byte(&mut self) -> Option<u8> {
-        let res = self.buf.pop_front();
-        if self.buf.is_empty() {
-            self.status &= !(SB_OUT_DATA_AVAIL | SB_AUX_OUT_FULL);
-        }
+        let res = self.buf.pop_front().map(|(b, _)| b);
+        self.update_front_status_and_irq();
         res
     }
 
@@ -238,20 +269,85 @@ impl<B: HypervisorBackend> MutDevicePio for I8042Wrapper<B> {
                     self.cmd = 0;
                 }
                 CMD_AUX_WRITE => {
-                    // Send ACK back for the parameter
                     self.flush_buf();
-                    self.push_byte(0xFA, true);
-                    debug!("I8042: Forwarded data to AUX: {val:#x}, sending ACK");
+                    if val == 0xFF {
+                        // PS/2 Mouse Reset always aborts any pending parameter state
+                        self.aux_cmd = 0;
+                        self.push_bytes(&[0xFA, 0xAA, 0x00], true);
+                    } else if self.aux_cmd != 0 {
+                        // Parameter byte for prior AUX command (e.g., 0xE8/0xF3)
+                        self.aux_cmd = 0;
+                        self.push_byte(0xFA, true);
+                    } else {
+                        match val {
+                            0xF2 => {
+                                // Get Device ID -> ACK, Standard PS/2 Mouse ID (0x00)
+                                self.push_bytes(&[0xFA, 0x00], true);
+                            }
+                            0xE9 => {
+                                // Status Request -> ACK + 3 status bytes
+                                self.push_bytes(&[0xFA, 0x00, 0x02, 0x64], true);
+                            }
+                            0xEB => {
+                                // Read Data -> ACK + 3-byte idle packet
+                                self.push_bytes(&[0xFA, 0x08, 0x00, 0x00], true);
+                            }
+                            0xE8 | 0xF3 => {
+                                // Set Resolution / Sample Rate (expects 1 parameter byte)
+                                self.aux_cmd = val;
+                                self.push_byte(0xFA, true);
+                            }
+                            0xE6 | 0xE7 | 0xEA | 0xF0 | 0xF4 | 0xF5 | 0xF6 => {
+                                // Standard PS/2 mouse commands with no data payload
+                                self.push_byte(0xFA, true);
+                            }
+                            _ => {
+                                // Unknown/vendor command (e.g. TrackPoint 0xE1) -> NAK/Resend
+                                self.push_byte(0xFE, true);
+                            }
+                        }
+                    }
+                    debug!("I8042: Forwarded data to AUX: {val:#x}");
                     self.cmd = 0;
                 }
                 0 => {
-                    // Raw keyboard data (likely scancode command)
-                    // We just ACK it to make Linux happy if it's probing.
-                    // But ONLY if not disabled.
+                    // Raw keyboard data (AT/PS2 keyboard command or parameter)
                     if (self.control & CB_KBD_DIS) == 0 {
                         self.flush_buf();
-                        self.push_byte(0xFA, false);
-                        debug!("I8042: Keyboard Reset/Cmd {val:#x}, sending ACK");
+                        if val == 0xFF {
+                            // Reset always aborts any pending parameter state
+                            self.kbd_cmd = 0;
+                            self.push_bytes(&[0xFA, 0xAA], false);
+                        } else if self.kbd_cmd != 0 {
+                            let prev = self.kbd_cmd;
+                            self.kbd_cmd = 0;
+                            if prev == 0xF0 && val == 0x00 {
+                                // Get current scancode set -> ACK + Set 2
+                                self.push_bytes(&[0xFA, 0x02], false);
+                            } else {
+                                self.push_byte(0xFA, false);
+                            }
+                        } else {
+                            match val {
+                                0xF2 => {
+                                    // Identify -> ACK + MF2 keyboard ID (0xAB, 0x83)
+                                    self.push_bytes(&[0xFA, 0xAB, 0x83], false);
+                                }
+                                0xEE => {
+                                    // Echo -> 0xEE
+                                    self.push_byte(0xEE, false);
+                                }
+                                0xED | 0xF0 | 0xF3 => {
+                                    // Commands taking 1 parameter byte (LEDs, scancode set, typematic)
+                                    self.kbd_cmd = val;
+                                    self.push_byte(0xFA, false);
+                                }
+                                _ => {
+                                    self.push_byte(0xFA, false);
+                                }
+                            }
+                        }
+                        debug!("I8042: Keyboard Cmd/Data {val:#x} handled");
                     } else {
                         debug!("I8042: Keyboard Data {val:#x} ignored (disabled)");
                     }
@@ -320,5 +416,62 @@ mod tests {
         i8042.pio_read(PioAddress(0x60), 0, &mut res);
 
         assert_eq!(res[0], 0xAA);
+    }
+
+    #[test]
+    fn test_i8042_ps2_identify_and_reset() {
+        let reset_evt = Arc::new(AtomicBool::new(false));
+        let mut i8042 = I8042Wrapper::<MockBackend>::new(reset_evt, None, 1);
+
+        // Keyboard Identify (0xF2) -> 0xFA, 0xAB, 0x83
+        i8042.pio_write(PioAddress(0x60), 0, &[0xF2]);
+        let mut out = [0u8; 3];
+        for b in &mut out {
+            let mut st = [0u8];
+            i8042.pio_read(PioAddress(0x64), 0, &mut st);
+            assert_ne!(st[0] & SB_OUT_DATA_AVAIL, 0);
+            assert_eq!(st[0] & SB_AUX_OUT_FULL, 0);
+            i8042.pio_read(PioAddress(0x60), 0, std::slice::from_mut(b));
+        }
+        assert_eq!(out, [0xFA, 0xAB, 0x83]);
+
+        // AUX Mouse Identify (0xD4 then 0xF2) -> 0xFA, 0x00 with AUX status bit set
+        i8042.pio_write(PioAddress(0x64), 0, &[CMD_AUX_WRITE]);
+        i8042.pio_write(PioAddress(0x60), 0, &[0xF2]);
+        let mut aux_out = [0u8; 2];
+        for b in &mut aux_out {
+            let mut st = [0u8];
+            i8042.pio_read(PioAddress(0x64), 0, &mut st);
+            assert_ne!(st[0] & SB_OUT_DATA_AVAIL, 0);
+            assert_ne!(st[0] & SB_AUX_OUT_FULL, 0);
+            i8042.pio_read(PioAddress(0x60), 0, std::slice::from_mut(b));
+        }
+        assert_eq!(aux_out, [0xFA, 0x00]);
+
+        // Reset (0xFF) must abort a pending parameter command (0xF3) on both KBD and AUX
+        i8042.pio_write(PioAddress(0x60), 0, &[0xF3]);
+        let mut ack = [0u8];
+        i8042.pio_read(PioAddress(0x60), 0, &mut ack);
+        assert_eq!(ack[0], 0xFA);
+
+        i8042.pio_write(PioAddress(0x60), 0, &[0xFF]);
+        let mut kbd_reset = [0u8; 2];
+        for b in &mut kbd_reset {
+            i8042.pio_read(PioAddress(0x60), 0, std::slice::from_mut(b));
+        }
+        assert_eq!(kbd_reset, [0xFA, 0xAA]);
+
+        i8042.pio_write(PioAddress(0x64), 0, &[CMD_AUX_WRITE]);
+        i8042.pio_write(PioAddress(0x60), 0, &[0xF3]);
+        i8042.pio_read(PioAddress(0x60), 0, &mut ack);
+        assert_eq!(ack[0], 0xFA);
+
+        i8042.pio_write(PioAddress(0x64), 0, &[CMD_AUX_WRITE]);
+        i8042.pio_write(PioAddress(0x60), 0, &[0xFF]);
+        let mut aux_reset = [0u8; 3];
+        for b in &mut aux_reset {
+            i8042.pio_read(PioAddress(0x60), 0, std::slice::from_mut(b));
+        }
+        assert_eq!(aux_reset, [0xFA, 0xAA, 0x00]);
     }
 }

@@ -3,7 +3,7 @@ pub enum VmExit {
     Io {
         port: u16,
         is_in: bool,
-        data: Vec<u8>,
+        data: [u8; 8],
         op_size: u8,
         npc: u64,
     },
@@ -24,7 +24,10 @@ pub enum VmExit {
         npc: u64,
     },
     Interrupted,
-    Halted,
+    Halted {
+        /// True when `RFLAGS.IF == 0` (permanent halt: `cli; hlt` in Linux `halt` / `panic`).
+        interrupts_disabled: bool,
+    },
     Monitor {
         npc: u64,
     },
@@ -34,6 +37,26 @@ pub enum VmExit {
     InterruptWindow,
     Shutdown,
     Unknown(u64),
+}
+
+impl VmExit {
+    /// Return a static, allocation-free discriminant name for stats/metrics.
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Io { .. } => "Io",
+            Self::Memory { .. } => "Memory",
+            Self::RdMsr { .. } => "RdMsr",
+            Self::WrMsr { .. } => "WrMsr",
+            Self::Interrupted => "Interrupted",
+            Self::Halted { .. } => "Halted",
+            Self::Monitor { .. } => "Monitor",
+            Self::Mwait { .. } => "Mwait",
+            Self::InterruptWindow => "InterruptWindow",
+            Self::Shutdown => "Shutdown",
+            Self::Unknown(_) => "Unknown",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +70,11 @@ pub enum VmAction {
         advance_rip: u64,
     },
     SetRip(u64),
+    /// Write RDMSR result into EAX/EDX and set RIP to `next_rip` in a single GPRS round-trip.
+    WriteRdmsr {
+        val: u64,
+        next_rip: u64,
+    },
     WriteRegMasked {
         reg: usize,
         val: u64,

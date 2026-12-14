@@ -214,9 +214,9 @@ pub fn write_mp_table(mem: &GuestMemoryMmap, base_addr: u64, cpus: u8) -> anyhow
         let src_irq = slot << 2;
 
         let dst_pin = match slot {
-            2 => 5,
-            3 => 11,
-            4 => 9,
+            crate::os::acpi::PCI_SLOT_CONSOLE => crate::os::acpi::PCI_IRQ_CONSOLE,
+            crate::os::acpi::PCI_SLOT_RNG => crate::os::acpi::PCI_IRQ_RNG,
+            crate::os::acpi::PCI_SLOT_BLK => crate::os::acpi::PCI_IRQ_BLK,
             _ => 10 + (slot % 4), // Fallback for others
         };
 

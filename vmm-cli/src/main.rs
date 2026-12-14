@@ -20,7 +20,7 @@ struct Args {
     /// Kernel command line parameters
     #[arg(
         long,
-        default_value = "console=ttyS0 earlyprintk=serial i8042.nopnp i8042.noaux reboot=k panic=1 pci=conf1"
+        default_value = "console=ttyS0 reboot=k panic=1 pci=conf1"
     )]
     cmdline: String,
 
@@ -184,37 +184,30 @@ fn main() -> anyhow::Result<()> {
         });
 
         let tx_stats = tx.clone();
-        let mut local_exits: std::collections::HashMap<String, u64> =
+        let mut local_exits: std::collections::HashMap<&'static str, u64> =
             std::collections::HashMap::new();
-        let mut local_count = 0;
+        let mut local_count = 0u64;
 
-        let stats_cb = Box::new(move |event| {
-            match event {
-                vmm::system::vmachine::runner::VmStatsEvent::Exit(reason) => {
-                    *local_exits.entry(reason.clone()).or_insert(0) += 1;
-                    local_count += 1;
+        let stats_cb = Box::new(move |event| match event {
+            vmm::system::vmachine::runner::VmStatsEvent::Exit(reason) => {
+                *local_exits.entry(reason).or_insert(0) += 1;
+                local_count += 1;
 
-                    if local_count >= 10000 {
-                        log::debug!("VMM HEARTBEAT: 10000 exits handled");
-                        for (k, v) in local_exits.drain() {
-                            log::debug!("  Exit: {k} count: {v}");
-                            for _ in 0..v {
-                                let _ = tx_stats.send(UiEvent::Exit(k.clone()));
-                            }
-                        }
-                        local_count = 0;
-                    }
-                }
-                vmm::system::vmachine::runner::VmStatsEvent::Halted(is_halted) => {
-                    let _ = tx_stats.send(UiEvent::Halted(is_halted));
-                    // Flush exits too
+                if local_count >= 10000 {
+                    log::debug!("VMM HEARTBEAT: 10000 exits handled");
                     for (k, v) in local_exits.drain() {
-                        for _ in 0..v {
-                            let _ = tx_stats.send(UiEvent::Exit(k.clone()));
-                        }
+                        log::debug!("  Exit: {k} count: {v}");
+                        let _ = tx_stats.send(UiEvent::Exit(k, v));
                     }
                     local_count = 0;
                 }
+            }
+            vmm::system::vmachine::runner::VmStatsEvent::Halted(is_halted) => {
+                let _ = tx_stats.send(UiEvent::Halted(is_halted));
+                for (k, v) in local_exits.drain() {
+                    let _ = tx_stats.send(UiEvent::Exit(k, v));
+                }
+                local_count = 0;
             }
         });
 
@@ -238,7 +231,12 @@ fn main() -> anyhow::Result<()> {
             eprintln!("Guest Error: {e}");
         }
     } else {
-        println!("VMM-CLI: Calling guest.run()...");
+        println!("VMM-CLI: Calling guest.run() (press Ctrl-A x to exit)...");
+
+        // Put terminal in raw mode (without mouse tracking) for non-debug runs
+        // so that the host terminal doesn't line buffer or echo input.
+        let _raw_guard = ui::RawMode::enable(false).ok();
+
         if let Err(e) = guest.run(
             &mut vcpu,
             &guest_mem,

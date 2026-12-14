@@ -1,6 +1,8 @@
 use crate::system::Machine;
 use crate::system::backend::{HypervisorBackend, NvmmCpuidEntry};
-use crate::system::nvmm::sys::{NVMM_X64_STATE_ALL, NVMM_X64_STATE_GPRS, NvmmX64State};
+use crate::system::nvmm::sys::{
+    NVMM_X64_STATE_ALL, NVMM_X64_STATE_GPRS, NVMM_X64_STATE_INTR, NvmmX64State,
+};
 use crate::system::vmachine::regs;
 use crate::system::vmachine::runner::VcpuRunner;
 use crate::types::VmExit;
@@ -218,14 +220,15 @@ impl<'a, B: HypervisorBackend> Vcpu<'a, B> {
     }
 
     pub fn advance_rip(&mut self, len: u64) -> Result<()> {
-        let mut state = self.get_state(NVMM_X64_STATE_ALL)?;
+        let flags = NVMM_X64_STATE_GPRS | NVMM_X64_STATE_INTR;
+        let mut state = self.get_state(flags)?;
         state.gprs[regs::GPR_RIP] += len;
 
         // Reset flags that are normally cleared after an instruction executes successfully
         state.gprs[regs::GPR_RFLAGS] &= !0x10000; // Clear RF (Resume Flag)
         state.intr.set_int_shadow(false);
 
-        self.set_state(&state, NVMM_X64_STATE_ALL)
+        self.set_state(&state, flags)
     }
 }
 
@@ -259,13 +262,12 @@ unsafe impl<B: HypervisorBackend> Sync for VcpuInjector<B> {}
 
 impl<B: HypervisorBackend> VcpuInjector<B> {
     pub fn inject_interrupt(&mut self, vector: u8) -> Result<()> {
-        // Increment interrupt request count to avoid race condition with HLT
-        self.interrupt_request_count.fetch_add(1, Ordering::Relaxed);
-        //log::info!("VMM: Injecting Interrupt Vector {vector}");
+        // Increment interrupt request count with Release ordering so device state writes
+        // are visible to the VCPU thread observing the count with Acquire ordering.
+        self.interrupt_request_count.fetch_add(1, Ordering::Release);
 
         // Wake up if halted
-        {
-            let mut halted = self.halted.lock().unwrap();
+        if let Ok(mut halted) = self.halted.lock() {
             *halted = false;
             self.condvar.notify_all();
         }
@@ -284,12 +286,11 @@ impl<B: HypervisorBackend> VcpuInjector<B> {
 
     /// Kick the VCPU out of Halt state and execution.
     pub fn kick(&self) -> Result<()> {
-        // Increment interrupt request count to avoid race condition with HLT
-        self.interrupt_request_count.fetch_add(1, Ordering::Relaxed);
+        // Increment interrupt request count with Release ordering to pair with Acquire in runner.
+        self.interrupt_request_count.fetch_add(1, Ordering::Release);
 
         // Wake up if halted
-        {
-            let mut halted = self.halted.lock().unwrap();
+        if let Ok(mut halted) = self.halted.lock() {
             *halted = false;
             self.condvar.notify_all();
         }

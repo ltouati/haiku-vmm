@@ -48,7 +48,9 @@ const RTC_REG_D_VRT: u8 = 0x80; // RAM and time valid
 use crate::devices::ioapic::Ioapic;
 use crate::devices::pic::Pic;
 use crate::system::backend::HypervisorBackend;
+use crate::system::vmachine::vcpu::VcpuInjector;
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// CMOS/RTC device commonly seen on x86 I/O port 0x70/0x71.
 pub struct Cmos<B: HypervisorBackend> {
@@ -56,6 +58,7 @@ pub struct Cmos<B: HypervisorBackend> {
     data: [u8; DATA_LEN],
     pic: Option<Arc<Mutex<Pic<B>>>>,
     ioapic: Option<Arc<Mutex<Ioapic<B>>>>,
+    injector: Option<VcpuInjector<B>>,
 }
 
 impl<B: HypervisorBackend> Cmos<B> {
@@ -111,7 +114,12 @@ impl<B: HypervisorBackend> Cmos<B> {
             data,
             pic,
             ioapic,
+            injector: None,
         }
+    }
+
+    pub fn set_injector(&mut self, injector: VcpuInjector<B>) {
+        self.injector = Some(injector);
     }
 
     /// Convert a value to BCD format
@@ -149,19 +157,31 @@ impl<B: HypervisorBackend> Cmos<B> {
         if is_bcd { Self::to_bcd(value) } else { value }
     }
 
+    /// Route IRQ 8 through PIC (which also updates IOAPIC), falling back to IOAPIC only if PIC is absent.
+    fn set_irq(&self, level: bool) {
+        if let Some(pic) = &self.pic {
+            if let Ok(mut pic_locked) = pic.lock() {
+                pic_locked.set_irq(8, level);
+            }
+        } else if let Some(ioapic) = &self.ioapic
+            && let Ok(mut ioapic_locked) = ioapic.lock()
+        {
+            ioapic_locked.set_irq(8, level);
+        }
+    }
+
     pub fn tick_seconds(&mut self) {
+        // Only tick if the guest has actually enabled one of the interrupt sources (UIE, PIE, AIE).
         let interrupts_enabled = (self.data[RTC_REG_B as usize] & 0x70) != 0;
         if interrupts_enabled {
+            log::debug!("CMOS: tick_seconds() - Firing IRQ 8");
             self.data[RTC_REG_C as usize] |= 0x90; // IRQF | UF
-            if let Some(pic) = &self.pic {
-                if let Ok(mut pic_locked) = pic.lock() {
-                    pic_locked.set_irq(8, true);
-                }
-            }
-            if let Some(ioapic) = &self.ioapic {
-                if let Ok(mut ioapic_locked) = ioapic.lock() {
-                    ioapic_locked.set_irq(8, true);
-                }
+            // Pulse edge-triggered IRQ 8 high then low synchronously so the kernel irqchip
+            // latches the rising edge without leaving the line stuck high or spawning threads.
+            self.set_irq(true);
+            self.set_irq(false);
+            if let Some(inj) = &self.injector {
+                let _ = inj.kick();
             }
         }
     }
@@ -194,23 +214,22 @@ impl<B: HypervisorBackend> MutDevicePio for Cmos<B> {
                         self.read_time_register(self.index)
                     }
 
-                    // Status Register A - no update in progress
-                    RTC_REG_A => self.data[RTC_REG_A as usize] & !RTC_REG_A_UIP,
+                    // Status Register A - toggle UIP so hwclock directisa works
+                    RTC_REG_A => {
+                        let ms = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .subsec_millis();
+                        // UIP is 1 for ~240usec on real hardware, but 50ms is enough to unblock hwclock polling loops.
+                        let uip = if ms > 950 { RTC_REG_A_UIP } else { 0 };
+                        (self.data[RTC_REG_A as usize] & !RTC_REG_A_UIP) | uip
+                    }
 
                     // Status Register C - reading clears interrupt flags
                     RTC_REG_C => {
                         let val = self.data[RTC_REG_C as usize];
                         self.data[RTC_REG_C as usize] = 0;
-                        if let Some(pic) = &self.pic {
-                            if let Ok(mut pic_locked) = pic.lock() {
-                                pic_locked.set_irq(8, false);
-                            }
-                        }
-                        if let Some(ioapic) = &self.ioapic {
-                            if let Ok(mut ioapic_locked) = ioapic.lock() {
-                                ioapic_locked.set_irq(8, false);
-                            }
-                        }
+                        self.set_irq(false);
                         val
                     }
 
@@ -255,9 +274,19 @@ impl<B: HypervisorBackend> MutDevicePio for Cmos<B> {
                         let pie = (value & 0x40) != 0;
                         let old_pie = (old_b & 0x40) != 0;
 
+                        // Check if ANY interrupts are enabled now vs before
+                        let interrupts_enabled = (value & 0x70) != 0;
+                        let old_interrupts_enabled = (old_b & 0x70) != 0;
+
                         if (uie && !old_uie) || (pie && !old_pie) {
-                            log::info!("CMOS: UIE or PIE enabled! uie={} pie={}", uie, pie);
+                            log::info!("CMOS: UIE or PIE enabled! uie={uie} pie={pie}");
                             self.tick_seconds();
+                        } else if !interrupts_enabled && old_interrupts_enabled {
+                            // If the guest disables all interrupts, ensure the IRQ line is pulled low
+                            // and REG_C is cleared. This prevents the line from staying high forever
+                            // (which would break the next edge-triggered interrupt).
+                            self.data[RTC_REG_C as usize] = 0;
+                            self.set_irq(false);
                         }
                     }
 
@@ -351,5 +380,25 @@ mod tests {
             | ((cmos.data[0x5c] as u32) << 8)
             | ((cmos.data[0x5d] as u32) << 16);
         assert_eq!(high_mem, 0x4000);
+    }
+
+    #[test]
+    fn test_cmos_rtc_tick_and_clear() {
+        let mut cmos =
+            Cmos::<crate::system::backend::MockBackend>::new(512 * 1024 * 1024, 0, None, None);
+        let mut data = [0u8];
+
+        // Enable UIE (bit 4) in Status Register B
+        cmos.pio_write(PioAddress(0x70), 0, &[RTC_REG_B]);
+        cmos.pio_write(PioAddress(0x70), 1, &[0x12]);
+
+        // Reading Status Register C should report IRQF | UF (0x90) and clear it
+        cmos.pio_write(PioAddress(0x70), 0, &[RTC_REG_C]);
+        cmos.pio_read(PioAddress(0x70), 1, &mut data);
+        assert_eq!(data[0], 0x90);
+
+        // Second read should be 0
+        cmos.pio_read(PioAddress(0x70), 1, &mut data);
+        assert_eq!(data[0], 0x00);
     }
 }

@@ -1,8 +1,9 @@
 use crate::system::backend::HypervisorBackend;
-use crate::system::nvmm::sys::NVMM_X64_STATE_ALL;
-use crate::system::vmachine::regs; // Unused if impl commented out
+use crate::system::nvmm::sys::{NVMM_X64_STATE_CRS, NVMM_X64_STATE_GPRS, NVMM_X64_STATE_SEGS};
+use crate::system::vmachine::regs;
 use crate::system::vmachine::runner::VcpuRunner;
 use crate::types::VmExit;
+use crate::utils::translate_gva;
 use gdbstub::common::Signal;
 use gdbstub::target;
 use gdbstub::target::TargetError;
@@ -76,17 +77,17 @@ impl<B: HypervisorBackend, M: GuestMemory> SingleThreadSingleStep
     fn step(&mut self, _signal: Option<Signal>) -> Result<(), Self::Error> {
         // Single Step logic
         // 1. Set TF
-        let mut state = self.runner.vcpu.get_state(NVMM_X64_STATE_ALL)?;
+        let mut state = self.runner.vcpu.get_state(NVMM_X64_STATE_GPRS)?;
         state.gprs[regs::GPR_RFLAGS] |= 1 << 8; // Set TF
-        self.runner.vcpu.set_state(&state, NVMM_X64_STATE_ALL)?;
+        self.runner.vcpu.set_state(&state, NVMM_X64_STATE_GPRS)?;
 
         // 2. Step
         let exit_result = self.runner.step()?;
 
         // 3. Clear TF
-        let mut state = self.runner.vcpu.get_state(NVMM_X64_STATE_ALL)?;
+        let mut state = self.runner.vcpu.get_state(NVMM_X64_STATE_GPRS)?;
         state.gprs[regs::GPR_RFLAGS] &= !(1 << 8); // Clear TF
-        self.runner.vcpu.set_state(&state, NVMM_X64_STATE_ALL)?;
+        self.runner.vcpu.set_state(&state, NVMM_X64_STATE_GPRS)?;
 
         // 4. Return result
         if let Some(exit) = exit_result {
@@ -105,7 +106,7 @@ impl<B: HypervisorBackend, M: GuestMemory> SingleThreadBase for VmmGdbTarget<'_,
         let state = self
             .runner
             .vcpu
-            .get_state(NVMM_X64_STATE_ALL)
+            .get_state(NVMM_X64_STATE_GPRS | NVMM_X64_STATE_SEGS)
             .map_err(TargetError::Fatal)?;
 
         regs.regs = [
@@ -145,7 +146,7 @@ impl<B: HypervisorBackend, M: GuestMemory> SingleThreadBase for VmmGdbTarget<'_,
         let mut state = self
             .runner
             .vcpu
-            .get_state(NVMM_X64_STATE_ALL)
+            .get_state(NVMM_X64_STATE_GPRS)
             .map_err(TargetError::Fatal)?;
 
         state.gprs[regs::GPR_RAX] = regs.regs[0];
@@ -171,22 +172,78 @@ impl<B: HypervisorBackend, M: GuestMemory> SingleThreadBase for VmmGdbTarget<'_,
 
         self.runner
             .vcpu
-            .set_state(&state, NVMM_X64_STATE_ALL)
+            .set_state(&state, NVMM_X64_STATE_GPRS)
             .map_err(TargetError::Fatal)?;
         Ok(())
     }
 
     fn read_addrs(&mut self, start_addr: u64, data: &mut [u8]) -> TargetResult<usize, Self> {
-        self.guest_mem
-            .read_slice(data, vm_memory::GuestAddress(start_addr))
-            .map_err(|e| TargetError::Fatal(anyhow::anyhow!(e)))?;
+        let state = self
+            .runner
+            .vcpu
+            .get_state(NVMM_X64_STATE_CRS)
+            .map_err(TargetError::Fatal)?;
+        let paging_enabled = (state.crs[regs::CR0] & regs::CR0_PG) != 0;
+        let cr3 = state.crs[regs::CR3];
+
+        let mut offset = 0usize;
+        while offset < data.len() {
+            let cur_addr = start_addr.wrapping_add(offset as u64);
+            let page_rem = (0x1000 - (cur_addr & 0xfff)) as usize;
+            let chunk_len = std::cmp::min(data.len() - offset, page_rem);
+
+            let gpa = if paging_enabled {
+                let Some(gpa) = translate_gva(self.guest_mem, cr3, cur_addr) else {
+                    return Err(TargetError::Errno(14)); // EFAULT
+                };
+                gpa
+            } else {
+                cur_addr
+            };
+
+            self.guest_mem
+                .read_slice(
+                    &mut data[offset..offset + chunk_len],
+                    vm_memory::GuestAddress(gpa),
+                )
+                .map_err(|_| TargetError::Errno(14))?;
+            offset += chunk_len;
+        }
         Ok(data.len())
     }
 
     fn write_addrs(&mut self, start_addr: u64, data: &[u8]) -> TargetResult<(), Self> {
-        self.guest_mem
-            .write_slice(data, vm_memory::GuestAddress(start_addr))
-            .map_err(|e| TargetError::Fatal(anyhow::anyhow!(e)))?;
+        let state = self
+            .runner
+            .vcpu
+            .get_state(NVMM_X64_STATE_CRS)
+            .map_err(TargetError::Fatal)?;
+        let paging_enabled = (state.crs[regs::CR0] & regs::CR0_PG) != 0;
+        let cr3 = state.crs[regs::CR3];
+
+        let mut offset = 0usize;
+        while offset < data.len() {
+            let cur_addr = start_addr.wrapping_add(offset as u64);
+            let page_rem = (0x1000 - (cur_addr & 0xfff)) as usize;
+            let chunk_len = std::cmp::min(data.len() - offset, page_rem);
+
+            let gpa = if paging_enabled {
+                let Some(gpa) = translate_gva(self.guest_mem, cr3, cur_addr) else {
+                    return Err(TargetError::Errno(14)); // EFAULT
+                };
+                gpa
+            } else {
+                cur_addr
+            };
+
+            self.guest_mem
+                .write_slice(
+                    &data[offset..offset + chunk_len],
+                    vm_memory::GuestAddress(gpa),
+                )
+                .map_err(|_| TargetError::Errno(14))?;
+            offset += chunk_len;
+        }
         Ok(())
     }
 

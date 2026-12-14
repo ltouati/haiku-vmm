@@ -38,9 +38,9 @@ pub const GPR_RFLAGS: usize = 17;
 pub fn reg_to_gpr(reg: iced_x86::Register) -> usize {
     use iced_x86::Register;
     match reg {
-        Register::RCX | Register::ECX | Register::CX | Register::CL => GPR_RCX,
-        Register::RDX | Register::EDX | Register::DX | Register::DL => GPR_RDX,
-        Register::RBX | Register::EBX | Register::BX | Register::BL => GPR_RBX,
+        Register::RCX | Register::ECX | Register::CX | Register::CL | Register::CH => GPR_RCX,
+        Register::RDX | Register::EDX | Register::DX | Register::DL | Register::DH => GPR_RDX,
+        Register::RBX | Register::EBX | Register::BX | Register::BL | Register::BH => GPR_RBX,
         Register::RSP | Register::ESP | Register::SP | Register::SPL => GPR_RSP,
         Register::RBP | Register::EBP | Register::BP | Register::BPL => GPR_RBP,
         Register::RSI | Register::ESI | Register::SI | Register::SIL => GPR_RSI,
@@ -54,6 +54,130 @@ pub fn reg_to_gpr(reg: iced_x86::Register) -> usize {
         Register::R14 | Register::R14D | Register::R14W | Register::R14L => GPR_R14,
         Register::R15 | Register::R15D | Register::R15W | Register::R15L => GPR_R15,
         _ => GPR_RAX,
+    }
+}
+
+/// Return `(gpr_index, bitmask, bit_shift)` for writing a value into `reg`.
+/// High-byte registers (`AH`/`CH`/`DH`/`BH`) use mask `0xFF00` and shift `8`.
+/// 32-bit and 64-bit registers use `u64::MAX` (x86-64 zero-extends 32-bit writes).
+#[must_use]
+pub fn reg_write_mask_and_shift(reg: iced_x86::Register) -> (usize, u64, u32) {
+    use iced_x86::Register;
+    let gpr = reg_to_gpr(reg);
+    match reg {
+        Register::AH | Register::CH | Register::DH | Register::BH => (gpr, 0xFF00, 8),
+        Register::AL
+        | Register::CL
+        | Register::DL
+        | Register::BL
+        | Register::SPL
+        | Register::BPL
+        | Register::SIL
+        | Register::DIL
+        | Register::R8L
+        | Register::R9L
+        | Register::R10L
+        | Register::R11L
+        | Register::R12L
+        | Register::R13L
+        | Register::R14L
+        | Register::R15L => (gpr, 0xFF, 0),
+        Register::AX
+        | Register::CX
+        | Register::DX
+        | Register::BX
+        | Register::SP
+        | Register::BP
+        | Register::SI
+        | Register::DI
+        | Register::R8W
+        | Register::R9W
+        | Register::R10W
+        | Register::R11W
+        | Register::R12W
+        | Register::R13W
+        | Register::R14W
+        | Register::R15W => (gpr, 0xFFFF, 0),
+        _ => (gpr, u64::MAX, 0),
+    }
+}
+
+/// Extract the value of an x86 GPR (including `AH`/`CH`/`DH`/`BH`, 8/16/32/64-bit sub-registers).
+#[must_use]
+pub fn read_gpr_reg(gprs: &[u64; 18], reg: iced_x86::Register) -> u64 {
+    use iced_x86::Register;
+    let raw = gprs[reg_to_gpr(reg)];
+    match reg {
+        Register::AH | Register::CH | Register::DH | Register::BH => (raw >> 8) & 0xFF,
+        Register::AL
+        | Register::CL
+        | Register::DL
+        | Register::BL
+        | Register::SPL
+        | Register::BPL
+        | Register::SIL
+        | Register::DIL
+        | Register::R8L
+        | Register::R9L
+        | Register::R10L
+        | Register::R11L
+        | Register::R12L
+        | Register::R13L
+        | Register::R14L
+        | Register::R15L => raw & 0xFF,
+        Register::AX
+        | Register::CX
+        | Register::DX
+        | Register::BX
+        | Register::SP
+        | Register::BP
+        | Register::SI
+        | Register::DI
+        | Register::R8W
+        | Register::R9W
+        | Register::R10W
+        | Register::R11W
+        | Register::R12W
+        | Register::R13W
+        | Register::R14W
+        | Register::R15W => raw & 0xFFFF,
+        Register::EAX
+        | Register::ECX
+        | Register::EDX
+        | Register::EBX
+        | Register::ESP
+        | Register::EBP
+        | Register::ESI
+        | Register::EDI
+        | Register::R8D
+        | Register::R9D
+        | Register::R10D
+        | Register::R11D
+        | Register::R12D
+        | Register::R13D
+        | Register::R14D
+        | Register::R15D => raw & 0xFFFF_FFFF,
+        _ => raw,
+    }
+}
+
+/// Sign-extend an MMIO read value when the decoded instruction is `MOVSX` / `MOVSXD`.
+#[must_use]
+pub fn extend_mmio_read(instruction: Option<iced_x86::Instruction>, raw: u64, size: usize) -> u64 {
+    let is_sign_ext = instruction.is_some_and(|i| {
+        matches!(
+            i.mnemonic(),
+            iced_x86::Mnemonic::Movsx | iced_x86::Mnemonic::Movsxd
+        )
+    });
+    if !is_sign_ext {
+        return raw;
+    }
+    match size {
+        1 => (raw as i8) as i64 as u64,
+        2 => (raw as i16) as i64 as u64,
+        4 => (raw as i32) as i64 as u64,
+        _ => raw,
     }
 }
 
@@ -148,6 +272,32 @@ mod tests {
 
         assert_eq!(reg_to_gpr(Register::R15), GPR_R15);
         assert_eq!(reg_to_gpr(Register::R15L), GPR_R15);
+
+        assert_eq!(reg_to_gpr(Register::AH), GPR_RAX);
+        assert_eq!(reg_to_gpr(Register::BH), GPR_RBX);
+        assert_eq!(reg_to_gpr(Register::CH), GPR_RCX);
+        assert_eq!(reg_to_gpr(Register::DH), GPR_RDX);
+
+        let mut gprs = [0u64; 18];
+        gprs[GPR_RCX] = 0x1122_3344_5566_7788;
+        assert_eq!(read_gpr_reg(&gprs, Register::CL), 0x88);
+        assert_eq!(read_gpr_reg(&gprs, Register::CH), 0x77);
+        assert_eq!(read_gpr_reg(&gprs, Register::CX), 0x7788);
+        assert_eq!(read_gpr_reg(&gprs, Register::ECX), 0x5566_7788);
+        assert_eq!(read_gpr_reg(&gprs, Register::RCX), 0x1122_3344_5566_7788);
+
+        assert_eq!(reg_write_mask_and_shift(Register::CH), (GPR_RCX, 0xFF00, 8));
+        assert_eq!(reg_write_mask_and_shift(Register::CL), (GPR_RCX, 0xFF, 0));
+        assert_eq!(reg_write_mask_and_shift(Register::CX), (GPR_RCX, 0xFFFF, 0));
+        assert_eq!(
+            reg_write_mask_and_shift(Register::ECX),
+            (GPR_RCX, u64::MAX, 0)
+        );
+
+        let mut dec = iced_x86::Decoder::with_ip(64, &[0x48, 0x0F, 0xBE, 0x03], 0, 0);
+        let movsx = dec.iter().next(); // movsx rax, byte ptr [rbx]
+        assert_eq!(extend_mmio_read(movsx, 0x80, 1), u64::MAX - 0x7F);
+        assert_eq!(extend_mmio_read(movsx, 0x7F, 1), 0x7F);
 
         // RIP is not a GPR in reg_to_gpr match
         assert_eq!(reg_to_gpr(Register::RIP), GPR_RAX); // Default case

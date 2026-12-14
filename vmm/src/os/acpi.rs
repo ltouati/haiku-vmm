@@ -257,15 +257,43 @@ const MOU0_AML: &[u8] = &[
             0x79, 0x00,
 ];
 
+// Shared PCI slot -> GSI routing table (single source of truth for ACPI _PRT, MADT, MP Table, and Linux64Guest)
+pub const PCI_SLOT_CONSOLE: u8 = 2;
+pub const PCI_IRQ_CONSOLE: u8 = 5;
+pub const PCI_SLOT_RNG: u8 = 3;
+pub const PCI_IRQ_RNG: u8 = 11;
+pub const PCI_SLOT_BLK: u8 = 4;
+pub const PCI_IRQ_BLK: u8 = 9;
+
+// AML source (for reference):
+//   Scope(_SB) {
+//     Device(PCI0) {
+//       Name(_HID, EisaId("PNP0A03"))
+//       Name(_ADR, 0)
+//       Name(_BBN, 0)
+//       Name(_PRT, Package(3) {
+//         Package(4) { 0x0002FFFF, 0, 0, 5  }, // Slot 2 INT A -> GSI 5  (VirtIO Console)
+//         Package(4) { 0x0003FFFF, 0, 0, 11 }, // Slot 3 INT A -> GSI 11 (VirtIO RNG)
+//         Package(4) { 0x0004FFFF, 0, 0, 9  }, // Slot 4 INT A -> GSI 9  (VirtIO Block)
+//       })
+//     }
+//   }
+//
+// PkgLength accounting (2-byte PkgLength when >= 64):
+//   Inner Package(4) : 1 (PkgLen=0x0B) + 1 (NumElem=4) + 5 (DWord) + 1 (0) + 1 (0) + 2 (Byte) = 11 (12 w/ op)
+//   Outer Package(3) : 1 (PkgLen=0x26) + 1 (NumElem=3) + 3*12 = 38 (39 w/ op)
+//   Name(_PRT, ...)  : 5 + 39 = 44 bytes
+//   Device(PCI0)     : 2 (PkgLen=74=0x4A -> [0x4A, 0x04]) + 4 ("PCI0") + 24 + 44 = 74 (76 w/ ExtOp+DeviceOp)
+//   Scope(_SB)       : 2 (PkgLen=82=0x52 -> [0x42, 0x05]) + 4 ("_SB_") + 76 = 82 (83 w/ ScopeOp)
 #[rustfmt::skip]
 const PCI0_AML: &[u8] = &[
     // Scope(_SB)
-    0x10, 0x24,                               // ScopeOp, PkgLength=36
+    0x10, 0x42, 0x05,                         // ScopeOp, PkgLength=82 (0x52)
     0x5F, 0x53, 0x42, 0x5F,                   // "_SB_"
 
         // Device(PCI0)
         0x5B, 0x82,                           // ExtOpPrefix + DeviceOp
-        0x1D,                                 // PkgLength=29
+        0x4A, 0x04,                           // PkgLength=74 (0x4A)
         0x50, 0x43, 0x49, 0x30,               // "PCI0"
 
             // Name(_HID, EisaId("PNP0A03"))
@@ -279,6 +307,16 @@ const PCI0_AML: &[u8] = &[
             // Name(_BBN, 0)
             0x08, 0x5F, 0x42, 0x42, 0x4E,
             0x0A, 0x00,
+
+            // Name(_PRT, Package(3) { ... })
+            0x08, 0x5F, 0x50, 0x52, 0x54,
+            0x12, 0x26, 0x03,                 // PackageOp, PkgLength=38, NumElements=3
+                // Slot 2, INTA -> GSI 5
+                0x12, 0x0B, 0x04, 0x0C, 0xFF, 0xFF, PCI_SLOT_CONSOLE, 0x00, 0x00, 0x00, 0x0A, PCI_IRQ_CONSOLE,
+                // Slot 3, INTA -> GSI 11
+                0x12, 0x0B, 0x04, 0x0C, 0xFF, 0xFF, PCI_SLOT_RNG, 0x00, 0x00, 0x00, 0x0A, PCI_IRQ_RNG,
+                // Slot 4, INTA -> GSI 9
+                0x12, 0x0B, 0x04, 0x0C, 0xFF, 0xFF, PCI_SLOT_BLK, 0x00, 0x00, 0x00, 0x0A, PCI_IRQ_BLK,
 ];
 
 #[rustfmt::skip]
@@ -312,20 +350,31 @@ const RTC_AML: &[u8] = &[
             0x79, 0x00,
 ];
 
+// AML source:
+//   Name(_S5_, Package(4) { 0x05, 0x00, 0x00, 0x00 })
+// Enables ACPI S5 poweroff via PM1a_CNT (SLP_TYPa = 5, SLP_EN = bit 13).
+#[rustfmt::skip]
+const S5_AML: &[u8] = &[
+    0x08, 0x5F, 0x53, 0x35, 0x5F, // NameOp + "_S5_"
+    0x12, 0x07, 0x04,             // PackageOp, PkgLength=7, NumElements=4
+    0x0A, 0x05,                   // BytePrefix + 5 (SLP_TYPa = 5)
+    0x00,                         // ZeroOp (SLP_TYPb = 0)
+    0x00,                         // ZeroOp (Reserved)
+    0x00,                         // ZeroOp (Reserved)
+];
+
 pub fn write_acpi_tables(mem: &GuestMemoryMmap, base_addr: u64, cpus: u8) -> anyhow::Result<u64> {
     let mut current_addr = base_addr;
 
-    // 1. DSDT — contains AML for COM1 (PNP0501) and PS/2 (PNP0303/PNP0F13).
-
-    // 1. DSDT — contains AML for COM1, PS/2, and PCI0.
-
+    // 1. DSDT — contains AML for COM1, PS/2, PCI0, RTC0, and _S5_.
     let dsdt_addr = current_addr;
     let dsdt_len = (std::mem::size_of::<AcpiHeader>()
         + COM1_AML.len()
         + KBD0_AML.len()
         + MOU0_AML.len()
         + PCI0_AML.len()
-        + RTC_AML.len()) as u32;
+        + RTC_AML.len()
+        + S5_AML.len()) as u32;
     let dsdt_header = AcpiHeader {
         signature: *b"DSDT",
         length: dsdt_len,
@@ -343,6 +392,7 @@ pub fn write_acpi_tables(mem: &GuestMemoryMmap, base_addr: u64, cpus: u8) -> any
     dsdt_bytes.extend_from_slice(MOU0_AML);
     dsdt_bytes.extend_from_slice(PCI0_AML);
     dsdt_bytes.extend_from_slice(RTC_AML);
+    dsdt_bytes.extend_from_slice(S5_AML);
     let checksum = compute_checksum(&dsdt_bytes);
     dsdt_bytes[9] = checksum;
     mem.write_slice(&dsdt_bytes, GuestAddress(dsdt_addr))?;
@@ -393,6 +443,33 @@ pub fn write_acpi_tables(mem: &GuestMemoryMmap, base_addr: u64, cpus: u8) -> any
     };
     madt_data.extend_from_slice(irq0_override.as_bytes());
 
+    // IRQ 8 (RTC) Override
+    let irq8_override = MadtIntOverride {
+        header: MadtEntryHeader {
+            type_: 2,
+            length: 10,
+        },
+        bus: 0,
+        source: 8,
+        global_irq: 8,
+        flags: 0, // Conforms to bus specifications (Edge High)
+    };
+    madt_data.extend_from_slice(irq8_override.as_bytes());
+
+    // IRQ 9 (ACPI SCI / shared PCI) Override: Level-triggered, Active-low (0x0F)
+    // so ACPI SCI and PCI _PRT (VirtIO Block on GSI 9) agree on trigger/polarity.
+    let irq9_override = MadtIntOverride {
+        header: MadtEntryHeader {
+            type_: 2,
+            length: 10,
+        },
+        bus: 0,
+        source: 9,
+        global_irq: 9,
+        flags: 0x000F, // Active Low (0x3) | Level Triggered (0xC)
+    };
+    madt_data.extend_from_slice(irq9_override.as_bytes());
+
     let madt_header = AcpiHeader {
         signature: *b"APIC",
         length: (mem::size_of::<Madt>() + madt_data.len()) as u32,
@@ -407,7 +484,7 @@ pub fn write_acpi_tables(mem: &GuestMemoryMmap, base_addr: u64, cpus: u8) -> any
     let mut madt_full = Madt {
         header: madt_header,
         lapic_addr: 0xFEE0_0000,
-        flags: 0,
+        flags: 1, // PCAT_COMPAT (dual-8259 PICs present)
     }
     .as_bytes()
     .to_vec();
@@ -466,10 +543,10 @@ pub fn write_acpi_tables(mem: &GuestMemoryMmap, base_addr: u64, cpus: u8) -> any
         duty_width: 0,
         day_alrm: 0,
         mon_alrm: 0,
-        century: 50,
+        century: 0x32,
         iapc_boot_arch: 0x3, // Legacy Devices | 8042
         reserved2: 0,
-        flags: 0,
+        flags: (1 << 4) | (1 << 5) | (1 << 7), // PWR_BUTTON (4) | SLP_BUTTON (5) | RTC_S4 (7)
     };
     let mut fadt_bytes = fadt.as_bytes().to_vec();
     let checksum = compute_checksum(&fadt_bytes);
@@ -528,4 +605,34 @@ pub fn write_acpi_tables(mem: &GuestMemoryMmap, base_addr: u64, cpus: u8) -> any
     mem.write_obj(rsdp, GuestAddress(rsdp_addr))?;
 
     Ok(rsdp_addr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode_pkg_len(bytes: &[u8]) -> usize {
+        let b0 = bytes[0];
+        let follow = (b0 >> 6) as usize;
+        match follow {
+            0 => (b0 & 0x3F) as usize,
+            1 => ((bytes[1] as usize) << 4) | ((b0 & 0x0F) as usize),
+            _ => panic!("unexpected PkgLength follow count {follow}"),
+        }
+    }
+
+    #[test]
+    fn test_pci0_aml_pkg_lengths() {
+        // Scope(_SB) starts at byte 0 (0x10)
+        assert_eq!(PCI0_AML[0], 0x10);
+        assert_eq!(decode_pkg_len(&PCI0_AML[1..]), PCI0_AML.len() - 1);
+
+        // Device(PCI0) starts at byte 7 (0x5B, 0x82)
+        assert_eq!(&PCI0_AML[7..9], &[0x5B, 0x82]);
+        assert_eq!(decode_pkg_len(&PCI0_AML[9..]), PCI0_AML.len() - 9);
+
+        // _S5_ Package starts at byte 5 (0x12)
+        assert_eq!(S5_AML[5], 0x12);
+        assert_eq!(decode_pkg_len(&S5_AML[6..]), S5_AML.len() - 6);
+    }
 }

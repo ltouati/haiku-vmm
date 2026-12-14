@@ -54,7 +54,8 @@ pub struct SerialConsole<B: HypervisorBackend> {
 }
 
 pub struct AsyncStdout {
-    tx: std::sync::mpsc::Sender<Vec<u8>>,
+    tx: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Default for AsyncStdout {
@@ -66,29 +67,60 @@ impl Default for AsyncStdout {
 impl AsyncStdout {
     #[must_use]
     pub fn new() -> Self {
-        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-        std::thread::spawn(move || {
-            let mut stdout = io::stdout();
-            while let Ok(data) = rx.recv() {
-                if let Err(e) = stdout.write_all(&data) {
-                    log::error!("AsyncStdout write error: {e}");
-                    break;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4096);
+        let worker = std::thread::Builder::new()
+            .name("vmm-serial-stdout".to_string())
+            .spawn(move || {
+                let mut stdout = io::stdout();
+                let mut batch = Vec::with_capacity(256);
+                while let Ok(first) = rx.recv() {
+                    batch.clear();
+                    batch.extend_from_slice(&first);
+                    while batch.len() < 4096 {
+                        match rx.try_recv() {
+                            Ok(more) => batch.extend_from_slice(&more),
+                            Err(_) => break,
+                        }
+                    }
+                    if let Err(e) = stdout.write_all(&batch) {
+                        log::error!("AsyncStdout write error: {e}");
+                        break;
+                    }
+                    let _ = stdout.flush();
                 }
-                let _ = stdout.flush();
-            }
-        });
-        Self { tx }
+            })
+            .ok();
+        Self {
+            tx: Some(tx),
+            worker,
+        }
+    }
+}
+
+impl Drop for AsyncStdout {
+    fn drop(&mut self) {
+        // Close the sender first so the worker drains any buffered console bytes and exits.
+        self.tx.take();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
     }
 }
 
 impl Write for AsyncStdout {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if self.tx.send(buf.to_vec()).is_err() {
+        let Some(tx) = self.tx.as_ref() else {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
-                "AsyncStdout thread receiver disconnected",
+                "AsyncStdout closed",
             ));
-        }
+        };
+        tx.send(buf.to_vec()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "AsyncStdout thread receiver disconnected",
+            )
+        })?;
         Ok(buf.len())
     }
 
@@ -132,6 +164,10 @@ impl<B: HypervisorBackend> SerialConsole<B> {
             log::error!("Failed to enqueue serial input: {e:?}");
         }
     }
+
+    pub fn try_enqueue(&mut self, byte: u8) -> bool {
+        self.device.enqueue_raw_bytes(&[byte]).is_ok()
+    }
 }
 
 impl<B: HypervisorBackend> MutDevicePio for SerialConsole<B> {
@@ -139,17 +175,45 @@ impl<B: HypervisorBackend> MutDevicePio for SerialConsole<B> {
         if data.len() != 1 {
             return;
         }
+
+        // Deassert IRQ before reading so any manual re-assertion causes a clean edge
+        if let Some(mut p) = self.pic.lock().ok().filter(|_| matches!(offset, 0 | 2)) {
+            p.set_irq(self.irq, false);
+        }
+
+        let lsr_before = if offset == 2 {
+            self.device.read(5) // LSR (safe here as we don't inject line errors)
+        } else {
+            0
+        };
         data[0] = self.device.read(offset as u8);
 
         if offset == 2 {
+            // IIR Read:
+            // vm-superio might clear RDA prematurely. If data is still in FIFO (lsr_before bit 0),
+            // and IIR says no interrupt (bit 0 = 1), override to RDA (0x04) and re-assert.
+            if (data[0] & 1) != 0 && (lsr_before & 1) != 0 {
+                data[0] = (data[0] & 0xC0) | 0x04;
+                if let Ok(mut p) = self.pic.lock() {
+                    p.set_irq(self.irq, true);
+                }
+            }
             log::debug!("SERIAL: Read IIR=0x{:x}", data[0]);
-        }
-
-        // Deassert IRQ on IIR (offset 2) or RBR (offset 0) read.
-        // This is a safety measure for both edge and level triggered modes
-        // to ensure the line is released when the guest acknowledges the source.
-        if let Some(mut p) = self.pic.lock().ok().filter(|_| matches!(offset, 0 | 2)) {
-            p.set_irq(self.irq, false);
+        } else if offset == 0 {
+            // RBR Read:
+            // vm-superio unconditionally drops RDA. If there's still data left,
+            // we must manually bounce the IRQ so the edge-triggered PIC fires again.
+            let lsr_after = self.device.read(5);
+            if (lsr_after & 1) != 0 {
+                if let Ok(mut p) = self.pic.lock() {
+                    p.set_irq(self.irq, true);
+                }
+                if let Ok(guard) = self.injector.lock()
+                    && let Some(inj) = guard.as_ref()
+                {
+                    let _ = inj.kick();
+                }
+            }
         }
     }
 
@@ -183,7 +247,4 @@ impl<B: HypervisorBackend> MutDevicePio for SerialConsole<B> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::system::backend::MockBackend;
-}
+mod tests {}

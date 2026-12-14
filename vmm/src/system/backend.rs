@@ -1,7 +1,9 @@
 use crate::system::nvmm::sys::{
     NVMM_EXIT_HALTED, NVMM_EXIT_INT_READY, NVMM_EXIT_IO, NVMM_EXIT_MEMORY, NVMM_EXIT_MONITOR,
     NVMM_EXIT_MWAIT, NVMM_EXIT_RDMSR, NVMM_EXIT_SHUTDOWN, NVMM_EXIT_WRMSR, NVMM_VCPU_CONF_CPUID,
-    NVMM_VCPU_EVENT_INTR, NvmmCpuid, NvmmCpuidSet, NvmmMachine, NvmmVcpu, NvmmVcpuConfCpuid,
+    NVMM_VCPU_EVENT_INTR, NVMM_X64_STATE_ALL, NVMM_X64_STATE_CRS, NVMM_X64_STATE_DRS,
+    NVMM_X64_STATE_FPU, NVMM_X64_STATE_GPRS, NVMM_X64_STATE_INTR, NVMM_X64_STATE_MSRS,
+    NVMM_X64_STATE_SEGS, NvmmCpuid, NvmmCpuidSet, NvmmMachine, NvmmVcpu, NvmmVcpuConfCpuid,
     NvmmVcpuConfCpuidMask, NvmmVcpuConfCpuidUnion, NvmmX64Event, NvmmX64EventUnion, NvmmX64State,
     nvmm_gpa_map, nvmm_hva_map, nvmm_machine_destroy, nvmm_vcpu_configure, nvmm_vcpu_create,
     nvmm_vcpu_destroy, nvmm_vcpu_dump, nvmm_vcpu_getstate, nvmm_vcpu_inject, nvmm_vcpu_run,
@@ -10,7 +12,7 @@ use crate::system::nvmm::sys::{
 use crate::system::vmachine::regs;
 use crate::types::VmExit;
 use anyhow::{Result, anyhow};
-use iced_x86::{Decoder, DecoderOptions, OpKind, Register};
+use iced_x86::{Decoder, DecoderOptions, OpKind};
 
 use std::ffi::c_void;
 use std::io;
@@ -253,14 +255,13 @@ fn parse_nvmm_exit(
         NVMM_EXIT_IO => {
             let io_exit = unsafe { exit.u.io };
 
-            let mut data = vec![];
+            let mut data = [0u8; 8];
             if !io_exit.in_
                 && let Some(s) = state
             {
                 let rax = s.gprs[regs::GPR_RAX];
-                for i in 0..io_exit.operand_size {
-                    data.push(((rax >> (i * 8)) & 0xFF) as u8);
-                }
+                let len = usize::from(io_exit.operand_size).min(data.len());
+                data[..len].copy_from_slice(&rax.to_le_bytes()[..len]);
             }
 
             VmExit::Io {
@@ -276,21 +277,15 @@ fn parse_nvmm_exit(
             let mem = unsafe { exit.u.mem };
             let is_write = (mem.prot & 2) != 0;
             if is_write {
-                let inst_slice = &mem.inst_bytes[..mem.inst_len as usize];
+                let inst_len = std::cmp::min(usize::from(mem.inst_len), mem.inst_bytes.len());
+                let inst_slice = &mem.inst_bytes[..inst_len];
                 let mut decoder = Decoder::with_ip(64, inst_slice, 0, DecoderOptions::NONE);
                 if let Some(instruction) = decoder.iter().next() {
                     let op1 = instruction.op1_kind();
                     if op1 == OpKind::Register {
                         let reg = instruction.op1_register();
                         if let Some(s) = state {
-                            let gpr_idx = regs::reg_to_gpr(reg);
-                            let full_val = s.gprs[gpr_idx];
-                            match reg {
-                                Register::AH | Register::CH | Register::DH | Register::BH => {
-                                    value = (full_val >> 8) & 0xFF;
-                                }
-                                _ => value = full_val,
-                            }
+                            value = regs::read_gpr_reg(&s.gprs, reg);
                         }
                     } else {
                         match op1 {
@@ -335,16 +330,19 @@ fn parse_nvmm_exit(
         NVMM_EXIT_SHUTDOWN => VmExit::Shutdown,
         NVMM_EXIT_INT_READY => VmExit::InterruptWindow,
         NVMM_EXIT_HALTED => {
-            // We can't easily access vcpu here as `parse_nvmm_exit` is static/helper
-            // But we can return Halted and `runner.rs` can log it.
-            // Wait, where is `runner.rs` logging it?
-            // `runner.rs` calls `vcpu.run()` which calls `backend.vcpu_run`.
-            // `vcpu_run` returns `VmExit::Halted`.
-            // `runner.rs` handles the loop.
-            VmExit::Halted
+            // On real x86-64, RFLAGS bit 1 is always 1; rflags == 0 only occurs in
+            // zero-initialized mock exits, which we treat as resumable idle.
+            let rflags = exit.exitstate.rflags;
+            let interrupts_disabled = rflags != 0 && (rflags & 0x200) == 0;
+            VmExit::Halted {
+                interrupts_disabled,
+            }
         }
         NVMM_EXIT_MONITOR => {
-            if let Some(s) = state {
+            let npc = unsafe { exit.u.insn.npc };
+            if npc != 0 {
+                VmExit::Monitor { npc }
+            } else if let Some(s) = state {
                 VmExit::Monitor {
                     npc: s.gprs[regs::GPR_RIP],
                 }
@@ -353,7 +351,10 @@ fn parse_nvmm_exit(
             }
         }
         NVMM_EXIT_MWAIT => {
-            if let Some(s) = state {
+            let npc = unsafe { exit.u.insn.npc };
+            if npc != 0 {
+                VmExit::Mwait { npc }
+            } else if let Some(s) = state {
                 VmExit::Mwait {
                     npc: s.gprs[regs::GPR_RIP],
                 }
@@ -479,7 +480,34 @@ impl HypervisorBackend for NvmmBackend {
         if state_ptr.is_null() {
             return Err(anyhow!("State ptr is null"));
         }
-        unsafe { *state_ptr = *state };
+        unsafe {
+            let dst = &mut *state_ptr;
+            if flags == NVMM_X64_STATE_ALL {
+                *dst = *state;
+            } else {
+                if (flags & NVMM_X64_STATE_SEGS) != 0 {
+                    dst.segs = state.segs;
+                }
+                if (flags & NVMM_X64_STATE_GPRS) != 0 {
+                    dst.gprs = state.gprs;
+                }
+                if (flags & NVMM_X64_STATE_CRS) != 0 {
+                    dst.crs = state.crs;
+                }
+                if (flags & NVMM_X64_STATE_DRS) != 0 {
+                    dst.drs = state.drs;
+                }
+                if (flags & NVMM_X64_STATE_MSRS) != 0 {
+                    dst.msrs = state.msrs;
+                }
+                if (flags & NVMM_X64_STATE_INTR) != 0 {
+                    dst.intr = state.intr;
+                }
+                if (flags & NVMM_X64_STATE_FPU) != 0 {
+                    dst.fpu = state.fpu;
+                }
+            }
+        }
         let ret = unsafe { nvmm_vcpu_setstate(&raw mut *mach.0, &raw mut *vcpu.0, flags) };
         if ret != 0 {
             return Err(io::Error::last_os_error().into());
@@ -549,7 +577,7 @@ impl HypervisorBackend for NvmmBackend {
         let event = NvmmX64Event {
             type_: NVMM_VCPU_EVENT_INTR,
             vector,
-            u: NvmmX64EventUnion { pad: [0; 16] },
+            u: NvmmX64EventUnion { pad: [0; 8] },
         };
         unsafe { *event_ptr = event };
         let ret = unsafe { nvmm_vcpu_inject(&raw mut *mach.0, &raw mut *vcpu.0) };
@@ -892,7 +920,7 @@ impl HypervisorBackend for MockBackend {
                     // Parse the exit struct
                     Ok(parse_nvmm_exit(&*exit_ptr, None))
                 } else {
-                    return Err(anyhow!("Exit ptr null in mock"));
+                    Err(anyhow!("Exit ptr null in mock"))
                 }
             }
         } else {

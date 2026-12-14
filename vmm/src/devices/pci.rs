@@ -279,12 +279,8 @@ impl MutDevicePio for PciHost {
                 }
             }
             self.config_addr = u32::from_le_bytes(current_bytes);
-        } else if offset == 4 && data.len() == 1 {
-            // This could be 0xCFC or 0xCF9 depending on implementation,
-            // but usually 0xCF8-0xCFB is Address and 0xCFC-0xCFF is Data.
-            // Some chipsets use 0xCF9 for reset.
         } else if (4..8).contains(&offset) {
-            // 0xCFC
+            // 0xCFC..0xCFF - Data Port
             if self.config_addr & 0x8000_0000 == 0 {
                 return;
             }
@@ -340,5 +336,28 @@ impl MutDevicePio for PciHost {
                 log::debug!("PCI Config WRITE (Missing): Bus={bus} Dev={dev} Off={offset:#x}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pci_single_byte_write_0xcfc() {
+        let io_mgr = Arc::new(Mutex::new(IoManager::new()));
+        let mut host = PciHost::new(io_mgr);
+
+        // Select Bus 0, Dev 1 (ISA Bridge), Func 0, Reg 0x60 (PIRQA)
+        let addr: u32 = 0x8000_0000 | (1 << 11) | 0x60;
+        host.pio_write(PioAddress(0xCF8), 0, &addr.to_le_bytes());
+
+        // Write a single byte to 0xCFC (offset 4)
+        host.pio_write(PioAddress(0xCF8), 4, &[0x0B]);
+
+        // Read it back
+        let mut read_back = [0u8; 1];
+        host.pio_read(PioAddress(0xCF8), 4, &mut read_back);
+        assert_eq!(read_back[0], 0x0B);
     }
 }

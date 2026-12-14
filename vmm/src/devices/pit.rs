@@ -96,7 +96,7 @@ impl Channel {
             0 | 1 => d >= count,
             2 => {
                 if count != 0 {
-                    (d % count) == 0 && d != 0
+                    d != 0 && d.is_multiple_of(count)
                 } else {
                     false
                 }
@@ -123,13 +123,7 @@ impl Channel {
 
         let total_irqs = match self.mode {
             0 | 1 | 4 | 5 => u64::from(d >= count),
-            2 | 3 => {
-                if d > 0 {
-                    d / count
-                } else {
-                    0
-                }
-            }
+            2 | 3 if d > 0 => d / count,
             _ => 0,
         };
 

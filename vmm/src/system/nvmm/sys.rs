@@ -173,7 +173,7 @@ impl NvmmX64StateIntr {
     }
 }
 
-#[repr(C)]
+#[repr(C, align(16))]
 #[derive(Clone, Copy)]
 pub struct NvmmX64StateFpu {
     pub fx_cw: u16,
@@ -261,14 +261,20 @@ pub struct NvmmX64ExitWrMsr {
 }
 
 #[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct NvmmX64ExitInsn {
+    pub npc: u64,
+}
+
+#[repr(C)]
 #[derive(Copy, Clone)]
 pub union NvmmX64ExitUnion {
     pub mem: NvmmX64ExitMemory,
     pub io: NvmmX64ExitIo,
     pub rdmsr: NvmmX64ExitRdMsr,
     pub wrmsr: NvmmX64ExitWrMsr,
+    pub insn: NvmmX64ExitInsn,
     pub inv: NvmmX64ExitInvalid,
-    pub pad: [u8; 256],
 }
 impl std::fmt::Debug for NvmmX64ExitUnion {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -283,11 +289,20 @@ pub struct NvmmX64ExitInvalid {
 }
 
 #[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct NvmmX64ExitState {
+    pub rflags: u64,
+    pub cr8: u64,
+    /// Bitfield: bit 0=int_shadow, bit 1=int_window_exiting, bit 2=nmi_window_exiting, bit 3=evt_pending
+    pub flags: u64,
+}
+
+#[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct NvmmX64Exit {
     pub reason: u64,
     pub u: NvmmX64ExitUnion,
-    pub exitstate: u64,
+    pub exitstate: NvmmX64ExitState,
 }
 
 // Event Structs
@@ -304,7 +319,7 @@ pub struct NvmmX64Event {
 #[derive(Copy, Clone)]
 pub union NvmmX64EventUnion {
     pub excp: NvmmX64EventExcp,
-    pub pad: [u8; 16],
+    pub pad: [u8; 8],
 }
 impl std::fmt::Debug for NvmmX64EventUnion {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -562,4 +577,33 @@ pub unsafe fn nvmm_vioapic_set_irq(_mach: *mut NvmmMachine, _irq: c_int, _level:
 #[cfg(not(any(target_os = "netbsd", target_os = "haiku")))]
 pub unsafe fn nvmm_vpic_set_irq(_mach: *mut NvmmMachine, _irq: c_int, _level: bool) -> c_int {
     -1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::{align_of, offset_of, size_of};
+
+    #[test]
+    fn test_nvmm_abi_layout() {
+        assert_eq!(size_of::<NvmmX64ExitMemory>(), 32);
+        assert_eq!(size_of::<NvmmX64ExitIo>(), 24);
+        assert_eq!(size_of::<NvmmX64ExitRdMsr>(), 16);
+        assert_eq!(size_of::<NvmmX64ExitWrMsr>(), 24);
+        assert_eq!(size_of::<NvmmX64ExitInsn>(), 8);
+        assert_eq!(size_of::<NvmmX64ExitInvalid>(), 8);
+        assert_eq!(size_of::<NvmmX64ExitState>(), 24);
+        assert_eq!(size_of::<NvmmX64Exit>(), 64);
+        assert_eq!(offset_of!(NvmmX64Exit, u), 8);
+        assert_eq!(offset_of!(NvmmX64Exit, exitstate), 40);
+
+        assert_eq!(size_of::<NvmmX64Event>(), 16);
+        assert_eq!(offset_of!(NvmmX64Event, u), 8);
+
+        assert_eq!(size_of::<NvmmX64StateFpu>(), 512);
+        assert_eq!(align_of::<NvmmX64StateFpu>(), 16);
+        assert_eq!(size_of::<NvmmX64State>(), 1008);
+        assert_eq!(align_of::<NvmmX64State>(), 16);
+        assert_eq!(offset_of!(NvmmX64State, fpu), 496);
+    }
 }

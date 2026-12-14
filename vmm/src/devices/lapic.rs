@@ -82,6 +82,9 @@ impl<B: HypervisorBackend> Lapic<B> {
     }
 
     pub fn write_reg(&mut self, offset: u64, val: u32) {
+        if matches!(offset, APIC_LVT_TIMER | APIC_TMICT | APIC_TDCR) {
+            log::debug!("LAPIC write offset={offset:#x} val={val:#x}");
+        }
         unsafe {
             let _ = self.backend.vlapic_write(
                 &mut *self.machine,

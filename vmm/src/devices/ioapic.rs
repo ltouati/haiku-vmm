@@ -7,6 +7,7 @@ pub const IOAPIC_MEM_LENGTH_BYTES: u64 = 0x100;
 // Register offsets
 const IOREGSEL_OFF: u64 = 0x0;
 const IOWIN_OFF: u64 = 0x10;
+const EOIR_OFF: u64 = 0x40;
 
 use crate::system::backend::HypervisorBackend;
 use std::sync::Arc;
@@ -53,9 +54,7 @@ impl<B: HypervisorBackend> Ioapic<B> {
         unsafe {
             self.backend
                 .vioapic_read(&mut *self.machine, u32::from(self.ioregsel))
-                .unwrap_or(0)
-                .try_into()
-                .unwrap()
+                .unwrap_or(0) as u32
         }
     }
 
@@ -114,6 +113,13 @@ impl<B: HypervisorBackend> MutDeviceMmio for Ioapic<B> {
         match offset {
             IOREGSEL_OFF => self.ioregsel = val as u8,
             IOWIN_OFF => self.write_register(val),
+            EOIR_OFF => unsafe {
+                let _ = self.backend.vioapic_write(
+                    &mut *self.machine,
+                    EOIR_OFF as u32,
+                    u64::from(val & 0xFF),
+                );
+            },
             _ => log::trace!("IOAPIC Write unknown offset {offset:#x} = {val:#x}"),
         }
     }

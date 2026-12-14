@@ -6,24 +6,24 @@ use std::time::Duration;
 
 #[derive(Default)]
 struct VmmStats {
-    exit_counts: HashMap<String, u64>,
+    exit_counts: HashMap<&'static str, u64>,
     is_halted: bool,
     log_buffer: VecDeque<String>,
 }
 
 pub enum UiEvent {
     Log(String),
-    Exit(String),
+    Exit(&'static str, u64),
     Halted(bool),
 }
 
-// RAII struct for Raw Mode
-struct RawMode {
+pub struct RawMode {
     original_termios: libc::termios,
+    mouse_enabled: bool,
 }
 
 impl RawMode {
-    fn enable() -> anyhow::Result<Self> {
+    pub fn enable(enable_mouse: bool) -> anyhow::Result<Self> {
         let fd = io::stdin().as_raw_fd();
         unsafe {
             let mut original_termios: libc::termios = std::mem::zeroed();
@@ -36,17 +36,27 @@ impl RawMode {
             raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG);
             // Disable generic processing
             raw.c_iflag &= !(libc::IXON | libc::ICRNL);
+            // Return immediately on each single byte (on Haiku VMIN aliases VEOF=4)
+            raw.c_cc[libc::VMIN] = 1;
+            raw.c_cc[libc::VTIME] = 0;
 
             if libc::tcsetattr(fd, libc::TCSADRAIN, std::ptr::from_ref(&raw)) == -1 {
                 return Err(anyhow::anyhow!("Failed to set raw mode"));
             }
 
-            // Enable Mouse Tracking (X10 legacy or SGR 1006)
-            // Using standard 1000 for button press/release
-            print!("\x1b[?1000h");
-            io::stdout().flush()?;
+            let guard = Self {
+                original_termios,
+                mouse_enabled: enable_mouse,
+            };
 
-            Ok(Self { original_termios })
+            if enable_mouse {
+                // Enable Mouse Tracking (X10 legacy or SGR 1006)
+                // Using standard 1000 for button press/release
+                print!("\x1b[?1000h");
+                io::stdout().flush()?;
+            }
+
+            Ok(guard)
         }
     }
 }
@@ -55,8 +65,10 @@ impl Drop for RawMode {
     fn drop(&mut self) {
         let fd = io::stdin().as_raw_fd();
         unsafe {
-            // Disable Mouse Tracking
-            print!("\x1b[?1000l");
+            if self.mouse_enabled {
+                // Disable Mouse Tracking
+                print!("\x1b[?1000l");
+            }
             // Restore Terminal
             libc::tcsetattr(
                 fd,
@@ -81,7 +93,7 @@ pub fn run_tui(rx: &Receiver<UiEvent>, input_tx: &Sender<Vec<u8>>) -> anyhow::Re
     const STATS_LIMIT: usize = 20;
     const BTN_ROW: usize = 22;
 
-    let _raw = RawMode::enable()?;
+    let _raw = RawMode::enable(true)?;
     let mut stats = VmmStats::default();
 
     // Input Reading Thread
@@ -224,6 +236,11 @@ pub fn run_tui(rx: &Receiver<UiEvent>, input_tx: &Sender<Vec<u8>>) -> anyhow::Re
                             // since it's rarely sent by terminals.
                             let _ = input_tx.send(vec![0x1D]);
                         }
+                        b'\r' => {
+                            // Translate Enter (CR) to NL (0x0A) since the terminal is in raw mode.
+                            // Some guest serial configurations block or lag on just CR without NL.
+                            let _ = input_tx.send(vec![b'\n']);
+                        }
                         _ => {
                             // Forward other keys to VM
                             let _ = input_tx.send(vec![k]);
@@ -270,8 +287,8 @@ pub fn run_tui(rx: &Receiver<UiEvent>, input_tx: &Sender<Vec<u8>>) -> anyhow::Re
                         stats.log_buffer.pop_front();
                     }
                 }
-                UiEvent::Exit(reason) => {
-                    *stats.exit_counts.entry(reason).or_insert(0) += 1;
+                UiEvent::Exit(reason, count) => {
+                    *stats.exit_counts.entry(reason).or_insert(0) += count;
                 }
                 UiEvent::Halted(v) => {
                     stats.is_halted = v;
