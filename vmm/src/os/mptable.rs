@@ -188,8 +188,8 @@ pub fn write_mp_table(mem: &GuestMemoryMmap, base_addr: u64, cpus: u8) -> anyhow
             irq_type: 0, // INT
             po_el: if i == 0 {
                 0b0101 // IRQ 0: Edge (01) | High (01) = 0x5
-            } else if i == 5 || i == 9 || i == 11 {
-                0b1101 // IRQ 5,9,11: Level (11) | High (01) = 0xD
+            } else if matches!(i, 5 | 9 | 10 | 11) {
+                0b1101 // IRQ 5,9,10,11: Level (11) | High (01) = 0xD
             } else {
                 0 // Default (Edge | High for ISA)
             },
@@ -217,6 +217,7 @@ pub fn write_mp_table(mem: &GuestMemoryMmap, base_addr: u64, cpus: u8) -> anyhow
             crate::os::acpi::PCI_SLOT_CONSOLE => crate::os::acpi::PCI_IRQ_CONSOLE,
             crate::os::acpi::PCI_SLOT_RNG => crate::os::acpi::PCI_IRQ_RNG,
             crate::os::acpi::PCI_SLOT_BLK => crate::os::acpi::PCI_IRQ_BLK,
+            crate::os::acpi::PCI_SLOT_P9 => crate::os::acpi::PCI_IRQ_P9,
             _ => 10 + (slot % 4), // Fallback for others
         };
 

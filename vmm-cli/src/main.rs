@@ -32,6 +32,10 @@ struct Args {
     #[arg(short, long)]
     disk: Option<PathBuf>,
 
+    /// Share a host directory read-write via VirtIO-9P (`PATH` using tag "host", or `TAG:PATH`)
+    #[arg(long)]
+    share: Option<String>,
+
     /// Path to initrd
     #[arg(long)]
     initrd: Option<PathBuf>,
@@ -120,13 +124,28 @@ fn main() -> anyhow::Result<()> {
     let debug_kernel_path = args.kernel.clone();
 
     // Use Linux64Guest to setup the machine
-    let guest = Linux64Guest::new(
+    let mut guest = Linux64Guest::new(
         args.kernel,
         args.cmdline,
         args.memory,
         args.disk,
         args.initrd,
     );
+    if let Some(share_spec) = args.share {
+        let (tag, path) = if let Some((t, p)) = share_spec.split_once(':')
+            && !t.is_empty()
+            && !t.contains('/')
+        {
+            (t.to_string(), PathBuf::from(p))
+        } else {
+            ("host".to_string(), PathBuf::from(share_spec))
+        };
+        println!(
+            "VirtIO-9P: Sharing '{}' as tag '{tag}' (mount in guest: mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576,cache=loose {tag} /mnt)",
+            path.display()
+        );
+        guest = guest.with_shared_dir(tag, path);
+    }
     let (guest_mem, mut vcpu) = guest.load(&mut machine)?;
 
     // Create injector for the signal thread

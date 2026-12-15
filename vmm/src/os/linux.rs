@@ -33,10 +33,12 @@ use crate::devices::pci::PciHost;
 use crate::devices::pic::Pic;
 
 use crate::devices::serial::{AsyncStdout, SerialConsole};
+use crate::devices::virtio::virtio_9p::Virtio9pDevice;
 use crate::devices::virtio::virtio_blk::BlockDevice;
 use crate::devices::virtio::virtio_pci::VirtioPciDevice;
 use crate::os::acpi::{
-    PCI_IRQ_BLK, PCI_IRQ_CONSOLE, PCI_IRQ_RNG, PCI_SLOT_BLK, PCI_SLOT_CONSOLE, PCI_SLOT_RNG,
+    PCI_IRQ_BLK, PCI_IRQ_CONSOLE, PCI_IRQ_P9, PCI_IRQ_RNG, PCI_SLOT_BLK, PCI_SLOT_CONSOLE,
+    PCI_SLOT_P9, PCI_SLOT_RNG,
 };
 use crate::utils::translate_gva;
 
@@ -78,6 +80,8 @@ const VIRTIO_BLK_SLOT: u8 = PCI_SLOT_BLK;
 const VIRTIO_RNG_SLOT: u8 = PCI_SLOT_RNG;
 #[allow(dead_code)]
 const VIRTIO_CONSOLE_SLOT: u8 = PCI_SLOT_CONSOLE;
+const VIRTIO_P9_IRQ: u8 = PCI_IRQ_P9;
+const VIRTIO_P9_SLOT: u8 = PCI_SLOT_P9;
 
 pub struct Linux64Guest {
     pub kernel_path: PathBuf,
@@ -85,6 +89,7 @@ pub struct Linux64Guest {
     pub memory_size_mib: u64,
     pub disk_path: Option<PathBuf>,
     pub initrd_path: Option<PathBuf>,
+    pub shared_dir: Option<(String, PathBuf)>,
 }
 
 impl Linux64Guest {
@@ -102,7 +107,14 @@ impl Linux64Guest {
             memory_size_mib,
             disk_path,
             initrd_path,
+            shared_dir: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_shared_dir(mut self, tag: String, path: PathBuf) -> Self {
+        self.shared_dir = Some((tag, path));
+        self
     }
 
     pub fn load<'a, B: HypervisorBackend>(
@@ -437,13 +449,14 @@ impl Linux64Guest {
                     entry.edx = 0;
                 }
                 0x1 => {
-                    // Filter MONITOR/MWAIT (Bit 3), FMA (Bit 12), x2APIC (Bit 21), TSC Deadline (Bit 24)
-                    // XSAVE (Bit 26), AVX (Bit 28), and F16C (Bit 29) filtered to prevent GPF or #UD.
+                    // Filter MONITOR/MWAIT (Bit 3), FMA (Bit 12), x2APIC (Bit 21), TSC Deadline (Bit 24),
+                    // XSAVE (Bit 26), OSXSAVE (Bit 27), AVX (Bit 28), and F16C (Bit 29) to prevent GPF or #UD.
                     entry.ecx &= !((1 << 3)
                         | (1 << 12)
                         | (1 << 21)
                         | (1 << 24)
                         | (1 << 26)
+                        | (1 << 27)
                         | (1 << 28)
                         | (1 << 29));
 
@@ -772,6 +785,47 @@ impl Linux64Guest {
                         virtio_pci_blk.clone(),
                     )
                     .context("VirtIO Block PCI IO")?;
+            }
+
+            // Initialize VirtIO-9P Host Filesystem Share (PCI Legacy, Slot 5, IRQ 10)
+            if let Some((tag, host_dir)) = self.shared_dir.as_ref() {
+                info!(
+                    "Initializing VirtIO-9P (PCI Legacy) tag='{tag}' path='{}'",
+                    host_dir.display()
+                );
+                let mut p9_dev = Virtio9pDevice::<B>::new(tag, host_dir.clone())?;
+                p9_dev.set_memory(guest_mem.clone());
+                p9_dev.set_injector(vcpu.injector(), pic.clone(), VIRTIO_P9_IRQ);
+                p9_dev.set_level_trigger(true);
+
+                let pic_clone = pic.clone();
+                let params_irq = VIRTIO_P9_IRQ;
+                let ack_handler = Box::new(move || {
+                    debug!("Acking IRQ {params_irq} (VirtIO-9P)");
+                    if let Ok(mut p) = pic_clone.lock() {
+                        p.set_irq(params_irq, false);
+                    }
+                });
+
+                let virtio_pci_p9 = Arc::new(Mutex::new(VirtioPciDevice::new(
+                    p9_dev,
+                    VIRTIO_P9_IRQ,
+                    0xC300,
+                    ack_handler,
+                )));
+
+                pci_host
+                    .lock()
+                    .map_err(|_| anyhow!("Poisoned PCI host lock"))?
+                    .add_device(VIRTIO_P9_SLOT, virtio_pci_p9.clone());
+
+                device_mgr
+                    .register_pio(
+                        PioRange::new(PioAddress(0xC300), 0x100)
+                            .map_err(|e| anyhow!("Invalid PIO Range: {e:?}"))?,
+                        virtio_pci_p9,
+                    )
+                    .context("VirtIO-9P PCI IO")?;
             }
 
             // Add IOAPIC (Always)

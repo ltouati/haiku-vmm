@@ -70,6 +70,7 @@ where
             3 => 0x1003, // Console
             4 => 0x1005, // RNG
             5 => 0x1002, // Balloon (In Legacy PCI, Balloon is 0x1002)
+            9 => 0x1009, // 9P Filesystem
             _ => 0x1000 + device_type as u16,
         };
 
@@ -83,6 +84,7 @@ where
                     2 => 0x01800000, // Block
                     3 => 0x07000000, // Console (Serial)
                     4 => 0xFF000000, // RNG (Unclassified)
+                    9 => 0x01800000, // 9P Storage / Filesystem
                     _ => 0xFF000000, // Default
                 }
             }
