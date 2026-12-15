@@ -26,6 +26,7 @@ type SessionRouter = Arc<Mutex<HashMap<u32, ClientWriter>>>;
 struct ActiveVm {
     vm: Box<dyn RunningVm>,
     agent_writer: Arc<Mutex<TcpStream>>,
+    agent_connected: Arc<AtomicBool>,
     reader_join: Option<JoinHandle<()>>,
 }
 
@@ -87,9 +88,35 @@ impl DaemonInner {
 
         if let Some(active) = guard.as_mut() {
             if active.vm.is_alive() {
-                return Ok(Arc::clone(&active.agent_writer));
+                if active.agent_connected.load(Ordering::Acquire) {
+                    return Ok(Arc::clone(&active.agent_writer));
+                }
+                // VM is still alive, but the control TCP stream dropped: reconnect cleanly.
+                if let Some(j) = active.reader_join.take() {
+                    let _ = j.join();
+                }
+                let addr = active.vm.agent_addr();
+                if let Ok(stream) =
+                    connect_and_handshake(addr, &mut *active.vm, self.cfg.boot_timeout)
+                {
+                    let reader_stream = stream.try_clone()?;
+                    let agent_writer = Arc::new(Mutex::new(stream));
+                    let connected = Arc::new(AtomicBool::new(true));
+                    let daemon_clone = Arc::clone(self);
+                    let conn_clone = Arc::clone(&connected);
+                    let reader_join = thread::Builder::new()
+                        .name("hsld-agent-rx".to_string())
+                        .spawn(move || {
+                            run_agent_reader(reader_stream, daemon_clone, conn_clone);
+                        })?;
+                    active.agent_writer = Arc::clone(&agent_writer);
+                    active.agent_connected = connected;
+                    active.reader_join = Some(reader_join);
+                    self.mark_activity();
+                    return Ok(agent_writer);
+                }
             }
-            // Previous VM died unexpectedly; clean it up and re-launch.
+            // Previous VM died or became unreachable; clean it up and re-launch.
             if let Some(mut dead) = guard.take() {
                 dead.vm.kill();
                 if let Some(j) = dead.reader_join.take() {
@@ -110,17 +137,20 @@ impl DaemonInner {
 
         let reader_stream = stream.try_clone()?;
         let agent_writer = Arc::new(Mutex::new(stream));
+        let agent_connected = Arc::new(AtomicBool::new(true));
         let daemon_clone = Arc::clone(self);
+        let conn_clone = Arc::clone(&agent_connected);
 
         let reader_join = thread::Builder::new()
             .name("hsld-agent-rx".to_string())
             .spawn(move || {
-                run_agent_reader(reader_stream, daemon_clone);
+                run_agent_reader(reader_stream, daemon_clone, conn_clone);
             })?;
 
         *guard = Some(ActiveVm {
             vm,
             agent_writer: Arc::clone(&agent_writer),
+            agent_connected,
             reader_join: Some(reader_join),
         });
         self.mark_activity();
@@ -243,7 +273,11 @@ fn connect_and_handshake(
     )
 }
 
-fn run_agent_reader(mut reader: TcpStream, daemon: Arc<DaemonInner>) {
+fn run_agent_reader(
+    mut reader: TcpStream,
+    daemon: Arc<DaemonInner>,
+    agent_connected: Arc<AtomicBool>,
+) {
     while let Ok(Some(frame)) = read_frame(&mut reader) {
         let (sid, rewritten, is_exit) = match frame {
             Frame::SessionOpened { id, ok, error } => {
@@ -272,6 +306,8 @@ fn run_agent_reader(mut reader: TcpStream, daemon: Arc<DaemonInner>) {
             daemon.check_mark_idle();
         }
     }
+
+    agent_connected.store(false, Ordering::Release);
 
     // Agent disconnected: notify any still-attached clients with exit code 1.
     if let Ok(mut map) = daemon.router.lock() {
@@ -457,6 +493,13 @@ impl HslDaemon {
             std::fs::create_dir_all(parent)?;
         }
         if cfg.socket_path.exists() {
+            // Never unlink a socket owned by a live `hsld` instance.
+            if UnixStream::connect(&cfg.socket_path).is_ok() {
+                anyhow::bail!(
+                    "Another hsld daemon is already listening on '{}'",
+                    cfg.socket_path.display()
+                );
+            }
             let _ = std::fs::remove_file(&cfg.socket_path);
         }
 

@@ -162,7 +162,6 @@ enum SessionStdin {
 
 struct ActiveSession {
     pid: i32,
-    is_pty: bool,
     stdin: SessionStdin,
 }
 
@@ -269,10 +268,9 @@ pub fn handle_connection(mut reader: TcpStream, shutdown: ShutdownHandle) -> io:
     // 3. Clean up any active child sessions if the client disconnected abruptly.
     if let Ok(mut map) = sessions.lock() {
         for (_, sess) in map.drain() {
-            let target = if sess.is_pty { -sess.pid } else { sess.pid };
             unsafe {
-                libc::kill(target, libc::SIGHUP);
-                libc::kill(target, libc::SIGTERM);
+                libc::kill(-sess.pid, libc::SIGHUP);
+                libc::kill(-sess.pid, libc::SIGTERM);
             }
         }
     }
@@ -375,6 +373,18 @@ fn spawn_piped_session(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    // Place piped commands in their own process group so signals (SIGINT/SIGTERM)
+    // reach subshells and their entire child process tree.
+    // SAFETY: setpgid is async-signal-safe per POSIX.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
     let mut child = cmd.spawn()?;
     let pid = child.id() as i32;
     let stdin = child.stdin.take();
@@ -388,7 +398,6 @@ fn spawn_piped_session(
             id,
             ActiveSession {
                 pid,
-                is_pty: false,
                 stdin: SessionStdin::Pipe(stdin),
             },
         );
@@ -474,7 +483,6 @@ fn spawn_pty_session(
             id,
             ActiveSession {
                 pid,
-                is_pty: true,
                 stdin: SessionStdin::Pty(master_arc),
             },
         );
@@ -650,9 +658,8 @@ fn signal_session(sessions: &SessionTable, id: u32, sig: i32) {
         return;
     };
     if let Some(sess) = map.get(&id) {
-        let target = if sess.is_pty { -sess.pid } else { sess.pid };
         unsafe {
-            libc::kill(target, sig);
+            libc::kill(-sess.pid, sig);
         }
     }
 }
@@ -891,12 +898,12 @@ mod tests {
         assert!(text.contains("45 140"), "missing resized size in: {text}");
         assert_eq!(exit_code, Some(0));
 
-        // 2. Verify Frame::Signal(SIGTERM) terminates a long-running child promptly
+        // 2. Verify Frame::Signal(SIGTERM) terminates a subshell child process tree promptly
         write_frame(
             &mut s,
             &Frame::OpenSession {
                 id: 4,
-                argv: vec!["/bin/sleep".into(), "30".into()],
+                argv: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
                 env: vec![],
                 cwd: "/tmp".into(),
                 pty: None,
@@ -911,21 +918,20 @@ mod tests {
                 error: String::new()
             })
         );
+        // Give /bin/sh a moment to spawn `sleep 30`
+        thread::sleep(Duration::from_millis(50));
         write_frame(
             &mut s,
             &Frame::Signal {
                 id: 4,
-                sig: libc::SIGTERM,
+                sig: libc::SIGINT,
             },
         )
         .unwrap();
-        assert_eq!(
-            read_frame(&mut s).unwrap(),
-            Some(Frame::Exit {
-                id: 4,
-                code: 128 + libc::SIGTERM
-            })
-        );
+        match read_frame(&mut s).unwrap() {
+            Some(Frame::Exit { id: 4, code }) => assert_ne!(code, 0),
+            other => panic!("Expected Exit for signaled subshell, got {other:?}"),
+        }
 
         // 3. Frame::Shutdown wakes AgentServer cleanly without external connect hack
         write_frame(&mut s, &Frame::Shutdown).unwrap();

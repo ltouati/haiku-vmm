@@ -56,6 +56,46 @@ fn poweroff_guest() {
 #[cfg(not(target_os = "linux"))]
 fn poweroff_guest() {}
 
+/// When running as PID 1, fork a child (PID 2) to run `AgentServer` while PID 1
+/// reaps all reparented orphan zombies via `waitpid(-1)` and powers off the VM
+/// cleanly once PID 2 exits.
+#[cfg(target_os = "linux")]
+fn run_pid1_reaper_if_needed() -> bool {
+    if std::process::id() != 1 {
+        return false;
+    }
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return false;
+    }
+    if pid == 0 {
+        // Child (PID 2): proceed to run AgentServer normally.
+        return false;
+    }
+    // Parent (PID 1): reap every zombie until our agent child exits.
+    loop {
+        let mut status: libc::c_int = 0;
+        let reaped = unsafe { libc::waitpid(-1, &raw mut status, 0) };
+        if reaped == pid {
+            break;
+        }
+        if reaped < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+    }
+    poweroff_guest();
+    true
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_pid1_reaper_if_needed() -> bool {
+    false
+}
+
 fn main() -> std::io::Result<()> {
     let mut listen_addr = format!("0.0.0.0:{DEFAULT_AGENT_PORT}");
     let mut init_mode = std::process::id() == 1;
@@ -75,6 +115,9 @@ fn main() -> std::io::Result<()> {
 
     if init_mode {
         bootstrap_guest_init();
+        if run_pid1_reaper_if_needed() {
+            return Ok(());
+        }
     }
 
     let server = AgentServer::bind(&listen_addr)?;
@@ -82,7 +125,7 @@ fn main() -> std::io::Result<()> {
     eprintln!("hsl-agent listening on {}", server.local_addr());
 
     let res = server.run_until_stopped();
-    if init_mode && shutdown.is_requested() {
+    if init_mode && std::process::id() == 1 && shutdown.is_requested() {
         poweroff_guest();
     }
     res

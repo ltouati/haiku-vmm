@@ -239,4 +239,36 @@ mod tests {
 
         daemon.stop();
     }
+
+    #[test]
+    fn test_daemon_refuses_to_hijack_live_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("live.sock");
+        let launches = Arc::new(AtomicUsize::new(0));
+        let daemon = HslDaemon::start(
+            DaemonConfig {
+                socket_path: sock.clone(),
+                idle_timeout: None,
+                boot_timeout: Duration::from_secs(5),
+            },
+            Arc::new(MockLauncher {
+                launches: Arc::clone(&launches),
+            }),
+        )
+        .unwrap();
+
+        // Starting a second daemon on the same live socket MUST fail cleanly
+        let dup = HslDaemon::start(
+            DaemonConfig {
+                socket_path: sock.clone(),
+                idle_timeout: None,
+                boot_timeout: Duration::from_secs(5),
+            },
+            Arc::new(MockLauncher { launches }),
+        );
+        assert!(dup.is_err(), "Second hsld must not unlink a live socket");
+        assert!(client_ping(&sock).unwrap());
+
+        daemon.stop();
+    }
 }
