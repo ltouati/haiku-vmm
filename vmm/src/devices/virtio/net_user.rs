@@ -14,7 +14,10 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::time::{Duration, Instant as StdInstant};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant as StdInstant, SystemTime};
 
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Checksum, ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
@@ -27,7 +30,7 @@ use smoltcp::wire::{
 };
 
 use crate::devices::virtio::net_backend::{
-    MAX_ETH_FRAME_LEN, NetBackend, UserNetConfig, set_nonblocking,
+    HostFwdRule, MAX_ETH_FRAME_LEN, NetBackend, UserNetConfig, set_nonblocking,
 };
 
 /// Virtual gateway MAC address (`52:54:00:12:35:02`, QEMU SLIRP convention).
@@ -36,6 +39,9 @@ const GATEWAY_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x35, 0x02];
 const MAX_PHY_QUEUE: usize = 512;
 const MAX_TCP_CONNS: usize = 256;
 const MAX_UDP_CONNS: usize = 256;
+const MAX_DYNAMIC_HOSTFWDS: usize = 64;
+const MAX_NET_CTL_CMD_BYTES: usize = 4096;
+const DNS_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const TCP_SOCKET_BUF_SIZE: usize = 64 * 1024;
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -173,14 +179,95 @@ struct UdpFlow {
 
 struct HostFwdListener {
     listener: TcpListener,
+    host_ip: Ipv4Addr,
+    host_port: u16,
     guest_port: u16,
+    is_dynamic: bool,
+}
+
+/// Tracks upstream IPv4 DNS server with periodic `resolv.conf` `(mtime, len)` reload.
+struct DnsResolverState {
+    explicit: Option<Ipv4Addr>,
+    candidates: Vec<PathBuf>,
+    current_dns: Ipv4Addr,
+    last_check: StdInstant,
+    last_sig: Option<(PathBuf, Option<SystemTime>, u64)>,
+}
+
+impl DnsResolverState {
+    fn new(explicit: Option<Ipv4Addr>) -> Self {
+        Self::with_candidates(
+            explicit,
+            vec![
+                PathBuf::from("/boot/system/settings/network/resolv.conf"),
+                PathBuf::from("/etc/resolv.conf"),
+            ],
+        )
+    }
+
+    fn with_candidates(explicit: Option<Ipv4Addr>, candidates: Vec<PathBuf>) -> Self {
+        let mut state = Self {
+            explicit,
+            candidates,
+            current_dns: explicit.unwrap_or(Ipv4Addr::new(1, 1, 1, 1)),
+            last_check: StdInstant::now(),
+            last_sig: None,
+        };
+        if explicit.is_none() {
+            state.reload_now();
+        }
+        state
+    }
+
+    #[must_use]
+    fn current(&self) -> Ipv4Addr {
+        self.current_dns
+    }
+
+    fn maybe_refresh(&mut self, now: StdInstant) {
+        if self.explicit.is_some() || now.duration_since(self.last_check) < DNS_REFRESH_INTERVAL {
+            return;
+        }
+        self.last_check = now;
+        self.reload_now();
+    }
+
+    #[cfg(test)]
+    fn force_refresh_for_test(&mut self) {
+        if self.explicit.is_none() {
+            self.reload_now();
+        }
+    }
+
+    fn reload_now(&mut self) {
+        for path in &self.candidates {
+            let Ok(meta) = std::fs::metadata(path) else {
+                continue;
+            };
+            let sig = (path.clone(), meta.modified().ok(), meta.len());
+            if self.last_sig.as_ref() == Some(&sig) {
+                return;
+            }
+            if let Some(ip) = parse_resolv_conf_dns(path) {
+                if ip != self.current_dns {
+                    log::info!(
+                        "VirtIO-Net: upstream DNS updated to {ip} (from {})",
+                        path.display()
+                    );
+                }
+                self.current_dns = ip;
+                self.last_sig = Some(sig);
+                return;
+            }
+        }
+    }
 }
 
 /// Pure-Rust user-mode NAT backend implementing `NetBackend`.
 pub struct UserNetBackend {
     cfg: UserNetConfig,
     guest_mac: EthernetAddress,
-    upstream_dns: Ipv4Addr,
+    dns_state: DnsResolverState,
     epoch: StdInstant,
     phy: VirtualPhy,
     iface: Interface,
@@ -188,14 +275,23 @@ pub struct UserNetBackend {
     tcp_conns: Vec<TcpConn>,
     udp_flows: HashMap<UdpKey, UdpFlow>,
     fwd_listeners: Vec<HostFwdListener>,
+    net_ctl: Option<(UnixListener, PathBuf)>,
     next_ephemeral_port: u16,
     pollfds: Vec<libc::pollfd>,
     scratch: Vec<u8>,
 }
 
+impl Drop for UserNetBackend {
+    fn drop(&mut self) {
+        if let Some((_, path)) = self.net_ctl.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 impl UserNetBackend {
     pub fn new(cfg: UserNetConfig) -> anyhow::Result<Self> {
-        let upstream_dns = cfg.upstream_dns.unwrap_or_else(discover_host_dns);
+        let dns_state = DnsResolverState::new(cfg.upstream_dns);
         let guest_mac = EthernetAddress(cfg.guest_mac);
         let epoch = StdInstant::now();
 
@@ -236,22 +332,45 @@ impl UserNetBackend {
             );
             fwd_listeners.push(HostFwdListener {
                 listener,
+                host_ip: rule.host_ip,
+                host_port: rule.host_port,
                 guest_port: rule.guest_port,
+                is_dynamic: false,
             });
         }
+
+        let net_ctl = if let Some(ctl_path) = cfg.net_ctl_socket.as_ref() {
+            if let Some(parent) = ctl_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            if ctl_path.exists() {
+                let _ = std::fs::remove_file(ctl_path);
+            }
+            let listener = UnixListener::bind(ctl_path).map_err(|e| {
+                anyhow::anyhow!("Failed to bind --net-ctl '{}': {e}", ctl_path.display())
+            })?;
+            let _ = std::fs::set_permissions(ctl_path, std::fs::Permissions::from_mode(0o600));
+            listener.set_nonblocking(true)?;
+            log::info!("VirtIO-Net control socket listening on {}", ctl_path.display());
+            Some((listener, ctl_path.clone()))
+        } else {
+            None
+        };
 
         log::info!(
             "VirtIO-Net user-mode NAT initialized: guest={} gw={} dns={} (upstream={})",
             cfg.guest_ip,
             cfg.gateway_ip,
             cfg.dns_ip,
-            upstream_dns
+            dns_state.current()
         );
 
         Ok(Self {
             cfg,
             guest_mac,
-            upstream_dns,
+            dns_state,
             epoch,
             phy,
             iface,
@@ -259,10 +378,114 @@ impl UserNetBackend {
             tcp_conns: Vec::new(),
             udp_flows: HashMap::new(),
             fwd_listeners,
+            net_ctl,
             next_ephemeral_port: 40_000,
             pollfds: Vec::with_capacity(64),
             scratch: vec![0u8; 32 * 1024],
         })
+    }
+
+    /// Dynamically bind a new host-to-guest TCP forward at runtime (e.g. from `hsl-agent`).
+    pub fn add_dynamic_hostfwd(&mut self, rule: HostFwdRule) -> io::Result<()> {
+        if rule.host_port == 0 || rule.guest_port == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "port 0 not allowed",
+            ));
+        }
+        // Never duplicate an existing static or dynamic binding.
+        if self
+            .fwd_listeners
+            .iter()
+            .any(|f| f.host_ip == rule.host_ip && f.host_port == rule.host_port)
+        {
+            return Ok(());
+        }
+        let dyn_count = self.fwd_listeners.iter().filter(|f| f.is_dynamic).count();
+        if dyn_count >= MAX_DYNAMIC_HOSTFWDS {
+            return Err(io::Error::other("MAX_DYNAMIC_HOSTFWDS reached"));
+        }
+        let bind_addr = SocketAddrV4::new(rule.host_ip, rule.host_port);
+        let listener = TcpListener::bind(bind_addr)?;
+        listener.set_nonblocking(true)?;
+        log::info!(
+            "VirtIO-Net auto-hostfwd: bound {} -> {}:{}",
+            bind_addr,
+            self.cfg.guest_ip,
+            rule.guest_port
+        );
+        self.fwd_listeners.push(HostFwdListener {
+            listener,
+            host_ip: rule.host_ip,
+            host_port: rule.host_port,
+            guest_port: rule.guest_port,
+            is_dynamic: true,
+        });
+        Ok(())
+    }
+
+    /// Dynamically release a previously added dynamic host-to-guest TCP forward.
+    /// Static CLI `hostfwd` bindings cannot be removed dynamically.
+    pub fn remove_dynamic_hostfwd(&mut self, host_ip: Ipv4Addr, host_port: u16) -> bool {
+        let before = self.fwd_listeners.len();
+        self.fwd_listeners.retain(|f| {
+            !(f.is_dynamic && f.host_ip == host_ip && f.host_port == host_port)
+        });
+        let removed = self.fwd_listeners.len() < before;
+        if removed {
+            log::info!("VirtIO-Net auto-hostfwd: released {host_ip}:{host_port}");
+        }
+        removed
+    }
+
+    fn poll_net_ctl(&mut self) {
+        let mut cmds: Vec<String> = Vec::new();
+        if let Some((listener, _)) = self.net_ctl.as_ref() {
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                        let mut buf = Vec::new();
+                        let _ = stream
+                            .take(MAX_NET_CTL_CMD_BYTES as u64)
+                            .read_to_end(&mut buf);
+                        if let Ok(text) = String::from_utf8(buf) {
+                            cmds.push(text);
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
+            }
+        }
+
+        for batch in cmds {
+            for line in batch.lines() {
+                let mut parts = line.split_whitespace();
+                let Some(op) = parts.next() else {
+                    continue;
+                };
+                let Some(port) = parts.next().and_then(|s| s.parse::<u16>().ok()) else {
+                    continue;
+                };
+                match op {
+                    "ADD" => {
+                        if let Err(e) = self.add_dynamic_hostfwd(HostFwdRule {
+                            host_ip: Ipv4Addr::LOCALHOST,
+                            host_port: port,
+                            guest_port: port,
+                        }) {
+                            log::debug!("VirtIO-Net --net-ctl ADD {port} skipped: {e}");
+                        }
+                    }
+                    "DEL" => {
+                        self.remove_dynamic_hostfwd(Ipv4Addr::LOCALHOST, port);
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     fn now_smol(&self) -> SmolInstant {
@@ -375,7 +598,8 @@ impl UserNetBackend {
         }
 
         let target_ip = if dst_ip == self.cfg.dns_ip && dst_port == DNS_PORT {
-            self.upstream_dns
+            self.dns_state.maybe_refresh(StdInstant::now());
+            self.dns_state.current()
         } else if dst_ip == self.cfg.gateway_ip {
             Ipv4Addr::LOCALHOST
         } else {
@@ -460,7 +684,8 @@ impl UserNetBackend {
         }
 
         let host_target_ip = if dst_ip == self.cfg.dns_ip && dst_port == DNS_PORT {
-            self.upstream_dns
+            self.dns_state.maybe_refresh(StdInstant::now());
+            self.dns_state.current()
         } else if dst_ip == self.cfg.gateway_ip {
             Ipv4Addr::LOCALHOST
         } else {
@@ -841,6 +1066,7 @@ impl NetBackend for UserNetBackend {
     }
 
     fn poll_now(&mut self) -> io::Result<()> {
+        self.poll_net_ctl();
         self.poll_hostfwd_listeners();
         self.pump_udp();
         let now = self.now_smol();
@@ -863,6 +1089,14 @@ impl NetBackend for UserNetBackend {
             events: libc::POLLIN,
             revents: 0,
         });
+
+        if let Some((ctl_listener, _)) = self.net_ctl.as_ref() {
+            self.pollfds.push(libc::pollfd {
+                fd: ctl_listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
 
         for fwd in &self.fwd_listeners {
             self.pollfds.push(libc::pollfd {
@@ -1101,30 +1335,21 @@ fn check_connect_ready(fd: RawFd) -> ConnectStatus {
     }
 }
 
-/// Discover an IPv4 upstream DNS server from Haiku or Linux `resolv.conf`.
-fn discover_host_dns() -> Ipv4Addr {
-    const CANDIDATES: &[&str] = &[
-        "/boot/system/settings/network/resolv.conf", // Haiku
-        "/etc/resolv.conf",                          // Linux / POSIX
-    ];
-
-    for path in CANDIDATES {
-        if let Ok(contents) = std::fs::read_to_string(path) {
-            for line in contents.lines() {
-                let trimmed = line.trim();
-                if let Some(rest) = trimmed.strip_prefix("nameserver") {
-                    let ip_str = rest.split_whitespace().next().unwrap_or("");
-                    if let Ok(ip) = ip_str.parse::<Ipv4Addr>()
-                        && !ip.is_unspecified()
-                    {
-                        return ip;
-                    }
-                }
+/// Parse the first valid IPv4 `nameserver` entry from a `resolv.conf` file.
+fn parse_resolv_conf_dns(path: &Path) -> Option<Ipv4Addr> {
+    let contents = std::fs::read_to_string(path).ok()?;
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("nameserver") {
+            let ip_str = rest.split_whitespace().next().unwrap_or("");
+            if let Ok(ip) = ip_str.parse::<Ipv4Addr>()
+                && !ip.is_unspecified()
+            {
+                return Some(ip);
             }
         }
     }
-
-    Ipv4Addr::new(1, 1, 1, 1)
+    None
 }
 
 #[cfg(test)]
@@ -1560,5 +1785,102 @@ mod tests {
             backend.udp_flows.is_empty(),
             "Direct 127.0.0.1 / 0.0.0.0 UDP flows must be rejected"
         );
+    }
+
+    #[test]
+    fn test_dns_resolver_reloads_on_file_update_and_respects_explicit() {
+        let dir = tempfile::tempdir().unwrap();
+        let resolv = dir.path().join("resolv.conf");
+        std::fs::write(&resolv, "nameserver 192.168.1.1\n").unwrap();
+
+        let mut state = DnsResolverState::with_candidates(None, vec![resolv.clone()]);
+        assert_eq!(state.current(), Ipv4Addr::new(192, 168, 1, 1));
+
+        // Update file with a new nameserver and bumped mtime/content
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&resolv, "# updated\nnameserver 8.8.4.4\n").unwrap();
+        state.force_refresh_for_test();
+        assert_eq!(state.current(), Ipv4Addr::new(8, 8, 4, 4));
+
+        // Explicit --net user,dns=... must never be overwritten by resolv.conf
+        let mut explicit =
+            DnsResolverState::with_candidates(Some(Ipv4Addr::new(9, 9, 9, 9)), vec![resolv]);
+        explicit.force_refresh_for_test();
+        assert_eq!(explicit.current(), Ipv4Addr::new(9, 9, 9, 9));
+    }
+
+    #[test]
+    fn test_user_net_dynamic_add_and_remove_hostfwd_at_runtime() {
+        let tmp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dyn_port = tmp.local_addr().unwrap().port();
+        drop(tmp);
+
+        let mut backend = UserNetBackend::new(UserNetConfig::default()).unwrap();
+        // Port is not bound yet
+        assert!(TcpStream::connect(("127.0.0.1", dyn_port)).is_err());
+
+        // Dynamically add hostfwd at runtime
+        backend
+            .add_dynamic_hostfwd(HostFwdRule {
+                host_ip: Ipv4Addr::LOCALHOST,
+                host_port: dyn_port,
+                guest_port: dyn_port,
+            })
+            .unwrap();
+        // Host port is now actively listening!
+        let conn = TcpStream::connect(("127.0.0.1", dyn_port));
+        assert!(conn.is_ok(), "Expected dynamic hostfwd port to be listening");
+        drop(conn);
+
+        // Removing dynamic hostfwd releases the host TCP port immediately
+        assert!(backend.remove_dynamic_hostfwd(Ipv4Addr::LOCALHOST, dyn_port));
+        assert!(TcpStream::connect(("127.0.0.1", dyn_port)).is_err());
+    }
+
+    #[test]
+    fn test_user_net_ctl_unix_socket_add_del_and_static_protection() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctl_sock = dir.path().join("netctl.sock");
+
+        let t1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let static_port = t1.local_addr().unwrap().port();
+        drop(t1);
+        let t2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dyn_port = t2.local_addr().unwrap().port();
+        drop(t2);
+
+        let cfg = UserNetConfig {
+            host_fwds: vec![HostFwdRule {
+                host_ip: Ipv4Addr::LOCALHOST,
+                host_port: static_port,
+                guest_port: 19999,
+            }],
+            net_ctl_socket: Some(ctl_sock.clone()),
+            ..UserNetConfig::default()
+        };
+        let mut backend = UserNetBackend::new(cfg).unwrap();
+
+        // Send ADD dyn_port + DEL static_port over Unix control socket
+        {
+            let mut s = std::os::unix::net::UnixStream::connect(&ctl_sock).unwrap();
+            writeln!(s, "ADD {dyn_port}").unwrap();
+            writeln!(s, "DEL {static_port}").unwrap();
+        }
+        backend.poll_now().unwrap();
+
+        // Dynamic port must now be listening AND static port must remain protected
+        assert!(TcpStream::connect(("127.0.0.1", dyn_port)).is_ok());
+        assert!(TcpStream::connect(("127.0.0.1", static_port)).is_ok());
+
+        // Send DEL dyn_port over Unix control socket
+        {
+            let mut s = std::os::unix::net::UnixStream::connect(&ctl_sock).unwrap();
+            writeln!(s, "DEL {dyn_port}").unwrap();
+        }
+        backend.poll_now().unwrap();
+        assert!(TcpStream::connect(("127.0.0.1", dyn_port)).is_err());
+
+        drop(backend);
+        assert!(!ctl_sock.exists(), "net_ctl socket should be unlinked on Drop");
     }
 }

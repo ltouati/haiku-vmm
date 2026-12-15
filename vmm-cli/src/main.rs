@@ -40,6 +40,10 @@ struct Args {
     #[arg(long)]
     net: Option<String>,
 
+    /// Optional Unix socket path for runtime dynamic `hostfwd` control (`ADD <port>` / `DEL <port>`)
+    #[arg(long)]
+    net_ctl: Option<PathBuf>,
+
     /// Attach a read-only cloud-init NoCloud CIDATA seed disk (`/dev/vdb`) built from a `user-data.yaml` file or seed directory
     #[arg(long)]
     cloud_init: Option<PathBuf>,
@@ -155,7 +159,10 @@ fn main() -> anyhow::Result<()> {
         guest = guest.with_shared_dir(tag, path);
     }
     if let Some(net_spec) = args.net {
-        let net_cfg = vmm::devices::virtio::net_backend::NetConfig::parse(&net_spec)?;
+        let mut net_cfg = vmm::devices::virtio::net_backend::NetConfig::parse(&net_spec)?;
+        if let vmm::devices::virtio::net_backend::NetConfig::User(ref mut u) = net_cfg {
+            u.net_ctl_socket = args.net_ctl;
+        }
         match &net_cfg {
             vmm::devices::virtio::net_backend::NetConfig::User(u) => {
                 println!(

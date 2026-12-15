@@ -4,6 +4,7 @@
 use std::io;
 use std::net::Ipv4Addr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,6 +37,8 @@ pub struct UserNetConfig {
     pub host_fwds: Vec<HostFwdRule>,
     /// Optional explicit upstream DNS server (otherwise parsed from host `resolv.conf`).
     pub upstream_dns: Option<Ipv4Addr>,
+    /// Optional Unix socket path for live runtime `ADD <port>` / `DEL <port>` hostfwd control.
+    pub net_ctl_socket: Option<PathBuf>,
 }
 
 impl Default for UserNetConfig {
@@ -47,6 +50,7 @@ impl Default for UserNetConfig {
             guest_ip: DEFAULT_GUEST_IP,
             host_fwds: Vec::new(),
             upstream_dns: None,
+            net_ctl_socket: None,
         }
     }
 }
