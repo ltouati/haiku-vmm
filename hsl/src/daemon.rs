@@ -2,8 +2,8 @@
 //! `hsld` background VM manager and Unix-socket session multiplexer.
 
 use std::collections::HashMap;
-use std::io;
-use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -15,17 +15,77 @@ use std::time::{Duration, Instant};
 
 use hsl_proto::{Frame, PROTOCOL_VERSION, read_frame, write_frame};
 
-use crate::{DaemonConfig, PortForwardSink, RunningVm, VmLauncher};
+use crate::{AgentEndpoint, DaemonConfig, PortForwardSink, RunningVm, VmLauncher};
 
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const AGENT_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(25);
+
+enum AgentStream {
+    Tcp(TcpStream),
+    Unix(UnixStream),
+}
+
+impl AgentStream {
+    fn try_clone(&self) -> io::Result<Self> {
+        match self {
+            Self::Tcp(s) => Ok(Self::Tcp(s.try_clone()?)),
+            Self::Unix(s) => Ok(Self::Unix(s.try_clone()?)),
+        }
+    }
+
+    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_read_timeout(dur),
+            Self::Unix(s) => s.set_read_timeout(dur),
+        }
+    }
+
+    fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_write_timeout(dur),
+            Self::Unix(s) => s.set_write_timeout(dur),
+        }
+    }
+
+    fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.shutdown(how),
+            Self::Unix(s) => s.shutdown(how),
+        }
+    }
+}
+
+impl Read for AgentStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.read(buf),
+            Self::Unix(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for AgentStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.write(buf),
+            Self::Unix(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.flush(),
+            Self::Unix(s) => s.flush(),
+        }
+    }
+}
 
 type ClientWriter = Arc<Mutex<UnixStream>>;
 type SessionRouter = Arc<Mutex<HashMap<u32, ClientWriter>>>;
 
 struct ActiveVm {
     vm: Box<dyn RunningVm>,
-    agent_writer: Arc<Mutex<TcpStream>>,
+    agent_writer: Arc<Mutex<AgentStream>>,
     agent_connected: Arc<AtomicBool>,
     reader_join: Option<JoinHandle<()>>,
 }
@@ -80,7 +140,7 @@ impl DaemonInner {
     }
 
     /// Ensure the Linux VM is booted and the persistent `hsl-agent` control stream is connected.
-    fn ensure_agent_writer(self: &Arc<Self>) -> anyhow::Result<Arc<Mutex<TcpStream>>> {
+    fn ensure_agent_writer(self: &Arc<Self>) -> anyhow::Result<Arc<Mutex<AgentStream>>> {
         let mut guard = self
             .vm_state
             .lock()
@@ -91,13 +151,13 @@ impl DaemonInner {
                 if active.agent_connected.load(Ordering::Acquire) {
                     return Ok(Arc::clone(&active.agent_writer));
                 }
-                // VM is still alive, but the control TCP stream dropped: reconnect cleanly.
+                // VM is still alive, but the control stream dropped: reconnect cleanly.
                 if let Some(j) = active.reader_join.take() {
                     let _ = j.join();
                 }
-                let addr = active.vm.agent_addr();
+                let endpoint = active.vm.agent_endpoint();
                 if let Ok(stream) =
-                    connect_and_handshake(addr, &mut *active.vm, self.cfg.boot_timeout)
+                    connect_and_handshake(&endpoint, &mut *active.vm, self.cfg.boot_timeout)
                 {
                     let reader_stream = stream.try_clone()?;
                     let agent_writer = Arc::new(Mutex::new(stream));
@@ -127,8 +187,8 @@ impl DaemonInner {
         }
 
         let mut vm = self.launcher.launch()?;
-        let addr = vm.agent_addr();
-        let stream = match connect_and_handshake(addr, &mut *vm, self.cfg.boot_timeout) {
+        let endpoint = vm.agent_endpoint();
+        let stream = match connect_and_handshake(&endpoint, &mut *vm, self.cfg.boot_timeout) {
             Ok(s) => s,
             Err(e) => {
                 vm.kill();
@@ -231,11 +291,55 @@ impl DaemonInner {
     }
 }
 
+fn connect_endpoint(endpoint: &AgentEndpoint) -> io::Result<AgentStream> {
+    match endpoint {
+        AgentEndpoint::Tcp(addr) => {
+            let stream = TcpStream::connect_timeout(addr, Duration::from_millis(250))?;
+            let _ = stream.set_nodelay(true);
+            Ok(AgentStream::Tcp(stream))
+        }
+        AgentEndpoint::VsockUnix {
+            socket_path,
+            guest_port,
+        } => {
+            let mut stream = UnixStream::connect(socket_path)?;
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+            writeln!(stream, "CONNECT {guest_port}")?;
+            stream.flush()?;
+
+            // Read "OK <local_port>\n" byte-by-byte so zero framed bytes are over-read.
+            let mut line = Vec::with_capacity(32);
+            let mut b = [0u8; 1];
+            loop {
+                stream.read_exact(&mut b)?;
+                if b[0] == b'\n' {
+                    break;
+                }
+                line.push(b[0]);
+                if line.len() > 64 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "vsock bridge handshake line too long",
+                    ));
+                }
+            }
+            if !line.starts_with(b"OK ") {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "vsock bridge did not reply OK",
+                ));
+            }
+            Ok(AgentStream::Unix(stream))
+        }
+    }
+}
+
 fn connect_and_handshake(
-    addr: SocketAddr,
+    endpoint: &AgentEndpoint,
     vm: &mut dyn RunningVm,
     timeout: Duration,
-) -> anyhow::Result<TcpStream> {
+) -> anyhow::Result<AgentStream> {
     let deadline = Instant::now() + timeout;
     let mut last_err: Option<io::Error> = None;
 
@@ -243,11 +347,9 @@ fn connect_and_handshake(
         if !vm.is_alive() {
             anyhow::bail!("VM exited before hsl-agent became ready");
         }
-        match TcpStream::connect_timeout(&addr, Duration::from_millis(250)) {
+        match connect_endpoint(endpoint) {
             Ok(mut stream) => {
-                let _ = stream.set_nodelay(true);
-                // Keep handshake timeout short (300ms) because `UserNetBackend` accepts on
-                // hostfwd immediately before the guest kernel has finished booting `hsl-agent`.
+                // Keep handshake timeout short (300ms) while guest kernel boots `hsl-agent`.
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
                 let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
                 if write_frame(
@@ -270,13 +372,13 @@ fn connect_and_handshake(
     }
 
     anyhow::bail!(
-        "Timed out waiting for hsl-agent at {addr} after {:?} (last err: {last_err:?})",
+        "Timed out waiting for hsl-agent at {endpoint:?} after {:?} (last err: {last_err:?})",
         timeout
     )
 }
 
 fn run_agent_reader(
-    mut reader: TcpStream,
+    mut reader: AgentStream,
     daemon: Arc<DaemonInner>,
     agent_connected: Arc<AtomicBool>,
     port_sink: Option<Arc<dyn PortForwardSink>>,
@@ -351,7 +453,7 @@ fn handle_client(mut reader: UnixStream, daemon: Arc<DaemonInner>) {
     }
 
     let mut owned_sid: Option<u32> = None;
-    let mut agent_writer_opt: Option<Arc<Mutex<TcpStream>>> = None;
+    let mut agent_writer_opt: Option<Arc<Mutex<AgentStream>>> = None;
 
     while let Ok(Some(frame)) = read_frame(&mut reader) {
         match frame {

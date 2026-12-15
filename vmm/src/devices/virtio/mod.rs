@@ -40,6 +40,7 @@ pub mod virtio_net;
 pub mod virtio_pci;
 pub mod virtio_pci_modern;
 pub mod virtio_rng;
+pub mod virtio_vsock;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]

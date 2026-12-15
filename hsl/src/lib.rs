@@ -22,9 +22,21 @@ pub trait PortForwardSink: Send + Sync {
     fn update_ports(&self, added: &[u16], removed: &[u16]);
 }
 
+/// Transport endpoint used by `HslDaemon` to reach `hsl-agent` inside the Linux VM.
+#[derive(Clone, Debug)]
+pub enum AgentEndpoint {
+    /// TCP connection (e.g. `UserNetBackend` hostfwd `127.0.0.1:19999`).
+    Tcp(SocketAddr),
+    /// Firecracker-compatible host Unix socket bridged to guest `VirtIO-Vsock`.
+    VsockUnix { socket_path: PathBuf, guest_port: u32 },
+}
+
 /// Running VM instance owned by `HslDaemon`.
 pub trait RunningVm: Send {
     fn agent_addr(&self) -> SocketAddr;
+    fn agent_endpoint(&self) -> AgentEndpoint {
+        AgentEndpoint::Tcp(self.agent_addr())
+    }
     fn is_alive(&mut self) -> bool;
     fn wait_exit(&mut self, timeout: Duration);
     fn kill(&mut self);
@@ -418,5 +430,124 @@ mod tests {
         assert!(saw_del, "Expected PortUpdate DEL for port {probe_port}");
 
         daemon.stop();
+    }
+
+    #[test]
+    fn test_daemon_connects_over_vsock_unix_bridge_handshake() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("hsld.sock");
+        let vsock_bridge = dir.path().join("vsock.sock");
+
+        // Start a real AgentServer on ephemeral TCP port and bridge it behind a mock
+        // Firecracker-style Unix socket ("CONNECT 19999\n" -> "OK 10000\n").
+        let srv = AgentServer::bind("127.0.0.1:0").unwrap();
+        let tcp_addr = srv.local_addr();
+        let shutdown = srv.shutdown_handle();
+        let srv_join = thread::spawn(move || {
+            let _ = srv.run_until_stopped();
+        });
+
+        let listener = UnixListener::bind(&vsock_bridge).unwrap();
+        let bridge_join = thread::spawn(move || {
+            let (mut uds, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            {
+                let mut r = BufReader::new(uds.try_clone().unwrap());
+                r.read_line(&mut line).unwrap();
+            }
+            assert_eq!(line, "CONNECT 19999\n");
+            uds.write_all(b"OK 10000\n").unwrap();
+            uds.flush().unwrap();
+
+            let mut tcp = std::net::TcpStream::connect(tcp_addr).unwrap();
+            let mut uds_r = uds.try_clone().unwrap();
+            let mut tcp_w = tcp.try_clone().unwrap();
+            let t1 = thread::spawn(move || {
+                let _ = std::io::copy(&mut uds_r, &mut tcp_w);
+            });
+            let _ = std::io::copy(&mut tcp, &mut uds);
+            let _ = t1.join();
+        });
+
+        struct VsockMockVm {
+            vsock_path: PathBuf,
+            shutdown: ShutdownHandle,
+            srv_join: Option<thread::JoinHandle<()>>,
+        }
+        impl RunningVm for VsockMockVm {
+            fn agent_addr(&self) -> SocketAddr {
+                "127.0.0.1:1".parse().unwrap()
+            }
+            fn agent_endpoint(&self) -> AgentEndpoint {
+                AgentEndpoint::VsockUnix {
+                    socket_path: self.vsock_path.clone(),
+                    guest_port: 19999,
+                }
+            }
+            fn is_alive(&mut self) -> bool {
+                self.srv_join.as_ref().is_some_and(|j| !j.is_finished())
+            }
+            fn wait_exit(&mut self, timeout: Duration) {
+                let start = std::time::Instant::now();
+                while self.is_alive() && start.elapsed() < timeout {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                if !self.is_alive()
+                    && let Some(j) = self.srv_join.take()
+                {
+                    let _ = j.join();
+                }
+            }
+            fn kill(&mut self) {
+                self.shutdown.request_shutdown();
+                if let Some(j) = self.srv_join.take() {
+                    let _ = j.join();
+                }
+            }
+        }
+        struct VsockLauncher {
+            vm: std::sync::Mutex<Option<VsockMockVm>>,
+        }
+        impl VmLauncher for VsockLauncher {
+            fn launch(&self) -> anyhow::Result<Box<dyn RunningVm>> {
+                Ok(Box::new(self.vm.lock().unwrap().take().unwrap()))
+            }
+        }
+
+        let daemon = HslDaemon::start(
+            DaemonConfig {
+                socket_path: sock.clone(),
+                idle_timeout: None,
+                boot_timeout: Duration::from_secs(5),
+            },
+            Arc::new(VsockLauncher {
+                vm: std::sync::Mutex::new(Some(VsockMockVm {
+                    vsock_path: vsock_bridge,
+                    shutdown,
+                    srv_join: Some(srv_join),
+                })),
+            }),
+        )
+        .unwrap();
+
+        let (code, stdout, _) = client_exec_buffered(
+            &sock,
+            ExecRequest {
+                argv: vec!["/bin/sh".into(), "-c".into(), "echo vsock-ok".into()],
+                env: vec![],
+                cwd: "/tmp".into(),
+                pty: None,
+            },
+            b"",
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(stdout, b"vsock-ok\n");
+
+        daemon.stop();
+        let _ = bridge_join.join();
     }
 }

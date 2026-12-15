@@ -52,6 +52,10 @@ struct Args {
     #[arg(long)]
     balloon: bool,
 
+    /// Attach Modern VirtIO-Vsock (CID=3) bridged to a host Unix socket (`CONNECT <port>\n`)
+    #[arg(long)]
+    vsock: Option<PathBuf>,
+
     /// Path to initrd
     #[arg(long)]
     initrd: Option<PathBuf>,
@@ -199,6 +203,13 @@ fn main() -> anyhow::Result<()> {
     if args.balloon {
         println!("VirtIO-Balloon: enabled (Modern PCI 1.0, free-page reporting)");
         guest = guest.with_balloon(true);
+    }
+    if let Some(vsock_path) = args.vsock {
+        println!(
+            "VirtIO-Vsock: enabled (Modern PCI 1.0, CID=3, UDS='{}')",
+            vsock_path.display()
+        );
+        guest = guest.with_vsock(vsock_path);
     }
     let (guest_mem, mut vcpu) = guest.load(&mut machine)?;
 

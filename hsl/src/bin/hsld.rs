@@ -64,12 +64,37 @@ struct Args {
     /// Optional path to write `vmm-cli` console/log output
     #[arg(long)]
     vmm_log: Option<PathBuf>,
+
+    /// Connect to `hsl-agent` over Modern VirtIO-Vsock instead of TCP hostfwd
+    #[arg(long)]
+    vsock: bool,
+
+    /// Do not attach a VirtIO-Net NIC (requires `--vsock`)
+    #[arg(long)]
+    no_net: bool,
+
+    /// Enable Modern VirtIO-Balloon automatic free-page memory reclamation
+    #[arg(long)]
+    balloon: bool,
 }
 
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
-    let net_ctl_socket = args.socket.with_extension("netctl.sock");
+    if args.no_net && !args.vsock {
+        anyhow::bail!("--no-net requires --vsock so hsld can reach hsl-agent without a NIC");
+    }
+
+    let net_ctl_socket = if args.no_net {
+        None
+    } else {
+        Some(args.socket.with_extension("netctl.sock"))
+    };
+    let vsock_socket = if args.vsock {
+        Some(args.socket.with_extension("vsock.sock"))
+    } else {
+        None
+    };
     let launcher = Arc::new(VmmCliLauncher::new(VmmCliConfig {
         vmm_cli: args.vmm_cli,
         kernel: args.kernel,
@@ -80,7 +105,10 @@ fn main() -> anyhow::Result<()> {
         init_path: args.init,
         host_agent_port: args.agent_port,
         guest_agent_port: DEFAULT_AGENT_PORT,
-        net_ctl_socket: Some(net_ctl_socket),
+        net_ctl_socket,
+        vsock_socket,
+        enable_net: !args.no_net,
+        enable_balloon: args.balloon,
         log_file: args.vmm_log,
     }));
 

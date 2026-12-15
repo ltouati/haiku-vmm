@@ -23,6 +23,142 @@ const STREAM_CHUNK_SIZE: usize = 16 * 1024;
 const DEFAULT_PATH_ENV: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const PORT_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
+#[cfg(target_os = "linux")]
+const AF_VSOCK: libc::c_int = 40;
+#[cfg(target_os = "linux")]
+const VMADDR_CID_ANY: u32 = u32::MAX;
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct SockAddrVm {
+    svm_family: libc::sa_family_t,
+    svm_reserved1: u16,
+    svm_port: u32,
+    svm_cid: u32,
+    svm_flags: u8,
+    svm_zero: [u8; 3],
+}
+
+#[cfg(target_os = "linux")]
+const _: () = {
+    assert!(std::mem::size_of::<SockAddrVm>() == 16);
+};
+
+#[cfg(target_os = "linux")]
+fn bind_vsock_listener(port: u32) -> io::Result<OwnedFd> {
+    let raw_fd = unsafe {
+        libc::socket(
+            AF_VSOCK,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+    let addr = SockAddrVm {
+        svm_family: AF_VSOCK as libc::sa_family_t,
+        svm_reserved1: 0,
+        svm_port: port,
+        svm_cid: VMADDR_CID_ANY,
+        svm_flags: 0,
+        svm_zero: [0; 3],
+    };
+    let rc = unsafe {
+        libc::bind(
+            fd.as_raw_fd(),
+            (&raw const addr).cast::<libc::sockaddr>(),
+            std::mem::size_of::<SockAddrVm>() as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::listen(fd.as_raw_fd(), 16) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fd)
+}
+
+enum AgentStream {
+    Tcp(TcpStream),
+    #[cfg(target_os = "linux")]
+    Fd(OwnedFd),
+}
+
+impl AgentStream {
+    fn try_clone(&self) -> io::Result<Self> {
+        match self {
+            Self::Tcp(s) => Ok(Self::Tcp(s.try_clone()?)),
+            #[cfg(target_os = "linux")]
+            Self::Fd(fd) => {
+                let dup = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+                if dup < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(Self::Fd(unsafe { OwnedFd::from_raw_fd(dup) }))
+            }
+        }
+    }
+}
+
+impl Read for AgentStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.read(buf),
+            #[cfg(target_os = "linux")]
+            Self::Fd(fd) => loop {
+                let n = unsafe {
+                    libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
+                };
+                if n >= 0 {
+                    return Ok(n as usize);
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::Interrupted {
+                    return Err(err);
+                }
+            },
+        }
+    }
+}
+
+impl Write for AgentStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.write(buf),
+            #[cfg(target_os = "linux")]
+            Self::Fd(fd) => loop {
+                let n = unsafe {
+                    libc::send(
+                        fd.as_raw_fd(),
+                        buf.as_ptr().cast(),
+                        buf.len(),
+                        libc::MSG_NOSIGNAL,
+                    )
+                };
+                if n >= 0 {
+                    return Ok(n as usize);
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::Interrupted {
+                    return Err(err);
+                }
+            },
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.flush(),
+            #[cfg(target_os = "linux")]
+            Self::Fd(_) => Ok(()),
+        }
+    }
+}
+
 /// Cloneable handle that stops a running `AgentServer` immediately (waking `poll(2)`).
 #[derive(Clone)]
 pub struct ShutdownHandle {
@@ -60,10 +196,13 @@ fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-/// Event-driven TCP server accepting multiplexed `hsl-proto` connections.
+/// Event-driven TCP + optional AF_VSOCK server accepting multiplexed `hsl-proto` connections.
 pub struct AgentServer {
     listener: TcpListener,
     addr: SocketAddr,
+    #[cfg(target_os = "linux")]
+    vsock_listener: Option<OwnedFd>,
+    vsock_port: Option<u32>,
     wake_rx: OwnedFd,
     shutdown: ShutdownHandle,
     watch_ports: bool,
@@ -87,6 +226,9 @@ impl AgentServer {
         Ok(Self {
             listener,
             addr: local,
+            #[cfg(target_os = "linux")]
+            vsock_listener: None,
+            vsock_port: None,
             wake_rx,
             shutdown: ShutdownHandle {
                 stop: Arc::new(AtomicBool::new(false)),
@@ -94,6 +236,27 @@ impl AgentServer {
             },
             watch_ports: false,
         })
+    }
+
+    /// Best-effort bind an `AF_VSOCK` (`VMADDR_CID_ANY`) listener on `port` alongside TCP.
+    /// Silently stays TCP-only if the kernel lacks `AF_VSOCK` support.
+    #[must_use]
+    pub fn with_vsock_port(mut self, port: u32) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(fd) = bind_vsock_listener(port) {
+                self.vsock_listener = Some(fd);
+                self.vsock_port = Some(port);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = port;
+        self
+    }
+
+    #[must_use]
+    pub fn vsock_port(&self) -> Option<u32> {
+        self.vsock_port
     }
 
     /// Enable automatic `/proc/net/tcp{,6}` listening-port detection emitting `Frame::PortUpdate`.
@@ -115,7 +278,7 @@ impl AgentServer {
 
     /// Block in `poll(2)` accepting incoming `hsld` connections until shutdown is requested.
     pub fn run_until_stopped(&self) -> io::Result<()> {
-        let mut pfds = [
+        let mut pfds = vec![
             libc::pollfd {
                 fd: self.listener.as_raw_fd(),
                 events: libc::POLLIN,
@@ -127,10 +290,19 @@ impl AgentServer {
                 revents: 0,
             },
         ];
+        #[cfg(target_os = "linux")]
+        if let Some(ref vfd) = self.vsock_listener {
+            pfds.push(libc::pollfd {
+                fd: vfd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
 
         while !self.shutdown.is_requested() {
-            pfds[0].revents = 0;
-            pfds[1].revents = 0;
+            for p in &mut pfds {
+                p.revents = 0;
+            }
             let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
             if rc < 0 {
                 let err = io::Error::last_os_error();
@@ -155,7 +327,7 @@ impl AgentServer {
                                 .name("hsl-agent-conn".to_string())
                                 .spawn(move || {
                                     let _ = handle_connection_with_options(
-                                        stream,
+                                        AgentStream::Tcp(stream),
                                         sh,
                                         watch_ports,
                                         exclude_port,
@@ -165,6 +337,47 @@ impl AgentServer {
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Err(e) => return Err(e),
+                    }
+                }
+            }
+            #[cfg(target_os = "linux")]
+            if pfds.len() > 2
+                && (pfds[2].revents & libc::POLLIN) != 0
+                && let Some(ref vfd) = self.vsock_listener
+            {
+                loop {
+                    let conn_fd = unsafe {
+                        libc::accept4(
+                            vfd.as_raw_fd(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            libc::SOCK_CLOEXEC,
+                        )
+                    };
+                    if conn_fd >= 0 {
+                        let stream = AgentStream::Fd(unsafe { OwnedFd::from_raw_fd(conn_fd) });
+                        let sh = self.shutdown.clone();
+                        let watch_ports = self.watch_ports;
+                        let exclude_port = self.addr.port();
+                        let _ = thread::Builder::new()
+                            .name("hsl-agent-vsock".to_string())
+                            .spawn(move || {
+                                let _ = handle_connection_with_options(
+                                    stream,
+                                    sh,
+                                    watch_ports,
+                                    exclude_port,
+                                );
+                            });
+                    } else {
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::WouldBlock {
+                            break;
+                        }
+                        if err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        break;
                     }
                 }
             }
@@ -183,7 +396,7 @@ struct ActiveSession {
     stdin: SessionStdin,
 }
 
-type SharedWriter = Arc<Mutex<TcpStream>>;
+type SharedWriter = Arc<Mutex<AgentStream>>;
 type SessionTable = Arc<Mutex<HashMap<u32, ActiveSession>>>;
 
 fn send_frame(writer: &SharedWriter, frame: &Frame) -> io::Result<()> {
@@ -195,11 +408,16 @@ fn send_frame(writer: &SharedWriter, frame: &Frame) -> io::Result<()> {
 
 /// Handle a single multiplexed `hsl-proto` TCP connection.
 pub fn handle_connection(reader: TcpStream, shutdown: ShutdownHandle) -> io::Result<()> {
-    handle_connection_with_options(reader, shutdown, false, hsl_proto::DEFAULT_AGENT_PORT)
+    handle_connection_with_options(
+        AgentStream::Tcp(reader),
+        shutdown,
+        false,
+        hsl_proto::DEFAULT_AGENT_PORT,
+    )
 }
 
 fn handle_connection_with_options(
-    mut reader: TcpStream,
+    mut reader: AgentStream,
     shutdown: ShutdownHandle,
     watch_ports: bool,
     exclude_port: u16,

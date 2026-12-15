@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::{PortForwardSink, RunningVm, VmLauncher};
+use crate::{AgentEndpoint, PortForwardSink, RunningVm, VmLauncher};
 
 /// Configuration for launching a Linux VM via `vmm-cli`.
 #[derive(Clone, Debug)]
@@ -25,6 +25,9 @@ pub struct VmmCliConfig {
     pub host_agent_port: u16,
     pub guest_agent_port: u16,
     pub net_ctl_socket: Option<PathBuf>,
+    pub vsock_socket: Option<PathBuf>,
+    pub enable_net: bool,
+    pub enable_balloon: bool,
     pub log_file: Option<PathBuf>,
 }
 
@@ -63,12 +66,17 @@ impl PortForwardSink for UnixNetCtlSink {
 struct ChildRunningVm {
     child: Child,
     addr: SocketAddr,
+    endpoint: AgentEndpoint,
     sink: Option<Arc<dyn PortForwardSink>>,
 }
 
 impl RunningVm for ChildRunningVm {
     fn agent_addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    fn agent_endpoint(&self) -> AgentEndpoint {
+        self.endpoint.clone()
     }
 
     fn is_alive(&mut self) -> bool {
@@ -112,25 +120,32 @@ impl VmLauncher for VmmCliLauncher {
             .arg(&self.cfg.disk)
             .arg("--memory")
             .arg(self.cfg.memory_mib.to_string())
-            .arg("--net")
-            .arg(format!(
-                "user,hostfwd=tcp:127.0.0.1:{}:{}",
-                self.cfg.host_agent_port, self.cfg.guest_agent_port
-            ))
             .arg("--cmdline")
             .arg(format!(
                 "console=ttyS0 root=/dev/vda rw init={} reboot=k panic=1 pci=conf1",
                 self.cfg.init_path
             ));
 
+        if self.cfg.enable_net {
+            cmd.arg("--net").arg(format!(
+                "user,hostfwd=tcp:127.0.0.1:{}:{}",
+                self.cfg.host_agent_port, self.cfg.guest_agent_port
+            ));
+            if let Some(net_ctl) = self.cfg.net_ctl_socket.as_ref() {
+                cmd.arg("--net-ctl").arg(net_ctl);
+            }
+        }
+        if let Some(vsock) = self.cfg.vsock_socket.as_ref() {
+            cmd.arg("--vsock").arg(vsock);
+        }
+        if self.cfg.enable_balloon {
+            cmd.arg("--balloon");
+        }
         if let Some(share) = self.cfg.share_dir.as_ref() {
             cmd.arg("--share").arg(format!("host:{}", share.display()));
         }
         if let Some(ci) = self.cfg.cloud_init.as_ref() {
             cmd.arg("--cloud-init").arg(ci);
-        }
-        if let Some(net_ctl) = self.cfg.net_ctl_socket.as_ref() {
-            cmd.arg("--net-ctl").arg(net_ctl);
         }
 
         cmd.stdin(Stdio::null());
@@ -152,18 +167,32 @@ impl VmLauncher for VmmCliLauncher {
             )
         })?;
 
-        let sink: Option<Arc<dyn PortForwardSink>> = self
-            .cfg
-            .net_ctl_socket
-            .as_ref()
-            .map(|p| Arc::new(UnixNetCtlSink { path: p.clone() }) as Arc<dyn PortForwardSink>);
+        let sink: Option<Arc<dyn PortForwardSink>> = if self.cfg.enable_net {
+            self.cfg
+                .net_ctl_socket
+                .as_ref()
+                .map(|p| Arc::new(UnixNetCtlSink { path: p.clone() }) as Arc<dyn PortForwardSink>)
+        } else {
+            None
+        };
+
+        let addr = SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::LOCALHOST,
+            self.cfg.host_agent_port,
+        ));
+        let endpoint = if let Some(vsock) = self.cfg.vsock_socket.as_ref() {
+            AgentEndpoint::VsockUnix {
+                socket_path: vsock.clone(),
+                guest_port: u32::from(self.cfg.guest_agent_port),
+            }
+        } else {
+            AgentEndpoint::Tcp(addr)
+        };
 
         Ok(Box::new(ChildRunningVm {
             child,
-            addr: SocketAddr::V4(SocketAddrV4::new(
-                Ipv4Addr::LOCALHOST,
-                self.cfg.host_agent_port,
-            )),
+            addr,
+            endpoint,
             sink,
         }))
     }

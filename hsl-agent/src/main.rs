@@ -120,9 +120,18 @@ fn main() -> std::io::Result<()> {
         }
     }
 
-    let server = AgentServer::bind(&listen_addr)?.with_port_watcher(true);
+    let server = AgentServer::bind(&listen_addr)?
+        .with_vsock_port(u32::from(DEFAULT_AGENT_PORT))
+        .with_port_watcher(true);
     let shutdown = server.shutdown_handle();
-    eprintln!("hsl-agent listening on {}", server.local_addr());
+    if let Some(vp) = server.vsock_port() {
+        eprintln!(
+            "hsl-agent listening on {} and AF_VSOCK port {vp}",
+            server.local_addr()
+        );
+    } else {
+        eprintln!("hsl-agent listening on {}", server.local_addr());
+    }
 
     let res = server.run_until_stopped();
     if init_mode && std::process::id() == 1 && shutdown.is_requested() {
