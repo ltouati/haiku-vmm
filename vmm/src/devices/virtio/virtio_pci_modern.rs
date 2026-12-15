@@ -6,7 +6,7 @@
 //! probes modern-only devices (`VirtIO-Vsock`, `VirtIO-Balloon`, 64-bit features) cleanly
 //! using INTx + `ISR_CFG` without requiring kernel MSI-X support.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::Ordering;
 
 use log::debug;
@@ -18,13 +18,13 @@ use vm_device::bus::{MmioAddress, MmioAddressOffset};
 use vm_device::device_manager::IoManager;
 
 use crate::devices::pci::PciDevice;
+use crate::devices::virtio::msix::{MsixConfig, PCI_CAP_ID_MSIX, VIRTIO_MSI_NO_VECTOR};
 use crate::devices::virtio::virtio_pci::VirtioConfigAccess;
 
 const VENDOR_ID: u16 = 0x1AF4;
 const PCI_CAP_ID_VNDR: u8 = 0x09;
 const PCI_STATUS_CAP_LIST: u16 = 0x0010;
 const PCI_COMMAND_MEMORY: u16 = 0x0002;
-const VIRTIO_MSI_NO_VECTOR: u16 = 0xFFFF;
 const VIRTIO_STATUS_DRIVER_OK: u8 = 0x04;
 const VIRTIO_STATUS_FEATURES_OK: u8 = 0x08;
 const VIRTIO_STATUS_FAILED: u8 = 0x80;
@@ -38,12 +38,15 @@ const CAP_COMMON_PTR: u8 = 0x40;
 const CAP_NOTIFY_PTR: u8 = 0x50;
 const CAP_ISR_PTR: u8 = 0x64;
 const CAP_DEVICE_PTR: u8 = 0x74;
+const CAP_MSIX_PTR: u8 = 0x84;
 
-pub const MODERN_BAR_SIZE: u32 = 0x4000;
+pub const MODERN_BAR_SIZE: u32 = 0x8000;
 pub const COMMON_CFG_OFFSET: u64 = 0x0000;
 pub const NOTIFY_CFG_OFFSET: u64 = 0x1000;
 pub const ISR_CFG_OFFSET: u64 = 0x2000;
 pub const DEVICE_CFG_OFFSET: u64 = 0x3000;
+pub const MSIX_TABLE_OFFSET: u64 = 0x4000;
+pub const MSIX_PBA_OFFSET: u64 = 0x5000;
 pub const REGION_SIZE: u32 = 0x1000;
 pub const NOTIFY_OFF_MULTIPLIER: u32 = 4;
 
@@ -59,6 +62,7 @@ pub struct VirtioPciModernDevice<T> {
     selected_queue: u16,
     config_generation: u8,
     irq_ack: Box<dyn Fn() + Send + Sync>,
+    msix: Option<Arc<MsixConfig>>,
     cap_space: [u8; 256],
 }
 
@@ -68,6 +72,16 @@ impl<T: VirtioConfigAccess> VirtioPciModernDevice<T> {
         interrupt_line: u8,
         bar0: u32,
         irq_ack: Box<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        Self::new_with_msix(device, interrupt_line, bar0, irq_ack, None)
+    }
+
+    pub fn new_with_msix(
+        device: T,
+        interrupt_line: u8,
+        bar0: u32,
+        irq_ack: Box<dyn Fn() + Send + Sync>,
+        msix: Option<Arc<MsixConfig>>,
     ) -> Self {
         let num_queues = device.with_config(|cfg| cfg.queues.len() as u32);
         let mut cap_space = [0u8; 256];
@@ -101,16 +115,26 @@ impl<T: VirtioConfigAccess> VirtioPciModernDevice<T> {
             REGION_SIZE,
             None,
         );
+        let device_cap_next = if msix.is_some() { CAP_MSIX_PTR } else { 0 };
         write_virtio_cap(
             &mut cap_space,
             CAP_DEVICE_PTR as usize,
-            0,
+            device_cap_next,
             16,
             VIRTIO_PCI_CAP_DEVICE_CFG,
             DEVICE_CFG_OFFSET as u32,
             REGION_SIZE,
             None,
         );
+        if msix.is_some() {
+            let off = CAP_MSIX_PTR as usize;
+            cap_space[off] = PCI_CAP_ID_MSIX;
+            cap_space[off + 1] = 0; // End of capability list
+            // bytes off+2..off+4 (Message Control) are served dynamically from MsixConfig
+            cap_space[off + 4..off + 8]
+                .copy_from_slice(&(MSIX_TABLE_OFFSET as u32).to_le_bytes());
+            cap_space[off + 8..off + 12].copy_from_slice(&(MSIX_PBA_OFFSET as u32).to_le_bytes());
+        }
 
         Self {
             device,
@@ -124,6 +148,7 @@ impl<T: VirtioConfigAccess> VirtioPciModernDevice<T> {
             selected_queue: 0,
             config_generation: 0,
             irq_ack,
+            msix,
             cap_space,
         }
     }
@@ -232,6 +257,13 @@ where
             }
             0x34 => u32::from(CAP_COMMON_PTR),
             0x3C => 0x0000_0100 | u32::from(self.interrupt_line),
+            o if o == u32::from(CAP_MSIX_PTR) => {
+                if let Some(msix) = self.msix.as_ref() {
+                    (u32::from(msix.msg_ctrl()) << 16) | u32::from(PCI_CAP_ID_MSIX)
+                } else {
+                    0
+                }
+            }
             o if (0x40..=0xFC).contains(&o) => {
                 let idx = o as usize;
                 u32::from_le_bytes([
@@ -263,6 +295,11 @@ where
             0x3C => {
                 self.interrupt_line = (val & 0xFF) as u8;
             }
+            o if o == u32::from(CAP_MSIX_PTR) => {
+                if let Some(msix) = self.msix.as_ref() {
+                    msix.write_msg_ctrl((val >> 16) as u16);
+                }
+            }
             _ => {}
         }
     }
@@ -293,7 +330,13 @@ where
                 };
                 write_le_u32(data, val);
             }
-            0x10 => write_le_u16(data, VIRTIO_MSI_NO_VECTOR),
+            0x10 => {
+                let vec = self
+                    .msix
+                    .as_ref()
+                    .map_or(VIRTIO_MSI_NO_VECTOR, |m| m.config_vector());
+                write_le_u16(data, vec);
+            }
             0x12 => write_le_u16(data, config.queues.len() as u16),
             0x14 => {
                 if !data.is_empty() {
@@ -317,7 +360,12 @@ where
                     .map_or(0, QueueT::size);
                 write_le_u16(data, sz);
             }
-            0x1A => write_le_u16(data, VIRTIO_MSI_NO_VECTOR),
+            0x1A => {
+                let vec = self.msix.as_ref().map_or(VIRTIO_MSI_NO_VECTOR, |m| {
+                    m.queue_vector(self.selected_queue as usize)
+                });
+                write_le_u16(data, vec);
+            }
             0x1C => {
                 let en = config
                     .queues
@@ -418,6 +466,11 @@ where
                     }
                 });
             }
+            0x10 => {
+                if let Some(msix) = self.msix.as_ref() {
+                    msix.set_config_vector(read_le_u16(data));
+                }
+            }
             0x14 => {
                 let mut new_status = data[0];
                 if new_status == 0 {
@@ -437,6 +490,9 @@ where
                             q.reset();
                         }
                     });
+                    if let Some(msix) = self.msix.as_ref() {
+                        msix.reset_virtio_vectors();
+                    }
                     self.device_feature_select = 0;
                     self.driver_feature_select = 0;
                     self.selected_queue = 0;
@@ -481,6 +537,11 @@ where
                         q.set_size(size);
                     }
                 });
+            }
+            0x1A => {
+                if let Some(msix) = self.msix.as_ref() {
+                    msix.set_queue_vector(self.selected_queue as usize, read_le_u16(data));
+                }
             }
             0x1C => {
                 let enable = read_le_u16(data) != 0;
@@ -586,7 +647,7 @@ where
                 data[0] = isr;
                 data[1..].fill(0);
             }
-        } else if offset < u64::from(MODERN_BAR_SIZE) {
+        } else if offset < MSIX_TABLE_OFFSET {
             let cfg_off = (offset - DEVICE_CFG_OFFSET) as usize;
             self.device.with_config(|config| {
                 for (i, byte_ref) in data.iter_mut().enumerate() {
@@ -597,6 +658,18 @@ where
                         .unwrap_or(0);
                 }
             });
+        } else if offset < MSIX_PBA_OFFSET {
+            if let Some(msix) = self.msix.as_ref() {
+                msix.read_table(offset - MSIX_TABLE_OFFSET, data);
+            } else {
+                data.fill(0);
+            }
+        } else if offset < u64::from(MODERN_BAR_SIZE) {
+            if let Some(msix) = self.msix.as_ref() {
+                msix.read_pba(offset - MSIX_PBA_OFFSET, data);
+            } else {
+                data.fill(0);
+            }
         } else {
             data.fill(0);
         }
@@ -616,7 +689,7 @@ where
             }
         } else if offset < DEVICE_CFG_OFFSET {
             // ISR_CFG is read-only.
-        } else if offset < u64::from(MODERN_BAR_SIZE) {
+        } else if offset < MSIX_TABLE_OFFSET {
             let cfg_off = (offset - DEVICE_CFG_OFFSET) as usize;
             self.device.with_config(|config| {
                 for (i, &b) in data.iter().enumerate() {
@@ -625,6 +698,10 @@ where
                     }
                 }
             });
+        } else if offset < MSIX_PBA_OFFSET
+            && let Some(msix) = self.msix.as_ref()
+        {
+            msix.write_table(offset - MSIX_TABLE_OFFSET, data);
         }
     }
 }
@@ -715,7 +792,7 @@ mod tests {
         let mut pci = VirtioPciModernDevice::new(
             dev,
             10,
-            0xE000_4000,
+            0xE000_8000,
             Box::new(move || acked_c.store(true, Ordering::SeqCst)),
         );
         let io_mgr = Mutex::new(IoManager::new());
@@ -726,11 +803,11 @@ mod tests {
         assert_eq!(pci.read_config(0x08, 4) & 0xFF, 1);
         assert_eq!(pci.read_config(0x34, 4) & 0xFF, 0x40);
 
-        // 2. BAR0 probe returns 16 KiB 32-bit MMIO mask (0xFFFF_C000)
+        // 2. BAR0 probe returns 32 KiB 32-bit MMIO mask (0xFFFF_8000)
         pci.write_config(0x10, 0xFFFF_FFFF, 4, &io_mgr);
         assert_eq!(pci.read_config(0x10, 4), !(MODERN_BAR_SIZE - 1));
-        pci.write_config(0x10, 0xE000_4000, 4, &io_mgr);
-        assert_eq!(pci.read_config(0x10, 4), 0xE000_4000);
+        pci.write_config(0x10, 0xE000_8000, 4, &io_mgr);
+        assert_eq!(pci.read_config(0x10, 4), 0xE000_8000);
 
         // 3. Walk all 4 PCI capabilities (cfg_type 1, 2, 3, 4)
         let mut cap_ptr = pci.read_config(0x34, 4) & 0xFF;
@@ -828,5 +905,124 @@ mod tests {
         let mut st = [0u8; 1];
         pci.mmio_read(base, COMMON_CFG_OFFSET + 0x14, &mut st);
         assert_eq!(st[0] & VIRTIO_STATUS_FEATURES_OK, 0);
+    }
+
+    #[test]
+    fn test_modern_pci_msix_cap_table_pba_mask_and_delivery() {
+        use crate::devices::virtio::msix::{
+            MSIX_MSG_CTRL_ENABLE, MSIX_MSG_CTRL_FUNCTION_MASK, MsixConfig, PCI_CAP_ID_MSIX,
+        };
+
+        let delivered = Arc::new(Mutex::new(Vec::<(u64, u32)>::new()));
+        let delivered_c = Arc::clone(&delivered);
+        let msix = Arc::new(MsixConfig::new(
+            2,
+            Arc::new(move |addr, data| {
+                delivered_c.lock().unwrap().push((addr, data));
+            }),
+        ));
+
+        let dev = DummyModernDevice::new();
+        let mut pci = VirtioPciModernDevice::new_with_msix(
+            dev,
+            10,
+            0xE000_8000,
+            Box::new(|| {}),
+            Some(Arc::clone(&msix)),
+        );
+        let io_mgr = Mutex::new(IoManager::new());
+        let base = MmioAddress(0xE000_8000);
+
+        // 1. Walk PCI capability chain: 4 VirtIO VNDR caps + 1 MSI-X cap (0x11)
+        let mut cap_ptr = pci.read_config(0x34, 4) & 0xFF;
+        let mut cap_ids = Vec::new();
+        let mut msix_cap_off = 0u32;
+        while cap_ptr != 0 {
+            let hdr = pci.read_config(cap_ptr, 4);
+            let cap_id = (hdr & 0xFF) as u8;
+            cap_ids.push(cap_id);
+            if cap_id == PCI_CAP_ID_MSIX {
+                msix_cap_off = cap_ptr;
+            }
+            cap_ptr = (hdr >> 8) & 0xFF;
+        }
+        assert_eq!(cap_ids, vec![0x09, 0x09, 0x09, 0x09, PCI_CAP_ID_MSIX]);
+        assert_eq!(msix_cap_off, u32::from(CAP_MSIX_PTR));
+
+        // Table size = 3 vectors (2 queues + 1 config) -> encoded as N - 1 = 2
+        let msix_hdr = pci.read_config(msix_cap_off, 4);
+        assert_eq!((msix_hdr >> 16) & 0x7FF, 2);
+        assert_eq!(pci.read_config(msix_cap_off + 4, 4), MSIX_TABLE_OFFSET as u32);
+        assert_eq!(pci.read_config(msix_cap_off + 8, 4), MSIX_PBA_OFFSET as u32);
+
+        // 2. While MSI-X is disabled, trigger_queue/trigger_config return false (fallback to INTx)
+        assert!(!msix.trigger_queue(0));
+        assert!(!msix.trigger_config());
+
+        // 3. Program COMMON_CFG config_msix_vector=0, queue0=1, queue1=2, and verify OOB rejection
+        pci.mmio_write(base, COMMON_CFG_OFFSET + 0x10, &0u16.to_le_bytes());
+        let mut v2 = [0u8; 2];
+        pci.mmio_read(base, COMMON_CFG_OFFSET + 0x10, &mut v2);
+        assert_eq!(u16::from_le_bytes(v2), 0);
+
+        pci.mmio_write(base, COMMON_CFG_OFFSET + 0x16, &0u16.to_le_bytes());
+        pci.mmio_write(base, COMMON_CFG_OFFSET + 0x1A, &1u16.to_le_bytes());
+        pci.mmio_read(base, COMMON_CFG_OFFSET + 0x1A, &mut v2);
+        assert_eq!(u16::from_le_bytes(v2), 1);
+
+        pci.mmio_write(base, COMMON_CFG_OFFSET + 0x16, &1u16.to_le_bytes());
+        pci.mmio_write(base, COMMON_CFG_OFFSET + 0x1A, &99u16.to_le_bytes()); // OOB -> NO_VECTOR
+        pci.mmio_read(base, COMMON_CFG_OFFSET + 0x1A, &mut v2);
+        assert_eq!(u16::from_le_bytes(v2), VIRTIO_MSI_NO_VECTOR);
+        pci.mmio_write(base, COMMON_CFG_OFFSET + 0x1A, &2u16.to_le_bytes());
+
+        // 4. Program MSI-X Table entries 0 (config) and 1 (queue 0) via 64-bit & 32-bit MMIO
+        // Entry 0: addr = 0xFEE0_0000, data = 0x40, unmasked (ctrl = 0)
+        pci.mmio_write(base, MSIX_TABLE_OFFSET, &0x0000_0000_FEE0_0000u64.to_le_bytes());
+        pci.mmio_write(base, MSIX_TABLE_OFFSET + 8, &0x40u32.to_le_bytes());
+        pci.mmio_write(base, MSIX_TABLE_OFFSET + 12, &0u32.to_le_bytes());
+        // Entry 1: addr = 0xFEE0_1000, data = 0x41, initially MASKED (ctrl = 1)
+        pci.mmio_write(base, MSIX_TABLE_OFFSET + 16, &0xFEE0_1000u32.to_le_bytes());
+        pci.mmio_write(base, MSIX_TABLE_OFFSET + 20, &0u32.to_le_bytes());
+        pci.mmio_write(base, MSIX_TABLE_OFFSET + 24, &0x41u32.to_le_bytes());
+        pci.mmio_write(base, MSIX_TABLE_OFFSET + 28, &1u32.to_le_bytes());
+
+        // Enable MSI-X with Function Mask set initially, then trigger config -> pends in PBA bit 0
+        let ctrl_en_fmask =
+            (u32::from(MSIX_MSG_CTRL_ENABLE | MSIX_MSG_CTRL_FUNCTION_MASK) << 16)
+                | u32::from(PCI_CAP_ID_MSIX);
+        pci.write_config(msix_cap_off, ctrl_en_fmask, 4, &io_mgr);
+        assert!(msix.trigger_config());
+        assert!(delivered.lock().unwrap().is_empty());
+
+        let mut pba = [0u8; 8];
+        pci.mmio_read(base, MSIX_PBA_OFFSET, &mut pba);
+        assert_eq!(u64::from_le_bytes(pba) & 1, 1);
+
+        // Clear Function Mask -> pending entry 0 (unmasked) fires immediately!
+        let ctrl_en = (u32::from(MSIX_MSG_CTRL_ENABLE) << 16) | u32::from(PCI_CAP_ID_MSIX);
+        pci.write_config(msix_cap_off, ctrl_en, 4, &io_mgr);
+        assert_eq!(*delivered.lock().unwrap(), vec![(0xFEE0_0000, 0x40)]);
+        pci.mmio_read(base, MSIX_PBA_OFFSET, &mut pba);
+        assert_eq!(u64::from_le_bytes(pba), 0);
+
+        // 5. Trigger queue 0 while entry 1 is masked -> pends in PBA bit 1; unmask fires it!
+        assert!(msix.trigger_queue(0));
+        assert_eq!(delivered.lock().unwrap().len(), 1);
+        pci.mmio_read(base, MSIX_PBA_OFFSET, &mut pba);
+        assert_eq!(u64::from_le_bytes(pba), 1 << 1);
+
+        pci.mmio_write(base, MSIX_TABLE_OFFSET + 28, &0u32.to_le_bytes());
+        assert_eq!(
+            *delivered.lock().unwrap(),
+            vec![(0xFEE0_0000, 0x40), (0xFEE0_1000, 0x41)]
+        );
+        pci.mmio_read(base, MSIX_PBA_OFFSET, &mut pba);
+        assert_eq!(u64::from_le_bytes(pba), 0);
+
+        // 6. VirtIO reset clears config/queue vectors to NO_VECTOR
+        pci.mmio_write(base, COMMON_CFG_OFFSET + 0x14, &[0u8]);
+        pci.mmio_read(base, COMMON_CFG_OFFSET + 0x10, &mut v2);
+        assert_eq!(u16::from_le_bytes(v2), VIRTIO_MSI_NO_VECTOR);
     }
 }

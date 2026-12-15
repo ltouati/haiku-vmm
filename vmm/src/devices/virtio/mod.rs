@@ -28,6 +28,7 @@ const VIRTIO_MSI_NO_VECTOR: u16 = 0xffff;
 mod console_test;
 pub mod cidata;
 pub mod fuse_proto;
+pub mod msix;
 pub mod net_backend;
 pub mod net_tap;
 pub mod net_user;
@@ -239,6 +240,41 @@ pub fn signal_config_change_interrupt<B: HypervisorBackend>(
             p.set_irq(irq_line, false);
         }
     }
+}
+
+/// Signal a VirtIO virtqueue used-ring interrupt, routing through MSI-X if enabled
+/// and cleanly falling back to legacy INTx + `ISR_CFG` otherwise.
+pub fn signal_virtio_queue_interrupt<B: HypervisorBackend>(
+    config: &mut VirtioConfig<Queue>,
+    msix: Option<&Arc<msix::MsixConfig>>,
+    queue_idx: usize,
+    pic: Option<&Arc<Mutex<Pic<B>>>>,
+    irq_line: u8,
+    level_trigger: bool,
+) {
+    if let Some(m) = msix
+        && m.trigger_queue(queue_idx)
+    {
+        return;
+    }
+    signal_guest_interrupt(config, pic, irq_line, level_trigger);
+}
+
+/// Signal a VirtIO configuration-change interrupt, routing through MSI-X if enabled
+/// and cleanly falling back to legacy INTx + `ISR_CFG` bit 1 otherwise.
+pub fn signal_virtio_config_interrupt<B: HypervisorBackend>(
+    config: &mut VirtioConfig<Queue>,
+    msix: Option<&Arc<msix::MsixConfig>>,
+    pic: Option<&Arc<Mutex<Pic<B>>>>,
+    irq_line: u8,
+    level_trigger: bool,
+) {
+    if let Some(m) = msix
+        && m.trigger_config()
+    {
+        return;
+    }
+    signal_config_change_interrupt(config, pic, irq_line, level_trigger);
 }
 
 pub fn default_signal_interrupt<B: HypervisorBackend>(

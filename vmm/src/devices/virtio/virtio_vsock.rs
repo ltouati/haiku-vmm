@@ -23,9 +23,10 @@ use virtio_queue::{Queue, QueueOwnedT, QueueT};
 use vm_memory::{Address, Bytes, GuestMemoryMmap};
 
 use crate::devices::pic::Pic;
+use crate::devices::virtio::msix::MsixConfig;
 use crate::devices::virtio::net_backend::{WakeHandle, WakePipe};
 use crate::devices::virtio::virtio_pci::VirtioConfigAccess;
-use crate::devices::virtio::{DeviceType, signal_guest_interrupt};
+use crate::devices::virtio::{DeviceType, signal_virtio_queue_interrupt};
 use crate::system::backend::HypervisorBackend;
 use crate::system::vmachine::vcpu::VcpuInjector;
 
@@ -128,6 +129,7 @@ struct SharedVsockState<B: HypervisorBackend> {
     guest_cid: u64,
     guest_mem: Option<GuestMemoryMmap>,
     pic: Option<Arc<Mutex<Pic<B>>>>,
+    msix: Option<Arc<MsixConfig>>,
     injector: Option<VcpuInjector<B>>,
     irq_line: u8,
     level_trigger: bool,
@@ -258,6 +260,7 @@ impl<B: HypervisorBackend> VirtioVsockDevice<B> {
             guest_cid,
             guest_mem: None,
             pic: None,
+            msix: None,
             injector: None,
             irq_line: 0,
             level_trigger: true,
@@ -291,6 +294,10 @@ impl<B: HypervisorBackend> VirtioVsockDevice<B> {
             .lock()
             .expect("Poisoned vsock lock")
             .level_trigger = enabled;
+    }
+
+    pub fn set_msix(&mut self, msix: Arc<MsixConfig>) {
+        self.state.lock().expect("Poisoned vsock lock").msix = Some(msix);
     }
 
     fn stop_worker(&self) {
@@ -424,12 +431,20 @@ impl<B: HypervisorBackend> VirtioVsockDevice<B> {
         used_any
     }
 
-    fn raise_irq_locked(state: &mut SharedVsockState<B>) {
+    fn raise_irq_locked(state: &mut SharedVsockState<B>, queue_idx: usize) {
         let pic = state.pic.clone();
+        let msix = state.msix.clone();
         let irq_line = state.irq_line;
         let level_trigger = state.level_trigger;
         let injector = state.injector.clone();
-        signal_guest_interrupt(&mut state.config, pic.as_ref(), irq_line, level_trigger);
+        signal_virtio_queue_interrupt(
+            &mut state.config,
+            msix.as_ref(),
+            queue_idx,
+            pic.as_ref(),
+            irq_line,
+            level_trigger,
+        );
         if let Some(inj) = injector {
             let _ = inj.kick();
         }
@@ -983,7 +998,7 @@ impl<B: HypervisorBackend> VirtioVsockDevice<B> {
                 if let Some(mem) = guard.guest_mem.clone()
                     && Self::drain_tx_locked(&mut guard, &mem)
                 {
-                    Self::raise_irq_locked(&mut guard);
+                    Self::raise_irq_locked(&mut guard, VSOCK_VQ_TX);
                     while let Some(pkt) = guard.tx_pending.pop_front() {
                         local_tx.push(pkt);
                     }
@@ -1025,12 +1040,17 @@ impl<B: HypervisorBackend> VirtioVsockDevice<B> {
                     guard.rx_pending.push_back(pkt);
                 }
                 if let Some(mem) = guard.guest_mem.clone() {
-                    let mut irq = Self::deliver_rx_locked(&mut guard, &mem);
-                    if guard.tx_pending.len() < MAX_PENDING_TX_PKTS {
-                        irq |= Self::drain_tx_locked(&mut guard, &mem);
+                    let rx_irq = Self::deliver_rx_locked(&mut guard, &mem);
+                    let tx_irq = if guard.tx_pending.len() < MAX_PENDING_TX_PKTS {
+                        Self::drain_tx_locked(&mut guard, &mem)
+                    } else {
+                        false
+                    };
+                    if rx_irq {
+                        Self::raise_irq_locked(&mut guard, VSOCK_VQ_RX);
                     }
-                    if irq {
-                        Self::raise_irq_locked(&mut guard);
+                    if tx_irq {
+                        Self::raise_irq_locked(&mut guard, VSOCK_VQ_TX);
                     }
                 }
                 (!guard.rx_pending.is_empty(), !guard.tx_pending.is_empty())
@@ -1209,13 +1229,13 @@ impl<B: HypervisorBackend + 'static> VirtioMmioDevice for VirtioVsockDevice<B> {
             match queue_idx {
                 VSOCK_VQ_RX => {
                     if Self::deliver_rx_locked(&mut state, &mem) {
-                        Self::raise_irq_locked(&mut state);
+                        Self::raise_irq_locked(&mut state, VSOCK_VQ_RX);
                     }
                     wake_worker = true;
                 }
                 VSOCK_VQ_TX => {
                     if Self::drain_tx_locked(&mut state, &mem) {
-                        Self::raise_irq_locked(&mut state);
+                        Self::raise_irq_locked(&mut state, VSOCK_VQ_TX);
                         wake_worker = true;
                     }
                 }

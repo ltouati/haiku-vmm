@@ -29,11 +29,12 @@ use virtio_queue::{Queue, QueueOwnedT, QueueT};
 use vm_memory::{Address, Bytes, GuestMemoryMmap};
 
 use crate::devices::pic::Pic;
+use crate::devices::virtio::msix::MsixConfig;
 use crate::devices::virtio::net_backend::{
     MAX_ETH_FRAME_LEN, NetBackend, WakeHandle, WakePipe,
 };
 use crate::devices::virtio::virtio_pci::VirtioConfigAccess;
-use crate::devices::virtio::{DeviceType, signal_guest_interrupt};
+use crate::devices::virtio::{DeviceType, signal_virtio_queue_interrupt};
 use crate::system::backend::HypervisorBackend;
 use crate::system::vmachine::vcpu::VcpuInjector;
 
@@ -129,6 +130,7 @@ struct SharedNetState<B: HypervisorBackend> {
     config: VirtioConfig<Queue>,
     guest_mem: Option<GuestMemoryMmap>,
     pic: Option<Arc<Mutex<Pic<B>>>>,
+    msix: Option<Arc<MsixConfig>>,
     injector: Option<VcpuInjector<B>>,
     irq_line: u8,
     level_trigger: bool,
@@ -183,6 +185,7 @@ impl<B: HypervisorBackend> VirtioNetDevice<B> {
             config: VirtioConfig::new(device_features, queues, config_space),
             guest_mem: None,
             pic: None,
+            msix: None,
             injector: None,
             irq_line: 0,
             level_trigger: true,
@@ -215,6 +218,10 @@ impl<B: HypervisorBackend> VirtioNetDevice<B> {
             .lock()
             .expect("Poisoned VirtioNet lock")
             .level_trigger = enabled;
+    }
+
+    pub fn set_msix(&mut self, msix: Arc<MsixConfig>) {
+        self.state.lock().expect("Poisoned VirtioNet lock").msix = Some(msix);
     }
 
     fn stop_worker(&self) {
@@ -308,12 +315,20 @@ impl<B: HypervisorBackend> VirtioNetDevice<B> {
         used_any
     }
 
-    fn raise_irq_locked(state: &mut SharedNetState<B>) {
+    fn raise_irq_locked(state: &mut SharedNetState<B>, queue_idx: usize) {
         let pic = state.pic.clone();
+        let msix = state.msix.clone();
         let irq_line = state.irq_line;
         let level_trigger = state.level_trigger;
         let injector = state.injector.clone();
-        signal_guest_interrupt(&mut state.config, pic.as_ref(), irq_line, level_trigger);
+        signal_virtio_queue_interrupt(
+            &mut state.config,
+            msix.as_ref(),
+            queue_idx,
+            pic.as_ref(),
+            irq_line,
+            level_trigger,
+        );
         if let Some(inj) = injector {
             let _ = inj.kick();
         }
@@ -384,7 +399,7 @@ impl<B: HypervisorBackend> VirtioNetDevice<B> {
                     && let Some(mem) = guard.guest_mem.clone()
                     && Self::deliver_rx_locked(&mut guard, &mem)
                 {
-                    Self::raise_irq_locked(&mut guard);
+                    Self::raise_irq_locked(&mut guard, RX_QUEUE_IDX);
                 }
                 if !guard.tx_pending.is_empty() {
                     need_immediate_retry = true;
@@ -513,7 +528,7 @@ impl<B: HypervisorBackend + 'static> VirtioMmioDevice for VirtioNetDevice<B> {
                 RX_QUEUE_IDX => {
                     // Guest posted new RX buffers: deliver any queued frames immediately.
                     if !state.rx_pending.is_empty() && Self::deliver_rx_locked(&mut state, &mem) {
-                        Self::raise_irq_locked(&mut state);
+                        Self::raise_irq_locked(&mut state, RX_QUEUE_IDX);
                     }
                     wake_worker = true;
                 }
@@ -580,7 +595,7 @@ impl<B: HypervisorBackend + 'static> VirtioMmioDevice for VirtioNetDevice<B> {
                     }
 
                     if used_any {
-                        Self::raise_irq_locked(&mut state);
+                        Self::raise_irq_locked(&mut state, TX_QUEUE_IDX);
                         wake_worker = true;
                     }
                 }

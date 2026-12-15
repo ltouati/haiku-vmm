@@ -20,10 +20,11 @@ use virtio_queue::{Queue, QueueT};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
 
 use crate::devices::pic::Pic;
+use crate::devices::virtio::msix::MsixConfig;
 use crate::devices::virtio::net_backend::{WakeHandle, WakePipe};
 use crate::devices::virtio::virtio_pci::VirtioConfigAccess;
 use crate::devices::virtio::{
-    DeviceType, default_signal_interrupt, signal_config_change_interrupt, signal_level_interrupt,
+    DeviceType, signal_virtio_config_interrupt, signal_virtio_queue_interrupt,
 };
 use crate::system::backend::HypervisorBackend;
 use crate::system::vmachine::vcpu::VcpuInjector;
@@ -55,6 +56,7 @@ pub struct BalloonStats {
 struct SharedState<B: HypervisorBackend> {
     config: VirtioConfig<Queue>,
     pic: Option<Arc<Mutex<Pic<B>>>>,
+    msix: Option<Arc<MsixConfig>>,
     injector: Option<VcpuInjector<B>>,
     irq_line: u8,
     level_trigger: bool,
@@ -108,6 +110,7 @@ impl<B: HypervisorBackend> VirtioBalloonDevice<B> {
         let state = SharedState {
             config: VirtioConfig::new(device_features, queues, config_space),
             pic: None,
+            msix: None,
             injector: None,
             irq_line: 0,
             level_trigger: false,
@@ -139,6 +142,10 @@ impl<B: HypervisorBackend> VirtioBalloonDevice<B> {
             .lock()
             .expect("Poisoned balloon lock")
             .level_trigger = enabled;
+    }
+
+    pub fn set_msix(&mut self, msix: Arc<MsixConfig>) {
+        self.state.lock().expect("Poisoned balloon lock").msix = Some(msix);
     }
 
     pub fn reclaimed_pages(&self) -> u64 {
@@ -383,11 +390,15 @@ impl<B: HypervisorBackend> VirtioMmioDevice for VirtioBalloonDevice<B> {
         }
 
         if needs_interrupt {
-            if use_level {
-                signal_level_interrupt(&mut state.config, pic.as_ref(), irq_line);
-            } else {
-                default_signal_interrupt(&mut state.config, pic.as_ref(), irq_line);
-            }
+            let msix = state.msix.clone();
+            signal_virtio_queue_interrupt(
+                &mut state.config,
+                msix.as_ref(),
+                queue_idx,
+                pic.as_ref(),
+                irq_line,
+                use_level,
+            );
             drop(state);
             if let Some(inj) = injector.as_ref() {
                 let _ = inj.kick();
@@ -435,10 +446,17 @@ fn apply_num_pages<B: HypervisorBackend>(
         return;
     }
     let pic = guard.pic.clone();
+    let msix = guard.msix.clone();
     let injector = guard.injector.clone();
     let irq_line = guard.irq_line;
     let level_trigger = guard.level_trigger;
-    signal_config_change_interrupt(&mut guard.config, pic.as_ref(), irq_line, level_trigger);
+    signal_virtio_config_interrupt(
+        &mut guard.config,
+        msix.as_ref(),
+        pic.as_ref(),
+        irq_line,
+        level_trigger,
+    );
     drop(guard);
     if let Some(inj) = injector.as_ref() {
         let _ = inj.kick();

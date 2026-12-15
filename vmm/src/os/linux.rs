@@ -34,6 +34,7 @@ use crate::devices::pic::Pic;
 
 use crate::devices::serial::{AsyncStdout, SerialConsole};
 use crate::devices::virtio::cidata::CloudInitSeed;
+use crate::devices::virtio::msix::{MsiSender, MsixConfig};
 use crate::devices::virtio::net_backend::NetConfig;
 use crate::devices::virtio::virtio_9p::Virtio9pDevice;
 use crate::devices::virtio::virtio_balloon::VirtioBalloonDevice;
@@ -99,11 +100,11 @@ const VIRTIO_BALLOON_SLOT: u8 = PCI_SLOT_BALLOON;
 const VIRTIO_BALLOON_MMIO_BAR0: u32 = 0xE000_0000;
 const VIRTIO_VSOCK_IRQ: u8 = PCI_IRQ_VSOCK;
 const VIRTIO_VSOCK_SLOT: u8 = PCI_SLOT_VSOCK;
-const VIRTIO_VSOCK_MMIO_BAR0: u32 = 0xE000_4000;
+const VIRTIO_VSOCK_MMIO_BAR0: u32 = 0xE000_8000;
 const VIRTIO_FS_IRQ: u8 = PCI_IRQ_FS;
 const VIRTIO_FS_SLOT: u8 = PCI_SLOT_FS;
-const VIRTIO_FS_MMIO_BAR0: u32 = 0xE000_8000;
-const VIRTIO_NET_MMIO_BAR0: u32 = 0xE000_C000;
+const VIRTIO_FS_MMIO_BAR0: u32 = 0xE001_0000;
+const VIRTIO_NET_MMIO_BAR0: u32 = 0xE001_8000;
 
 pub struct Linux64Guest {
     pub kernel_path: PathBuf,
@@ -899,7 +900,18 @@ impl Linux64Guest {
                     .context("VirtIO-9P PCI IO")?;
             }
 
-            // Initialize VirtIO-Net (Modern PCI 1.0, Slot 6, IRQ 11, MMIO BAR0 0xE000_C000)
+            // Shared MSI-X sender closure backed by nvmm_vlapic_msi()
+            let make_msix = |num_queues: usize| -> Arc<MsixConfig> {
+                let pic_msi = pic.clone();
+                let sender: MsiSender = Arc::new(move |addr, data| {
+                    if let Ok(p) = pic_msi.lock() {
+                        p.send_msi(addr, data);
+                    }
+                });
+                Arc::new(MsixConfig::new(num_queues, sender))
+            };
+
+            // Initialize VirtIO-Net (Modern PCI 1.0 + MSI-X, Slot 6, IRQ 11, MMIO BAR0 0xE001_8000)
             if let Some(net_cfg) = self.net_config.as_ref() {
                 anyhow::ensure!(
                     self.memory_size_mib.saturating_mul(1024 * 1024)
@@ -915,6 +927,8 @@ impl Linux64Guest {
                 net_dev.set_memory(guest_mem.clone());
                 net_dev.set_injector(vcpu.injector(), pic.clone(), VIRTIO_NET_IRQ);
                 net_dev.set_level_trigger(true);
+                let net_msix = make_msix(2);
+                net_dev.set_msix(net_msix.clone());
 
                 let pic_clone = pic.clone();
                 let params_irq = VIRTIO_NET_IRQ;
@@ -925,11 +939,12 @@ impl Linux64Guest {
                     }
                 });
 
-                let virtio_pci_net = Arc::new(Mutex::new(VirtioPciModernDevice::new(
+                let virtio_pci_net = Arc::new(Mutex::new(VirtioPciModernDevice::new_with_msix(
                     net_dev,
                     VIRTIO_NET_IRQ,
                     VIRTIO_NET_MMIO_BAR0,
                     ack_handler,
+                    Some(net_msix),
                 )));
 
                 pci_host
@@ -1006,6 +1021,8 @@ impl Linux64Guest {
                 balloon_dev.set_memory(guest_mem.clone());
                 balloon_dev.set_injector(vcpu.injector(), pic.clone(), VIRTIO_BALLOON_IRQ);
                 balloon_dev.set_level_trigger(true);
+                let balloon_msix = make_msix(3);
+                balloon_dev.set_msix(balloon_msix.clone());
                 if let Some(ctl_path) = self.balloon_ctl_socket.as_ref() {
                     balloon_dev.start_control_socket(ctl_path.clone())?;
                 }
@@ -1019,11 +1036,12 @@ impl Linux64Guest {
                     }
                 });
 
-                let virtio_pci_balloon = Arc::new(Mutex::new(VirtioPciModernDevice::new(
+                let virtio_pci_balloon = Arc::new(Mutex::new(VirtioPciModernDevice::new_with_msix(
                     balloon_dev,
                     VIRTIO_BALLOON_IRQ,
                     VIRTIO_BALLOON_MMIO_BAR0,
                     ack_handler,
+                    Some(balloon_msix),
                 )));
 
                 pci_host
@@ -1060,6 +1078,8 @@ impl Linux64Guest {
                 vsock_dev.set_memory(guest_mem.clone());
                 vsock_dev.set_injector(vcpu.injector(), pic.clone(), VIRTIO_VSOCK_IRQ);
                 vsock_dev.set_level_trigger(true);
+                let vsock_msix = make_msix(3);
+                vsock_dev.set_msix(vsock_msix.clone());
 
                 let pic_clone = pic.clone();
                 let params_irq = VIRTIO_VSOCK_IRQ;
@@ -1070,11 +1090,12 @@ impl Linux64Guest {
                     }
                 });
 
-                let virtio_pci_vsock = Arc::new(Mutex::new(VirtioPciModernDevice::new(
+                let virtio_pci_vsock = Arc::new(Mutex::new(VirtioPciModernDevice::new_with_msix(
                     vsock_dev,
                     VIRTIO_VSOCK_IRQ,
                     VIRTIO_VSOCK_MMIO_BAR0,
                     ack_handler,
+                    Some(vsock_msix),
                 )));
 
                 pci_host
@@ -1110,6 +1131,8 @@ impl Linux64Guest {
                 fs_dev.set_memory(guest_mem.clone());
                 fs_dev.set_injector(vcpu.injector(), pic.clone(), VIRTIO_FS_IRQ);
                 fs_dev.set_level_trigger(true);
+                let fs_msix = make_msix(2);
+                fs_dev.set_msix(fs_msix.clone());
 
                 let pic_clone = pic.clone();
                 let params_irq = VIRTIO_FS_IRQ;
@@ -1120,11 +1143,12 @@ impl Linux64Guest {
                     }
                 });
 
-                let virtio_pci_fs = Arc::new(Mutex::new(VirtioPciModernDevice::new(
+                let virtio_pci_fs = Arc::new(Mutex::new(VirtioPciModernDevice::new_with_msix(
                     fs_dev,
                     VIRTIO_FS_IRQ,
                     VIRTIO_FS_MMIO_BAR0,
                     ack_handler,
+                    Some(fs_msix),
                 )));
 
                 pci_host

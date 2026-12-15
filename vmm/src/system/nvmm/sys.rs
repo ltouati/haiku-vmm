@@ -446,6 +446,7 @@ unsafe extern "C" {
         reg: u64,
         val: u64,
     ) -> c_int;
+    pub fn nvmm_vlapic_msi(mach: *mut NvmmMachine, addr: u64, data: u32) -> c_int;
     pub fn nvmm_vioapic_read(mach: *mut NvmmMachine, reg: u32, val: *mut u64) -> c_int;
     pub fn nvmm_vioapic_write(mach: *mut NvmmMachine, reg: u32, val: u64) -> c_int;
     pub fn nvmm_vpic_read(mach: *mut NvmmMachine, port: u32, val: *mut u8) -> c_int;
@@ -552,6 +553,10 @@ pub unsafe fn nvmm_vlapic_write(
     _reg: u64,
     _val: u64,
 ) -> c_int {
+    -1
+}
+#[cfg(not(any(target_os = "netbsd", target_os = "haiku")))]
+pub unsafe fn nvmm_vlapic_msi(_mach: *mut NvmmMachine, _addr: u64, _data: u32) -> c_int {
     -1
 }
 #[cfg(not(any(target_os = "netbsd", target_os = "haiku")))]

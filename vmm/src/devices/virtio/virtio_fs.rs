@@ -37,9 +37,10 @@ use crate::devices::virtio::fuse_proto::{
     LINUX_ENOSYS, LINUX_EOPNOTSUPP, LINUX_EPERM, LINUX_RENAME_NOREPLACE, build_error_reply,
     build_ok_reply, fuse_rec_align, io_err_to_linux_errno, read_cstr, read_struct,
 };
+use crate::devices::virtio::msix::MsixConfig;
 use crate::devices::virtio::p9_proto::p9_flags_to_host_open;
 use crate::devices::virtio::virtio_pci::VirtioConfigAccess;
-use crate::devices::virtio::{DeviceType, default_signal_interrupt, signal_level_interrupt};
+use crate::devices::virtio::{DeviceType, signal_virtio_queue_interrupt};
 use crate::system::backend::HypervisorBackend;
 use crate::system::vmachine::vcpu::VcpuInjector;
 
@@ -1004,6 +1005,7 @@ impl FsServerState {
 struct SharedFsState<B: HypervisorBackend> {
     config: VirtioConfig<Queue>,
     pic: Option<Arc<Mutex<Pic<B>>>>,
+    msix: Option<Arc<MsixConfig>>,
     irq_line: u8,
     level_trigger: bool,
     guest_mem: Option<GuestMemoryMmap>,
@@ -1042,6 +1044,7 @@ impl<B: HypervisorBackend> VirtioFsDevice<B> {
         let state = SharedFsState {
             config: VirtioConfig::new(device_features, queues, config_space),
             pic: None,
+            msix: None,
             irq_line: 0,
             level_trigger: true,
             guest_mem: None,
@@ -1072,6 +1075,10 @@ impl<B: HypervisorBackend> VirtioFsDevice<B> {
             .lock()
             .expect("Poisoned virtio-fs lock")
             .level_trigger = enabled;
+    }
+
+    pub fn set_msix(&mut self, msix: Arc<MsixConfig>) {
+        self.state.lock().expect("Poisoned virtio-fs lock").msix = Some(msix);
     }
 
     pub fn handle_fuse_request(&mut self, req: &[u8]) -> Option<Vec<u8>> {
@@ -1200,11 +1207,15 @@ impl<B: HypervisorBackend> VirtioMmioDevice for VirtioFsDevice<B> {
         }
 
         if needs_interrupt {
-            if use_level {
-                signal_level_interrupt(&mut state.config, pic.as_ref(), irq_line);
-            } else {
-                default_signal_interrupt(&mut state.config, pic.as_ref(), irq_line);
-            }
+            let msix = state.msix.clone();
+            signal_virtio_queue_interrupt(
+                &mut state.config,
+                msix.as_ref(),
+                queue_idx,
+                pic.as_ref(),
+                irq_line,
+                use_level,
+            );
             drop(state);
             if let Some(inj) = self.injector.as_ref() {
                 let _ = inj.kick();

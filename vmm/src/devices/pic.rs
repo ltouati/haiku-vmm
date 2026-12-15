@@ -27,6 +27,15 @@ impl<B: HypervisorBackend> Pic<B> {
         }
     }
 
+    pub fn send_msi(&self, addr: u64, data: u32) {
+        log::debug!("PIC/vLAPIC: send_msi(addr={addr:#x}, data={data:#x})");
+        unsafe {
+            if let Err(e) = self.backend.vlapic_msi(&mut *self.machine, addr, data) {
+                log::warn!("nvmm_vlapic_msi({addr:#x}, {data:#x}) failed: {e}");
+            }
+        }
+    }
+
     pub fn peek_external_interrupt(&mut self) -> Option<u8> {
         None
     }

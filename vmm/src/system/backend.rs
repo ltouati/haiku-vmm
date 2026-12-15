@@ -234,6 +234,18 @@ pub trait HypervisorBackend: Send + Sync {
         irq: i32,
         level: bool,
     ) -> Result<()>;
+
+    /// Inject a PCI MSI/MSI-X message into the kernel vLAPIC subsystem.
+    ///
+    /// # Safety
+    ///
+    /// Dereferences raw pointers.
+    unsafe fn vlapic_msi(
+        &self,
+        mach: &mut Self::MachineHandle,
+        addr: u64,
+        data: u32,
+    ) -> Result<()>;
 }
 
 /// Real NVMM backend implementation.
@@ -821,6 +833,21 @@ impl HypervisorBackend for NvmmBackend {
             Err(io::Error::last_os_error().into())
         }
     }
+
+    unsafe fn vlapic_msi(
+        &self,
+        mach: &mut Self::MachineHandle,
+        addr: u64,
+        data: u32,
+    ) -> Result<()> {
+        use crate::system::nvmm::sys::nvmm_vlapic_msi;
+        let ret = unsafe { nvmm_vlapic_msi(&raw mut *mach.0, addr, data) };
+        if ret == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error().into())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -831,6 +858,7 @@ pub struct MockBackend {
             Box<dyn Fn(&mut crate::system::nvmm::sys::NvmmX64Exit) -> i32 + Send + Sync>,
         >,
     >,
+    pub msi_log: std::sync::Mutex<Vec<(u64, u32)>>,
 }
 
 #[cfg(test)]
@@ -845,6 +873,7 @@ impl MockBackend {
     pub fn new() -> Self {
         Self {
             run_behaviors: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            msi_log: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -1043,6 +1072,19 @@ impl HypervisorBackend for MockBackend {
         _irq: i32,
         _level: bool,
     ) -> Result<()> {
+        Ok(())
+    }
+
+    unsafe fn vlapic_msi(
+        &self,
+        _mach: &mut Self::MachineHandle,
+        addr: u64,
+        data: u32,
+    ) -> Result<()> {
+        self.msi_log
+            .lock()
+            .expect("Poisoned msi_log lock")
+            .push((addr, data));
         Ok(())
     }
 }
