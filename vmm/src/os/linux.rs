@@ -33,14 +33,15 @@ use crate::devices::pci::PciHost;
 use crate::devices::pic::Pic;
 
 use crate::devices::serial::{AsyncStdout, SerialConsole};
+use crate::devices::virtio::cidata::CloudInitSeed;
 use crate::devices::virtio::net_backend::NetConfig;
 use crate::devices::virtio::virtio_9p::Virtio9pDevice;
 use crate::devices::virtio::virtio_blk::BlockDevice;
 use crate::devices::virtio::virtio_net::VirtioNetDevice;
 use crate::devices::virtio::virtio_pci::VirtioPciDevice;
 use crate::os::acpi::{
-    PCI_IRQ_BLK, PCI_IRQ_CONSOLE, PCI_IRQ_NET, PCI_IRQ_P9, PCI_IRQ_RNG, PCI_SLOT_BLK,
-    PCI_SLOT_CONSOLE, PCI_SLOT_NET, PCI_SLOT_P9, PCI_SLOT_RNG,
+    PCI_IRQ_BLK, PCI_IRQ_CIDATA, PCI_IRQ_CONSOLE, PCI_IRQ_NET, PCI_IRQ_P9, PCI_IRQ_RNG,
+    PCI_SLOT_BLK, PCI_SLOT_CIDATA, PCI_SLOT_CONSOLE, PCI_SLOT_NET, PCI_SLOT_P9, PCI_SLOT_RNG,
 };
 use crate::utils::translate_gva;
 
@@ -86,6 +87,8 @@ const VIRTIO_P9_IRQ: u8 = PCI_IRQ_P9;
 const VIRTIO_P9_SLOT: u8 = PCI_SLOT_P9;
 const VIRTIO_NET_IRQ: u8 = PCI_IRQ_NET;
 const VIRTIO_NET_SLOT: u8 = PCI_SLOT_NET;
+const VIRTIO_CIDATA_IRQ: u8 = PCI_IRQ_CIDATA;
+const VIRTIO_CIDATA_SLOT: u8 = PCI_SLOT_CIDATA;
 
 pub struct Linux64Guest {
     pub kernel_path: PathBuf,
@@ -95,6 +98,7 @@ pub struct Linux64Guest {
     pub initrd_path: Option<PathBuf>,
     pub shared_dir: Option<(String, PathBuf)>,
     pub net_config: Option<NetConfig>,
+    pub cloud_init: Option<CloudInitSeed>,
 }
 
 impl Linux64Guest {
@@ -114,6 +118,7 @@ impl Linux64Guest {
             initrd_path,
             shared_dir: None,
             net_config: None,
+            cloud_init: None,
         }
     }
 
@@ -126,6 +131,12 @@ impl Linux64Guest {
     #[must_use]
     pub fn with_net(mut self, net: NetConfig) -> Self {
         self.net_config = Some(net);
+        self
+    }
+
+    #[must_use]
+    pub fn with_cloud_init(mut self, seed: CloudInitSeed) -> Self {
+        self.cloud_init = Some(seed);
         self
     }
 
@@ -877,6 +888,48 @@ impl Linux64Guest {
                         virtio_pci_net,
                     )
                     .context("VirtIO-Net PCI IO")?;
+            }
+
+            // Initialize Cloud-Init NoCloud CIDATA Seed Disk (Read-Only VirtIO-Blk, Slot 7, IRQ 5, IO BAR 0xC500)
+            if let Some(seed) = self.cloud_init.as_ref() {
+                let iso_bytes = seed.build_iso();
+                info!(
+                    "Initializing VirtIO-Blk CIDATA (PCI Legacy, RO, {} bytes)",
+                    iso_bytes.len()
+                );
+                let mut cidata_dev = BlockDevice::<B>::new_read_only_memory(iso_bytes)?;
+                cidata_dev.set_memory(guest_mem.clone());
+                cidata_dev.set_injector(vcpu.injector(), pic.clone(), VIRTIO_CIDATA_IRQ);
+                cidata_dev.set_level_trigger(true);
+
+                let pic_clone = pic.clone();
+                let params_irq = VIRTIO_CIDATA_IRQ;
+                let ack_handler = Box::new(move || {
+                    debug!("Acking IRQ {params_irq} (VirtIO-Blk CIDATA)");
+                    if let Ok(mut p) = pic_clone.lock() {
+                        p.set_irq(params_irq, false);
+                    }
+                });
+
+                let virtio_pci_cidata = Arc::new(Mutex::new(VirtioPciDevice::new(
+                    cidata_dev,
+                    VIRTIO_CIDATA_IRQ,
+                    0xC500,
+                    ack_handler,
+                )));
+
+                pci_host
+                    .lock()
+                    .map_err(|_| anyhow!("Poisoned PCI host lock"))?
+                    .add_device(VIRTIO_CIDATA_SLOT, virtio_pci_cidata.clone());
+
+                device_mgr
+                    .register_pio(
+                        PioRange::new(PioAddress(0xC500), 0x100)
+                            .map_err(|e| anyhow!("Invalid PIO Range: {e:?}"))?,
+                        virtio_pci_cidata,
+                    )
+                    .context("VirtIO-Blk CIDATA PCI IO")?;
             }
 
             // Add IOAPIC (Always)

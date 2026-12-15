@@ -40,6 +40,10 @@ struct Args {
     #[arg(long)]
     net: Option<String>,
 
+    /// Attach a read-only cloud-init NoCloud CIDATA seed disk (`/dev/vdb`) built from a `user-data.yaml` file or seed directory
+    #[arg(long)]
+    cloud_init: Option<PathBuf>,
+
     /// Path to initrd
     #[arg(long)]
     initrd: Option<PathBuf>,
@@ -167,6 +171,19 @@ fn main() -> anyhow::Result<()> {
             }
         }
         guest = guest.with_net(net_cfg);
+    }
+    if let Some(cloud_init_path) = args.cloud_init {
+        let seed = vmm::devices::virtio::cidata::CloudInitSeed::from_path(&cloud_init_path)?;
+        println!(
+            "Cloud-Init: attaching read-only CIDATA ISO (/dev/vdb) from '{}' (user-data={} B, meta-data={} B{})",
+            cloud_init_path.display(),
+            seed.user_data.len(),
+            seed.meta_data.len(),
+            seed.network_config
+                .as_ref()
+                .map_or(String::new(), |n| format!(", network-config={} B", n.len()))
+        );
+        guest = guest.with_cloud_init(seed);
     }
     let (guest_mem, mut vcpu) = guest.load(&mut machine)?;
 

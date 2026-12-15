@@ -4,8 +4,8 @@ use std::os::unix::fs::FileExt;
 use std::sync::{Arc, Mutex};
 
 use virtio_bindings::virtio_blk::{
-    VIRTIO_BLK_F_BLK_SIZE, VIRTIO_BLK_F_FLUSH, VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_SEG_MAX,
-    VIRTIO_BLK_S_OK, virtio_blk_config,
+    VIRTIO_BLK_F_BLK_SIZE, VIRTIO_BLK_F_FLUSH, VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_RO,
+    VIRTIO_BLK_F_SEG_MAX, VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK, virtio_blk_config,
 };
 
 use virtio_blk::defs::SECTOR_SHIFT;
@@ -42,20 +42,45 @@ struct SharedState<B: HypervisorBackend> {
     guest_mem: Option<GuestMemoryMmap>,
 }
 
+/// Backing storage for `BlockDevice`: either a read-write host file or a read-only in-memory image.
+enum BlockBacking {
+    File(File),
+    MemoryReadOnly(Vec<u8>),
+}
+
 /// `VirtIO` Block Device with synchronous I/O.
 pub struct BlockDevice<B: HypervisorBackend> {
     state: Arc<Mutex<SharedState<B>>>,
-    disk_file: Arc<Mutex<File>>,
+    backing: Arc<Mutex<BlockBacking>>,
     injector: Option<VcpuInjector<B>>,
 }
 
 impl<B: HypervisorBackend> BlockDevice<B> {
     pub fn new(disk_file: File) -> anyhow::Result<Self> {
+        let metadata = disk_file.metadata()?;
+        let disk_size = metadata.len();
+        Self::from_backing(BlockBacking::File(disk_file), disk_size, false)
+    }
+
+    /// Create a read-only (`VIRTIO_BLK_F_RO`) in-memory VirtIO block device (e.g. CIDATA seed ISO).
+    pub fn new_read_only_memory(mut image: Vec<u8>) -> anyhow::Result<Self> {
+        // Ensure exact 512-byte sector alignment.
+        let rem = image.len() % 512;
+        if rem != 0 {
+            image.resize(image.len() + (512 - rem), 0);
+        }
+        let disk_size = image.len() as u64;
+        Self::from_backing(BlockBacking::MemoryReadOnly(image), disk_size, true)
+    }
+
+    fn from_backing(
+        backing: BlockBacking,
+        disk_size: u64,
+        read_only: bool,
+    ) -> anyhow::Result<Self> {
         let mut queues = Vec::new();
         queues.push(Queue::new(256).map_err(|e| anyhow::anyhow!("Failed to create queue: {e:?}"))?);
 
-        let metadata = disk_file.metadata()?;
-        let disk_size = metadata.len();
         let capacity_sectors = disk_size >> SECTOR_SHIFT;
 
         let blk_config = virtio_blk_config {
@@ -67,11 +92,14 @@ impl<B: HypervisorBackend> BlockDevice<B> {
         };
 
         let mut device_features = 0u64;
-        device_features |= 1 << VIRTIO_BLK_F_FLUSH;
         device_features |= 1 << VIRTIO_BLK_F_SEG_MAX;
         device_features |= 1 << VIRTIO_BLK_F_BLK_SIZE;
         device_features |= 1 << VIRTIO_BLK_F_MQ;
-        // device_features |= 1 << VIRTIO_F_VERSION_1;
+        if read_only {
+            device_features |= 1 << VIRTIO_BLK_F_RO;
+        } else {
+            device_features |= 1 << VIRTIO_BLK_F_FLUSH;
+        }
 
         let config_space = unsafe {
             std::slice::from_raw_parts(
@@ -91,7 +119,7 @@ impl<B: HypervisorBackend> BlockDevice<B> {
 
         Ok(Self {
             state: Arc::new(Mutex::new(state)),
-            disk_file: Arc::new(Mutex::new(disk_file)),
+            backing: Arc::new(Mutex::new(backing)),
             injector: None,
         })
     }
@@ -148,7 +176,7 @@ impl<B: HypervisorBackend> BlockDevice<B> {
     }
 
     fn process_parsed_request(
-        disk_file: &mut File,
+        backing: &mut BlockBacking,
         request: &ParsedRequest,
         mem: &GuestMemoryMmap,
     ) -> (u32, u8) {
@@ -163,48 +191,97 @@ impl<B: HypervisorBackend> BlockDevice<B> {
 
         match request.request_type {
             RequestType::In => {
-                let offset = request.sector << SECTOR_SHIFT;
+                let Some(offset) = request.sector.checked_mul(1u64 << SECTOR_SHIFT) else {
+                    let _ = mem.write_obj(VIRTIO_BLK_S_IOERR as u8, request.status_addr);
+                    return (1, VIRTIO_BLK_S_IOERR as u8);
+                };
                 let mut total_read = 0u64;
 
                 for segment in &request.data_segments {
                     if let DataSegment::Read { addr, len } = segment {
+                        let Some(seg_off) = offset.checked_add(total_read) else {
+                            status = VIRTIO_BLK_S_IOERR;
+                            break;
+                        };
                         log::debug!("VirtIO Block: Reading {} bytes to GPA {:#x}", len, addr.0);
-                        let mut buf = vec![0u8; *len as usize];
-                        if let Err(e) = disk_file.read_exact_at(&mut buf, offset + total_read) {
-                            log::error!("Read failed at offset {}: {e}", offset + total_read);
-                            status = virtio_bindings::virtio_blk::VIRTIO_BLK_S_IOERR;
-                            break;
-                        }
-                        if let Err(e) = mem.write_slice(&buf, *addr) {
-                            log::error!("Guest write failed: {e:?}");
-                            status = virtio_bindings::virtio_blk::VIRTIO_BLK_S_IOERR;
-                            break;
+                        match backing {
+                            BlockBacking::File(disk_file) => {
+                                let mut buf = vec![0u8; *len as usize];
+                                if let Err(e) = disk_file.read_exact_at(&mut buf, seg_off) {
+                                    log::error!("Read failed at offset {seg_off}: {e}");
+                                    status = VIRTIO_BLK_S_IOERR;
+                                    break;
+                                }
+                                if let Err(e) = mem.write_slice(&buf, *addr) {
+                                    log::error!("Guest write failed: {e:?}");
+                                    status = VIRTIO_BLK_S_IOERR;
+                                    break;
+                                }
+                            }
+                            BlockBacking::MemoryReadOnly(image) => {
+                                let Some(start) = usize::try_from(seg_off).ok() else {
+                                    status = VIRTIO_BLK_S_IOERR;
+                                    break;
+                                };
+                                let Some(end) = start.checked_add(*len as usize) else {
+                                    status = VIRTIO_BLK_S_IOERR;
+                                    break;
+                                };
+                                if end > image.len() {
+                                    log::error!(
+                                        "RO block read out of bounds: {start}..{end} > {}",
+                                        image.len()
+                                    );
+                                    status = VIRTIO_BLK_S_IOERR;
+                                    break;
+                                }
+                                if let Err(e) = mem.write_slice(&image[start..end], *addr) {
+                                    log::error!("Guest write failed: {e:?}");
+                                    status = VIRTIO_BLK_S_IOERR;
+                                    break;
+                                }
+                            }
                         }
                         total_read += u64::from(*len);
                     }
                 }
                 total_bytes = total_read as u32;
             }
-            RequestType::Out => {
-                let offset = request.sector << SECTOR_SHIFT;
-                let mut total_written = 0u64;
-
-                for segment in &request.data_segments {
-                    if let DataSegment::Write { data } = segment {
-                        if let Err(e) = disk_file.write_all_at(data, offset + total_written) {
-                            log::error!("Write failed at offset {}: {e}", offset + total_written);
-                            status = virtio_bindings::virtio_blk::VIRTIO_BLK_S_IOERR;
-                            break;
-                        }
-                        total_written += data.len() as u64;
-                    }
+            RequestType::Out => match backing {
+                BlockBacking::MemoryReadOnly(_) => {
+                    log::warn!("VirtIO Block: rejected write to read-only device");
+                    status = VIRTIO_BLK_S_IOERR;
                 }
-                total_bytes = total_written as u32;
-            }
+                BlockBacking::File(disk_file) => {
+                    let Some(offset) = request.sector.checked_mul(1u64 << SECTOR_SHIFT) else {
+                        let _ = mem.write_obj(VIRTIO_BLK_S_IOERR as u8, request.status_addr);
+                        return (1, VIRTIO_BLK_S_IOERR as u8);
+                    };
+                    let mut total_written = 0u64;
+
+                    for segment in &request.data_segments {
+                        if let DataSegment::Write { data } = segment {
+                            let Some(seg_off) = offset.checked_add(total_written) else {
+                                status = VIRTIO_BLK_S_IOERR;
+                                break;
+                            };
+                            if let Err(e) = disk_file.write_all_at(data, seg_off) {
+                                log::error!("Write failed at offset {seg_off}: {e}");
+                                status = VIRTIO_BLK_S_IOERR;
+                                break;
+                            }
+                            total_written += data.len() as u64;
+                        }
+                    }
+                    total_bytes = total_written as u32;
+                }
+            },
             RequestType::Flush => {
-                if let Err(e) = disk_file.sync_all() {
+                if let BlockBacking::File(disk_file) = backing
+                    && let Err(e) = disk_file.sync_all()
+                {
                     log::error!("Flush failed: {e}");
-                    status = virtio_bindings::virtio_blk::VIRTIO_BLK_S_IOERR;
+                    status = VIRTIO_BLK_S_IOERR;
                 }
             }
             _ => {
@@ -334,8 +411,8 @@ impl<B: HypervisorBackend> VirtioMmioDevice for BlockDevice<B> {
 
                 // Synchronous I/O
                 let (used_len, _) = {
-                    let mut file = self.disk_file.lock().expect("Poisoned lock");
-                    Self::process_parsed_request(&mut file, &parsed, &mem)
+                    let mut backing = self.backing.lock().expect("Poisoned lock");
+                    Self::process_parsed_request(&mut backing, &parsed, &mem)
                 };
 
                 let _ = queue.add_used(&mem, head_index, used_len);
@@ -384,5 +461,75 @@ mod tests {
         config.copy_from_slice(&state.config.config_space[0..8]);
         let capacity = u64::from_le_bytes(config);
         assert_eq!(capacity, 2048);
+    }
+
+    #[test]
+    fn test_block_device_read_only_memory_reads_and_rejects_writes() {
+        let mut image = vec![0u8; 4096];
+        image[512..524].copy_from_slice(b"CIDATA-HELLO");
+        let dev = BlockDevice::<MockBackend>::new_read_only_memory(image).unwrap();
+
+        {
+            let state = dev.state.lock().unwrap();
+            assert_ne!(state.config.device_features & (1 << VIRTIO_BLK_F_RO), 0);
+            let capacity = u64::from_le_bytes(state.config.config_space[0..8].try_into().unwrap());
+            assert_eq!(capacity, 8); // 4096 / 512
+        }
+
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 65536)]).unwrap();
+        let mut backing = dev.backing.lock().unwrap();
+
+        // 1. Valid read at sector 1
+        let read_req = ParsedRequest {
+            request_type: RequestType::In,
+            sector: 1,
+            status_addr: GuestAddress(0x100),
+            data_segments: vec![DataSegment::Read {
+                addr: GuestAddress(0x1000),
+                len: 512,
+            }],
+        };
+        let (used, status) = BlockDevice::<MockBackend>::process_parsed_request(&mut backing, &read_req, &mem);
+        assert_eq!(status, VIRTIO_BLK_S_OK as u8);
+        assert_eq!(used, 513);
+        let mut got = [0u8; 12];
+        mem.read_slice(&mut got, GuestAddress(0x1000)).unwrap();
+        assert_eq!(&got, b"CIDATA-HELLO");
+
+        // 2. Out-of-bounds read must fail with IOERR (no panic)
+        let oob_req = ParsedRequest {
+            request_type: RequestType::In,
+            sector: 100,
+            status_addr: GuestAddress(0x101),
+            data_segments: vec![DataSegment::Read {
+                addr: GuestAddress(0x2000),
+                len: 512,
+            }],
+        };
+        let (_, oob_status) = BlockDevice::<MockBackend>::process_parsed_request(&mut backing, &oob_req, &mem);
+        assert_eq!(oob_status, VIRTIO_BLK_S_IOERR as u8);
+
+        // 3. Sector-to-byte shift overflow (1 << 55) must return IOERR, never wrap to sector 0
+        let overflow_req = ParsedRequest {
+            request_type: RequestType::In,
+            sector: 1u64 << 55,
+            status_addr: GuestAddress(0x103),
+            data_segments: vec![DataSegment::Read {
+                addr: GuestAddress(0x3000),
+                len: 512,
+            }],
+        };
+        let (_, ovf_status) = BlockDevice::<MockBackend>::process_parsed_request(&mut backing, &overflow_req, &mem);
+        assert_eq!(ovf_status, VIRTIO_BLK_S_IOERR as u8);
+
+        // 4. Write to RO device must fail with IOERR
+        let write_req = ParsedRequest {
+            request_type: RequestType::Out,
+            sector: 0,
+            status_addr: GuestAddress(0x102),
+            data_segments: vec![DataSegment::Write { data: vec![0xAA; 512] }],
+        };
+        let (_, w_status) = BlockDevice::<MockBackend>::process_parsed_request(&mut backing, &write_req, &mem);
+        assert_eq!(w_status, VIRTIO_BLK_S_IOERR as u8);
     }
 }
