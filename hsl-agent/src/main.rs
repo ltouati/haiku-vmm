@@ -120,7 +120,7 @@ fn main() -> std::io::Result<()> {
         }
     }
 
-    let server = AgentServer::bind(&listen_addr)?;
+    let server = AgentServer::bind(&listen_addr)?.with_port_watcher(true);
     let shutdown = server.shutdown_handle();
     eprintln!("hsl-agent listening on {}", server.local_addr());
 

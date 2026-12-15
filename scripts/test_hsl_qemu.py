@@ -124,6 +124,38 @@ P2=$!
 wait "$P1" "$P2"
 [ "$(cat /tmp/t1)" = "tab-1" ] && [ "$(cat /tmp/t2)" = "tab-2" ] && echo "TEST_HSL_CONCURRENT_OK"
 
+echo "=== STEP 3: Testing automatic localhost port forwarding (no manual hostfwd!) ==="
+./hsl python3 -c '
+import http.server, socketserver
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", "22")
+        self.end_headers()
+        self.wfile.write(b"auto-localhost-forward")
+    def log_message(self, *a): pass
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer(("0.0.0.0", 18888), H) as srv:
+    srv.handle_request()
+' </dev/null >/tmp/srv.log 2>&1 &
+SRV_PID=$!
+
+AUTO_RESP=""
+for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    AUTO_RESP=$(curl -s --max-time 2 http://127.0.0.1:18888/ 2>/dev/null || true)
+    [ "$AUTO_RESP" = "auto-localhost-forward" ] && break
+    sleep 0.25
+done
+wait "$SRV_PID" 2>/dev/null || true
+echo "AUTO_HOSTFWD_RESP=$AUTO_RESP"
+[ "$AUTO_RESP" = "auto-localhost-forward" ] && echo "TEST_HSL_AUTO_HOSTFWD_OK"
+
+# Wait for port watcher to detect close and verify host port 18888 is released
+sleep 0.8
+if ! curl -s --max-time 1 http://127.0.0.1:18888/ >/dev/null 2>&1; then
+    echo "TEST_HSL_AUTO_HOSTFWD_RELEASE_OK"
+fi
+
 ./hsl --shutdown </dev/null
 echo "TEST_HSL_SHUTDOWN_OK"
 
@@ -273,6 +305,8 @@ def main() -> int:
             "TEST_HSL_PIPE_OK",
             "TEST_HSL_EXIT_STDERR_OK",
             "TEST_HSL_CONCURRENT_OK",
+            "TEST_HSL_AUTO_HOSTFWD_OK",
+            "TEST_HSL_AUTO_HOSTFWD_RELEASE_OK",
             "TEST_HSL_SHUTDOWN_OK",
             "=== QEMU_HSL_SUITE_DONE ===",
         ]

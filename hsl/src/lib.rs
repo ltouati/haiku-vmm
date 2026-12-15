@@ -17,12 +17,20 @@ pub use daemon::HslDaemon;
 
 pub const DEFAULT_SOCKET_PATH: &str = "/tmp/hsld.sock";
 
+/// Sink notified when the Linux guest opens or closes listening TCP ports.
+pub trait PortForwardSink: Send + Sync {
+    fn update_ports(&self, added: &[u16], removed: &[u16]);
+}
+
 /// Running VM instance owned by `HslDaemon`.
 pub trait RunningVm: Send {
     fn agent_addr(&self) -> SocketAddr;
     fn is_alive(&mut self) -> bool;
     fn wait_exit(&mut self, timeout: Duration);
     fn kill(&mut self);
+    fn port_sink(&self) -> Option<std::sync::Arc<dyn PortForwardSink>> {
+        None
+    }
 }
 
 /// Strategy for launching the Linux VM on demand (real `vmm-cli` or in-process mock in tests).
@@ -268,6 +276,146 @@ mod tests {
         );
         assert!(dup.is_err(), "Second hsld must not unlink a live socket");
         assert!(client_ping(&sock).unwrap());
+
+        daemon.stop();
+    }
+
+    #[test]
+    fn test_daemon_forwards_port_updates_from_agent_to_sink() {
+        use std::sync::Mutex;
+
+        struct RecordingSink {
+            events: Mutex<Vec<(Vec<u16>, Vec<u16>)>>,
+        }
+        impl PortForwardSink for RecordingSink {
+            fn update_ports(&self, added: &[u16], removed: &[u16]) {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push((added.to_vec(), removed.to_vec()));
+            }
+        }
+
+        struct WatchingVm {
+            addr: SocketAddr,
+            shutdown: ShutdownHandle,
+            sink: Arc<RecordingSink>,
+            join: Option<thread::JoinHandle<()>>,
+        }
+        impl RunningVm for WatchingVm {
+            fn agent_addr(&self) -> SocketAddr {
+                self.addr
+            }
+            fn is_alive(&mut self) -> bool {
+                self.join.as_ref().is_some_and(|j| !j.is_finished())
+            }
+            fn wait_exit(&mut self, timeout: Duration) {
+                let start = std::time::Instant::now();
+                while self.is_alive() && start.elapsed() < timeout {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                if let Some(j) = self.join.take() {
+                    let _ = j.join();
+                }
+            }
+            fn kill(&mut self) {
+                self.shutdown.request_shutdown();
+                if let Some(j) = self.join.take() {
+                    let _ = j.join();
+                }
+            }
+            fn port_sink(&self) -> Option<Arc<dyn PortForwardSink>> {
+                Some(self.sink.clone() as Arc<dyn PortForwardSink>)
+            }
+        }
+        struct WatchingLauncher {
+            sink: Arc<RecordingSink>,
+        }
+        impl VmLauncher for WatchingLauncher {
+            fn launch(&self) -> anyhow::Result<Box<dyn RunningVm>> {
+                let srv = AgentServer::bind("127.0.0.1:0")?.with_port_watcher(true);
+                let addr = srv.local_addr();
+                let shutdown = srv.shutdown_handle();
+                let join = thread::spawn(move || {
+                    let _ = srv.run_until_stopped();
+                });
+                Ok(Box::new(WatchingVm {
+                    addr,
+                    shutdown,
+                    sink: Arc::clone(&self.sink),
+                    join: Some(join),
+                }))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("portwatch.sock");
+        let sink = Arc::new(RecordingSink {
+            events: Mutex::new(Vec::new()),
+        });
+        let daemon = HslDaemon::start(
+            DaemonConfig {
+                socket_path: sock.clone(),
+                idle_timeout: None,
+                boot_timeout: Duration::from_secs(5),
+            },
+            Arc::new(WatchingLauncher {
+                sink: Arc::clone(&sink),
+            }),
+        )
+        .unwrap();
+
+        // Trigger lazy VM boot & agent connection
+        let (code, _, _) = client_exec_buffered(
+            &sock,
+            ExecRequest {
+                argv: vec!["/bin/true".into()],
+                env: vec![],
+                cwd: "/tmp".into(),
+                pty: None,
+            },
+            b"",
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+
+        // Open a wildcard 0.0.0.0:0 listener -> agent must detect & forward ADD <port>
+        let probe = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let probe_port = probe.local_addr().unwrap().port();
+
+        let mut saw_add = false;
+        for _ in 0..30 {
+            if sink
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(added, _)| added.contains(&probe_port))
+            {
+                saw_add = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(saw_add, "Expected PortUpdate ADD for port {probe_port}");
+
+        // Close listener -> agent must detect & forward DEL <port>
+        drop(probe);
+        let mut saw_del = false;
+        for _ in 0..30 {
+            if sink
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, removed)| removed.contains(&probe_port))
+            {
+                saw_del = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(saw_del, "Expected PortUpdate DEL for port {probe_port}");
 
         daemon.stop();
     }

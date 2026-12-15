@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: MIT
 //! Production `VmLauncher` spawning `vmm-cli` as a managed child process.
 
+use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::RunningVm;
-use crate::VmLauncher;
+use crate::{PortForwardSink, RunningVm, VmLauncher};
 
 /// Configuration for launching a Linux VM via `vmm-cli`.
 #[derive(Clone, Debug)]
@@ -22,6 +24,7 @@ pub struct VmmCliConfig {
     pub init_path: String,
     pub host_agent_port: u16,
     pub guest_agent_port: u16,
+    pub net_ctl_socket: Option<PathBuf>,
     pub log_file: Option<PathBuf>,
 }
 
@@ -36,9 +39,31 @@ impl VmmCliLauncher {
     }
 }
 
+struct UnixNetCtlSink {
+    path: PathBuf,
+}
+
+impl PortForwardSink for UnixNetCtlSink {
+    fn update_ports(&self, added: &[u16], removed: &[u16]) {
+        if added.is_empty() && removed.is_empty() {
+            return;
+        }
+        if let Ok(mut stream) = UnixStream::connect(&self.path) {
+            for &p in added {
+                let _ = writeln!(stream, "ADD {p}");
+            }
+            for &p in removed {
+                let _ = writeln!(stream, "DEL {p}");
+            }
+            let _ = stream.flush();
+        }
+    }
+}
+
 struct ChildRunningVm {
     child: Child,
     addr: SocketAddr,
+    sink: Option<Arc<dyn PortForwardSink>>,
 }
 
 impl RunningVm for ChildRunningVm {
@@ -63,6 +88,10 @@ impl RunningVm for ChildRunningVm {
     fn kill(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+
+    fn port_sink(&self) -> Option<Arc<dyn PortForwardSink>> {
+        self.sink.clone()
     }
 }
 
@@ -100,6 +129,9 @@ impl VmLauncher for VmmCliLauncher {
         if let Some(ci) = self.cfg.cloud_init.as_ref() {
             cmd.arg("--cloud-init").arg(ci);
         }
+        if let Some(net_ctl) = self.cfg.net_ctl_socket.as_ref() {
+            cmd.arg("--net-ctl").arg(net_ctl);
+        }
 
         cmd.stdin(Stdio::null());
         if let Some(log_path) = self.cfg.log_file.as_ref() {
@@ -120,12 +152,19 @@ impl VmLauncher for VmmCliLauncher {
             )
         })?;
 
+        let sink: Option<Arc<dyn PortForwardSink>> = self
+            .cfg
+            .net_ctl_socket
+            .as_ref()
+            .map(|p| Arc::new(UnixNetCtlSink { path: p.clone() }) as Arc<dyn PortForwardSink>);
+
         Ok(Box::new(ChildRunningVm {
             child,
             addr: SocketAddr::V4(SocketAddrV4::new(
                 Ipv4Addr::LOCALHOST,
                 self.cfg.host_agent_port,
             )),
+            sink,
         }))
     }
 }

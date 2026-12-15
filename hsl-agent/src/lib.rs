@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Linux guest agent library for HSL (multiplexed PTY & piped command execution).
 
+pub mod ports;
 #[cfg(target_os = "linux")]
 pub mod pty;
 
@@ -20,6 +21,7 @@ use hsl_proto::{Frame, PROTOCOL_VERSION, WinSize, read_frame, write_frame};
 const MAX_SESSIONS_PER_CONN: usize = 64;
 const STREAM_CHUNK_SIZE: usize = 16 * 1024;
 const DEFAULT_PATH_ENV: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+const PORT_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Cloneable handle that stops a running `AgentServer` immediately (waking `poll(2)`).
 #[derive(Clone)]
@@ -64,6 +66,7 @@ pub struct AgentServer {
     addr: SocketAddr,
     wake_rx: OwnedFd,
     shutdown: ShutdownHandle,
+    watch_ports: bool,
 }
 
 impl AgentServer {
@@ -89,7 +92,15 @@ impl AgentServer {
                 stop: Arc::new(AtomicBool::new(false)),
                 wake_tx: Arc::new(wake_tx),
             },
+            watch_ports: false,
         })
+    }
+
+    /// Enable automatic `/proc/net/tcp{,6}` listening-port detection emitting `Frame::PortUpdate`.
+    #[must_use]
+    pub fn with_port_watcher(mut self, enabled: bool) -> Self {
+        self.watch_ports = enabled;
+        self
     }
 
     #[must_use]
@@ -138,10 +149,17 @@ impl AgentServer {
                             let _ = stream.set_nonblocking(false);
                             let _ = stream.set_nodelay(true);
                             let sh = self.shutdown.clone();
+                            let watch_ports = self.watch_ports;
+                            let exclude_port = self.addr.port();
                             let _ = thread::Builder::new()
                                 .name("hsl-agent-conn".to_string())
                                 .spawn(move || {
-                                    let _ = handle_connection(stream, sh);
+                                    let _ = handle_connection_with_options(
+                                        stream,
+                                        sh,
+                                        watch_ports,
+                                        exclude_port,
+                                    );
                                 });
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -176,7 +194,16 @@ fn send_frame(writer: &SharedWriter, frame: &Frame) -> io::Result<()> {
 }
 
 /// Handle a single multiplexed `hsl-proto` TCP connection.
-pub fn handle_connection(mut reader: TcpStream, shutdown: ShutdownHandle) -> io::Result<()> {
+pub fn handle_connection(reader: TcpStream, shutdown: ShutdownHandle) -> io::Result<()> {
+    handle_connection_with_options(reader, shutdown, false, hsl_proto::DEFAULT_AGENT_PORT)
+}
+
+fn handle_connection_with_options(
+    mut reader: TcpStream,
+    shutdown: ShutdownHandle,
+    watch_ports: bool,
+    exclude_port: u16,
+) -> io::Result<()> {
     let writer_stream = reader.try_clone()?;
     let writer: SharedWriter = Arc::new(Mutex::new(writer_stream));
     let sessions: SessionTable = Arc::new(Mutex::new(HashMap::new()));
@@ -212,6 +239,30 @@ pub fn handle_connection(mut reader: TcpStream, shutdown: ShutdownHandle) -> io:
             ));
         }
     }
+
+    // 1b. Optional listening-port watcher thread emitting incremental Frame::PortUpdate diffs.
+    let conn_alive = Arc::new(AtomicBool::new(true));
+    let port_watcher_join = if watch_ports {
+        let alive = Arc::clone(&conn_alive);
+        let w = Arc::clone(&writer);
+        thread::Builder::new()
+            .name("hsl-port-watch".to_string())
+            .spawn(move || {
+                let mut watcher = ports::PortWatcher::new();
+                while alive.load(Ordering::Acquire) {
+                    let current = ports::scan_system_listening_ports(exclude_port);
+                    if let Some((added, removed)) = watcher.diff(current)
+                        && send_frame(&w, &Frame::PortUpdate { added, removed }).is_err()
+                    {
+                        break;
+                    }
+                    thread::sleep(PORT_WATCH_INTERVAL);
+                }
+            })
+            .ok()
+    } else {
+        None
+    };
 
     // 2. Dispatch multiplexed control & I/O frames.
     let loop_res: io::Result<()> = (|| {
@@ -265,7 +316,11 @@ pub fn handle_connection(mut reader: TcpStream, shutdown: ShutdownHandle) -> io:
         Ok(())
     })();
 
-    // 3. Clean up any active child sessions if the client disconnected abruptly.
+    // 3. Stop port watcher and clean up any active child sessions on disconnect.
+    conn_alive.store(false, Ordering::Release);
+    if let Some(j) = port_watcher_join {
+        let _ = j.join();
+    }
     if let Ok(mut map) = sessions.lock() {
         for (_, sess) in map.drain() {
             unsafe {

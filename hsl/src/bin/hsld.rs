@@ -69,6 +69,7 @@ struct Args {
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
+    let net_ctl_socket = args.socket.with_extension("netctl.sock");
     let launcher = Arc::new(VmmCliLauncher::new(VmmCliConfig {
         vmm_cli: args.vmm_cli,
         kernel: args.kernel,
@@ -79,6 +80,7 @@ fn main() -> anyhow::Result<()> {
         init_path: args.init,
         host_agent_port: args.agent_port,
         guest_agent_port: DEFAULT_AGENT_PORT,
+        net_ctl_socket: Some(net_ctl_socket),
         log_file: args.vmm_log,
     }));
 

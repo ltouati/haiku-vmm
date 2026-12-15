@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use hsl_proto::{Frame, PROTOCOL_VERSION, read_frame, write_frame};
 
-use crate::{DaemonConfig, RunningVm, VmLauncher};
+use crate::{DaemonConfig, PortForwardSink, RunningVm, VmLauncher};
 
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const AGENT_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(25);
@@ -104,10 +104,11 @@ impl DaemonInner {
                     let connected = Arc::new(AtomicBool::new(true));
                     let daemon_clone = Arc::clone(self);
                     let conn_clone = Arc::clone(&connected);
+                    let sink = active.vm.port_sink();
                     let reader_join = thread::Builder::new()
                         .name("hsld-agent-rx".to_string())
                         .spawn(move || {
-                            run_agent_reader(reader_stream, daemon_clone, conn_clone);
+                            run_agent_reader(reader_stream, daemon_clone, conn_clone, sink);
                         })?;
                     active.agent_writer = Arc::clone(&agent_writer);
                     active.agent_connected = connected;
@@ -140,11 +141,12 @@ impl DaemonInner {
         let agent_connected = Arc::new(AtomicBool::new(true));
         let daemon_clone = Arc::clone(self);
         let conn_clone = Arc::clone(&agent_connected);
+        let sink = vm.port_sink();
 
         let reader_join = thread::Builder::new()
             .name("hsld-agent-rx".to_string())
             .spawn(move || {
-                run_agent_reader(reader_stream, daemon_clone, conn_clone);
+                run_agent_reader(reader_stream, daemon_clone, conn_clone, sink);
             })?;
 
         *guard = Some(ActiveVm {
@@ -277,6 +279,7 @@ fn run_agent_reader(
     mut reader: TcpStream,
     daemon: Arc<DaemonInner>,
     agent_connected: Arc<AtomicBool>,
+    port_sink: Option<Arc<dyn PortForwardSink>>,
 ) {
     while let Ok(Some(frame)) = read_frame(&mut reader) {
         let (sid, rewritten, is_exit) = match frame {
@@ -286,7 +289,13 @@ fn run_agent_reader(
             Frame::Stdout { id, data } => (id, Frame::Stdout { id: 1, data }, false),
             Frame::Stderr { id, data } => (id, Frame::Stderr { id: 1, data }, false),
             Frame::Exit { id, code } => (id, Frame::Exit { id: 1, code }, true),
-            Frame::Pong | Frame::PortUpdate { .. } => continue,
+            Frame::PortUpdate { added, removed } => {
+                if let Some(sink) = port_sink.as_ref() {
+                    sink.update_ports(&added, &removed);
+                }
+                continue;
+            }
+            Frame::Pong => continue,
             _ => continue,
         };
 
