@@ -33,12 +33,14 @@ use crate::devices::pci::PciHost;
 use crate::devices::pic::Pic;
 
 use crate::devices::serial::{AsyncStdout, SerialConsole};
+use crate::devices::virtio::net_backend::NetConfig;
 use crate::devices::virtio::virtio_9p::Virtio9pDevice;
 use crate::devices::virtio::virtio_blk::BlockDevice;
+use crate::devices::virtio::virtio_net::VirtioNetDevice;
 use crate::devices::virtio::virtio_pci::VirtioPciDevice;
 use crate::os::acpi::{
-    PCI_IRQ_BLK, PCI_IRQ_CONSOLE, PCI_IRQ_P9, PCI_IRQ_RNG, PCI_SLOT_BLK, PCI_SLOT_CONSOLE,
-    PCI_SLOT_P9, PCI_SLOT_RNG,
+    PCI_IRQ_BLK, PCI_IRQ_CONSOLE, PCI_IRQ_NET, PCI_IRQ_P9, PCI_IRQ_RNG, PCI_SLOT_BLK,
+    PCI_SLOT_CONSOLE, PCI_SLOT_NET, PCI_SLOT_P9, PCI_SLOT_RNG,
 };
 use crate::utils::translate_gva;
 
@@ -82,6 +84,8 @@ const VIRTIO_RNG_SLOT: u8 = PCI_SLOT_RNG;
 const VIRTIO_CONSOLE_SLOT: u8 = PCI_SLOT_CONSOLE;
 const VIRTIO_P9_IRQ: u8 = PCI_IRQ_P9;
 const VIRTIO_P9_SLOT: u8 = PCI_SLOT_P9;
+const VIRTIO_NET_IRQ: u8 = PCI_IRQ_NET;
+const VIRTIO_NET_SLOT: u8 = PCI_SLOT_NET;
 
 pub struct Linux64Guest {
     pub kernel_path: PathBuf,
@@ -90,6 +94,7 @@ pub struct Linux64Guest {
     pub disk_path: Option<PathBuf>,
     pub initrd_path: Option<PathBuf>,
     pub shared_dir: Option<(String, PathBuf)>,
+    pub net_config: Option<NetConfig>,
 }
 
 impl Linux64Guest {
@@ -108,12 +113,19 @@ impl Linux64Guest {
             disk_path,
             initrd_path,
             shared_dir: None,
+            net_config: None,
         }
     }
 
     #[must_use]
     pub fn with_shared_dir(mut self, tag: String, path: PathBuf) -> Self {
         self.shared_dir = Some((tag, path));
+        self
+    }
+
+    #[must_use]
+    pub fn with_net(mut self, net: NetConfig) -> Self {
+        self.net_config = Some(net);
         self
     }
 
@@ -826,6 +838,45 @@ impl Linux64Guest {
                         virtio_pci_p9,
                     )
                     .context("VirtIO-9P PCI IO")?;
+            }
+
+            // Initialize VirtIO-Net (PCI Legacy, Slot 6, IRQ 11, IO BAR 0xC400)
+            if let Some(net_cfg) = self.net_config.as_ref() {
+                info!("Initializing VirtIO-Net (PCI Legacy): {net_cfg:?}");
+                let backend = net_cfg.build_backend()?;
+                let mut net_dev = VirtioNetDevice::<B>::new(net_cfg.guest_mac(), backend)?;
+                net_dev.set_memory(guest_mem.clone());
+                net_dev.set_injector(vcpu.injector(), pic.clone(), VIRTIO_NET_IRQ);
+                net_dev.set_level_trigger(true);
+
+                let pic_clone = pic.clone();
+                let params_irq = VIRTIO_NET_IRQ;
+                let ack_handler = Box::new(move || {
+                    debug!("Acking IRQ {params_irq} (VirtIO-Net)");
+                    if let Ok(mut p) = pic_clone.lock() {
+                        p.set_irq(params_irq, false);
+                    }
+                });
+
+                let virtio_pci_net = Arc::new(Mutex::new(VirtioPciDevice::new(
+                    net_dev,
+                    VIRTIO_NET_IRQ,
+                    0xC400,
+                    ack_handler,
+                )));
+
+                pci_host
+                    .lock()
+                    .map_err(|_| anyhow!("Poisoned PCI host lock"))?
+                    .add_device(VIRTIO_NET_SLOT, virtio_pci_net.clone());
+
+                device_mgr
+                    .register_pio(
+                        PioRange::new(PioAddress(0xC400), 0x100)
+                            .map_err(|e| anyhow!("Invalid PIO Range: {e:?}"))?,
+                        virtio_pci_net,
+                    )
+                    .context("VirtIO-Net PCI IO")?;
             }
 
             // Add IOAPIC (Always)

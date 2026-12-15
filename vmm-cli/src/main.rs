@@ -36,6 +36,10 @@ struct Args {
     #[arg(long)]
     share: Option<String>,
 
+    /// Attach a VirtIO-Net NIC (`user[,hostfwd=tcp:HOST_PORT:GUEST_PORT][,dns=IP][,mac=MAC]` or `tap:<dev>[,mac=MAC]`)
+    #[arg(long)]
+    net: Option<String>,
+
     /// Path to initrd
     #[arg(long)]
     initrd: Option<PathBuf>,
@@ -145,6 +149,24 @@ fn main() -> anyhow::Result<()> {
             path.display()
         );
         guest = guest.with_shared_dir(tag, path);
+    }
+    if let Some(net_spec) = args.net {
+        let net_cfg = vmm::devices::virtio::net_backend::NetConfig::parse(&net_spec)?;
+        match &net_cfg {
+            vmm::devices::virtio::net_backend::NetConfig::User(u) => {
+                println!(
+                    "VirtIO-Net: user-mode NAT (guest={}, gw={}, dns={}, hostfwds={})",
+                    u.guest_ip,
+                    u.gateway_ip,
+                    u.dns_ip,
+                    u.host_fwds.len()
+                );
+            }
+            vmm::devices::virtio::net_backend::NetConfig::Tap(t) => {
+                println!("VirtIO-Net: TAP backend '{}'", t.target);
+            }
+        }
+        guest = guest.with_net(net_cfg);
     }
     let (guest_mem, mut vcpu) = guest.load(&mut machine)?;
 

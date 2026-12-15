@@ -266,6 +266,8 @@ pub const PCI_SLOT_BLK: u8 = 4;
 pub const PCI_IRQ_BLK: u8 = 9;
 pub const PCI_SLOT_P9: u8 = 5;
 pub const PCI_IRQ_P9: u8 = 10;
+pub const PCI_SLOT_NET: u8 = 6;
+pub const PCI_IRQ_NET: u8 = 11;
 
 // AML source (for reference):
 //   Scope(_SB) {
@@ -273,30 +275,31 @@ pub const PCI_IRQ_P9: u8 = 10;
 //       Name(_HID, EisaId("PNP0A03"))
 //       Name(_ADR, 0)
 //       Name(_BBN, 0)
-//       Name(_PRT, Package(4) {
+//       Name(_PRT, Package(5) {
 //         Package(4) { 0x0002FFFF, 0, 0, 5  }, // Slot 2 INT A -> GSI 5  (VirtIO Console)
 //         Package(4) { 0x0003FFFF, 0, 0, 11 }, // Slot 3 INT A -> GSI 11 (VirtIO RNG)
 //         Package(4) { 0x0004FFFF, 0, 0, 9  }, // Slot 4 INT A -> GSI 9  (VirtIO Block)
 //         Package(4) { 0x0005FFFF, 0, 0, 10 }, // Slot 5 INT A -> GSI 10 (VirtIO 9P Host FS)
+//         Package(4) { 0x0006FFFF, 0, 0, 11 }, // Slot 6 INT A -> GSI 11 (VirtIO Net)
 //       })
 //     }
 //   }
 //
 // PkgLength accounting (2-byte PkgLength when >= 64):
 //   Inner Package(4) : 1 (PkgLen=0x0B) + 1 (NumElem=4) + 5 (DWord) + 1 (0) + 1 (0) + 2 (Byte) = 11 (12 w/ op)
-//   Outer Package(4) : 1 (PkgLen=0x32) + 1 (NumElem=4) + 4*12 = 50 (51 w/ op)
-//   Name(_PRT, ...)  : 5 + 51 = 56 bytes
-//   Device(PCI0)     : 2 (PkgLen=86=0x56 -> [0x46, 0x05]) + 4 ("PCI0") + 24 + 56 = 86 (88 w/ ExtOp+DeviceOp)
-//   Scope(_SB)       : 2 (PkgLen=94=0x5E -> [0x4E, 0x05]) + 4 ("_SB_") + 88 = 94 (95 w/ ScopeOp)
+//   Outer Package(5) : 1 (PkgLen=0x3E) + 1 (NumElem=5) + 5*12 = 62 (63 w/ op)
+//   Name(_PRT, ...)  : 5 + 63 = 68 bytes
+//   Device(PCI0)     : 2 (PkgLen=98=0x62 -> [0x42, 0x06]) + 4 ("PCI0") + 24 + 68 = 98 (100 w/ ExtOp+DeviceOp)
+//   Scope(_SB)       : 2 (PkgLen=106=0x6A -> [0x4A, 0x06]) + 4 ("_SB_") + 100 = 106 (107 w/ ScopeOp)
 #[rustfmt::skip]
 const PCI0_AML: &[u8] = &[
     // Scope(_SB)
-    0x10, 0x4E, 0x05,                         // ScopeOp, PkgLength=94 (0x5E)
+    0x10, 0x4A, 0x06,                         // ScopeOp, PkgLength=106 (0x6A)
     0x5F, 0x53, 0x42, 0x5F,                   // "_SB_"
 
         // Device(PCI0)
         0x5B, 0x82,                           // ExtOpPrefix + DeviceOp
-        0x46, 0x05,                           // PkgLength=86 (0x56)
+        0x42, 0x06,                           // PkgLength=98 (0x62)
         0x50, 0x43, 0x49, 0x30,               // "PCI0"
 
             // Name(_HID, EisaId("PNP0A03"))
@@ -311,9 +314,9 @@ const PCI0_AML: &[u8] = &[
             0x08, 0x5F, 0x42, 0x42, 0x4E,
             0x0A, 0x00,
 
-            // Name(_PRT, Package(4) { ... })
+            // Name(_PRT, Package(5) { ... })
             0x08, 0x5F, 0x50, 0x52, 0x54,
-            0x12, 0x32, 0x04,                 // PackageOp, PkgLength=50, NumElements=4
+            0x12, 0x3E, 0x05,                 // PackageOp, PkgLength=62, NumElements=5
                 // Slot 2, INTA -> GSI 5
                 0x12, 0x0B, 0x04, 0x0C, 0xFF, 0xFF, PCI_SLOT_CONSOLE, 0x00, 0x00, 0x00, 0x0A, PCI_IRQ_CONSOLE,
                 // Slot 3, INTA -> GSI 11
@@ -322,6 +325,8 @@ const PCI0_AML: &[u8] = &[
                 0x12, 0x0B, 0x04, 0x0C, 0xFF, 0xFF, PCI_SLOT_BLK, 0x00, 0x00, 0x00, 0x0A, PCI_IRQ_BLK,
                 // Slot 5, INTA -> GSI 10
                 0x12, 0x0B, 0x04, 0x0C, 0xFF, 0xFF, PCI_SLOT_P9, 0x00, 0x00, 0x00, 0x0A, PCI_IRQ_P9,
+                // Slot 6, INTA -> GSI 11
+                0x12, 0x0B, 0x04, 0x0C, 0xFF, 0xFF, PCI_SLOT_NET, 0x00, 0x00, 0x00, 0x0A, PCI_IRQ_NET,
 ];
 
 #[rustfmt::skip]
@@ -487,6 +492,19 @@ pub fn write_acpi_tables(mem: &GuestMemoryMmap, base_addr: u64, cpus: u8) -> any
         flags: 0x000F,
     };
     madt_data.extend_from_slice(irq10_override.as_bytes());
+
+    // IRQ 11 (VirtIO-Net PCI) Override: Level-triggered, Active-low (0x0F)
+    let irq11_override = MadtIntOverride {
+        header: MadtEntryHeader {
+            type_: 2,
+            length: 10,
+        },
+        bus: 0,
+        source: PCI_IRQ_NET,
+        global_irq: u32::from(PCI_IRQ_NET),
+        flags: 0x000F,
+    };
+    madt_data.extend_from_slice(irq11_override.as_bytes());
 
     let madt_header = AcpiHeader {
         signature: *b"APIC",

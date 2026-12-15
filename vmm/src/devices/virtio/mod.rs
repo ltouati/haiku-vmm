@@ -26,10 +26,14 @@ const INTERRUPT_STATUS_CONFIG_CHANGED: u32 = 0x2;
 const VIRTIO_MSI_NO_VECTOR: u16 = 0xffff;
 #[cfg(test)]
 mod console_test;
+pub mod net_backend;
+pub mod net_tap;
+pub mod net_user;
 pub mod p9_proto;
 pub mod virtio_9p;
 pub mod virtio_blk;
 pub mod virtio_console;
+pub mod virtio_net;
 
 pub mod virtio_pci;
 pub mod virtio_rng;
