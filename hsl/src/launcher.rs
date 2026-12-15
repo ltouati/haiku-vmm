@@ -4,13 +4,20 @@
 use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::{AgentEndpoint, PortForwardSink, RunningVm, VmLauncher};
+
+/// Derive the host Unix socket path `VirtioVsock` connects to when the guest
+/// opens `AF_VSOCK (VMADDR_CID_HOST, gui_port)`: `<vsock_socket>_<gui_port>`.
+#[must_use]
+pub fn gui_vsock_socket_path(vsock_socket: &Path, gui_port: u16) -> PathBuf {
+    PathBuf::from(format!("{}_{gui_port}", vsock_socket.display()))
+}
 
 /// Configuration for launching a Linux VM via `vmm-cli`.
 #[derive(Clone, Debug)]
@@ -29,6 +36,8 @@ pub struct VmmCliConfig {
     pub vsock_socket: Option<PathBuf>,
     pub enable_net: bool,
     pub enable_balloon: bool,
+    pub gui_binary: Option<PathBuf>,
+    pub gui_port: u16,
     pub log_file: Option<PathBuf>,
 }
 
@@ -66,9 +75,23 @@ impl PortForwardSink for UnixNetCtlSink {
 
 struct ChildRunningVm {
     child: Child,
+    gui_child: Option<Child>,
+    gui_socket: Option<PathBuf>,
     addr: SocketAddr,
     endpoint: AgentEndpoint,
     sink: Option<Arc<dyn PortForwardSink>>,
+}
+
+impl ChildRunningVm {
+    fn stop_gui(&mut self) {
+        if let Some(mut gui) = self.gui_child.take() {
+            let _ = gui.kill();
+            let _ = gui.wait();
+        }
+        if let Some(sock) = self.gui_socket.take() {
+            let _ = std::fs::remove_file(sock);
+        }
+    }
 }
 
 impl RunningVm for ChildRunningVm {
@@ -88,7 +111,10 @@ impl RunningVm for ChildRunningVm {
         let start = Instant::now();
         while start.elapsed() < timeout {
             match self.child.try_wait() {
-                Ok(Some(_)) | Err(_) => return,
+                Ok(Some(_)) | Err(_) => {
+                    self.stop_gui();
+                    return;
+                }
                 Ok(None) => thread::sleep(Duration::from_millis(25)),
             }
         }
@@ -97,6 +123,7 @@ impl RunningVm for ChildRunningVm {
     fn kill(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        self.stop_gui();
     }
 
     fn port_sink(&self) -> Option<Arc<dyn PortForwardSink>> {
@@ -108,12 +135,45 @@ impl Drop for ChildRunningVm {
     fn drop(&mut self) {
         if self.is_alive() {
             self.kill();
+        } else {
+            self.stop_gui();
         }
     }
 }
 
 impl VmLauncher for VmmCliLauncher {
     fn launch(&self) -> anyhow::Result<Box<dyn RunningVm>> {
+        let mut gui_child: Option<Child> = None;
+        let mut gui_socket: Option<PathBuf> = None;
+        if let (Some(gui_bin), Some(vsock_path)) =
+            (self.cfg.gui_binary.as_ref(), self.cfg.vsock_socket.as_ref())
+        {
+            let gui_sock = gui_vsock_socket_path(vsock_path, self.cfg.gui_port);
+            let mut gcmd = Command::new(gui_bin);
+            gcmd.arg("--unix")
+                .arg(&gui_sock)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::inherit());
+            let mut gchild = gcmd.spawn().map_err(|e| {
+                anyhow::anyhow!("Failed to spawn hsl-gui '{}': {e}", gui_bin.display())
+            })?;
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(1) {
+                if gui_sock.exists() {
+                    break;
+                }
+                if let Ok(Some(status)) = gchild.try_wait() {
+                    anyhow::bail!(
+                        "hsl-gui '{}' exited early with status {status}",
+                        gui_bin.display()
+                    );
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            gui_child = Some(gchild);
+            gui_socket = Some(gui_sock);
+        }
         let mut cmd = Command::new(&self.cfg.vmm_cli);
         cmd.arg("--kernel")
             .arg(&self.cfg.kernel)
@@ -163,12 +223,19 @@ impl VmLauncher for VmmCliLauncher {
             cmd.stdout(Stdio::null()).stderr(Stdio::null());
         }
 
-        let child = cmd.spawn().map_err(|e| {
-            anyhow::anyhow!(
-                "Failed to spawn vmm-cli '{}': {e}",
-                self.cfg.vmm_cli.display()
-            )
-        })?;
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                if let Some(mut gui) = gui_child {
+                    let _ = gui.kill();
+                    let _ = gui.wait();
+                }
+                anyhow::bail!(
+                    "Failed to spawn vmm-cli '{}': {e}",
+                    self.cfg.vmm_cli.display()
+                );
+            }
+        };
 
         let sink: Option<Arc<dyn PortForwardSink>> = if self.cfg.enable_net {
             self.cfg
@@ -194,9 +261,22 @@ impl VmLauncher for VmmCliLauncher {
 
         Ok(Box::new(ChildRunningVm {
             child,
+            gui_child,
+            gui_socket,
             addr,
             endpoint,
             sink,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_gui_vsock_socket_path_matches_virtio_vsock_convention() {
+        let p = gui_vsock_socket_path(Path::new("/tmp/hsld.vsock.sock"), 20_000);
+        assert_eq!(p, PathBuf::from("/tmp/hsld.vsock.sock_20000"));
     }
 }

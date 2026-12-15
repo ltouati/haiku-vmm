@@ -1,0 +1,2352 @@
+// SPDX-License-Identifier: MIT
+//! Lightweight in-guest Wayland compositor bridging Linux Wayland clients
+//! (`/run/user/0/wayland-0`) to the Haiku host `hsl-gui` renderer over
+//! `hsl_proto::gui` (VirtIO-Vsock port 20000 or Unix socket for tests).
+
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use hsl_proto::gui::{
+    GUI_PROTOCOL_VERSION, GuiGuestMsg, GuiHostMsg, MAX_GUI_DIM, read_gui_host_msg,
+    write_gui_guest_msg,
+};
+
+pub const DEFAULT_XDG_RUNTIME_DIR: &str = "/run/user/0";
+pub const DEFAULT_WAYLAND_DISPLAY: &str = "wayland-0";
+
+const AF_VSOCK: libc::c_int = 40;
+const VMADDR_CID_HOST: u32 = 2;
+const MAX_SHM_POOL_SIZE: usize = 64 * 1024 * 1024;
+const MAX_FRAME_STRIP_BYTES: usize = 4 * 1024 * 1024;
+const MFD_NOEXEC_SEAL: libc::c_uint = 0x0008;
+const MAX_WL_MSG_SIZE: usize = 4096;
+const MAX_PENDING_FDS: usize = 64;
+const MAX_WL_OBJECTS: usize = 4096;
+
+// Wayland SHM pixel formats
+const WL_SHM_FORMAT_ARGB8888: u32 = 0;
+const WL_SHM_FORMAT_XRGB8888: u32 = 1;
+
+// Wayland seat capabilities
+const WL_SEAT_CAPABILITY_POINTER: u32 = 1;
+const WL_SEAT_CAPABILITY_KEYBOARD: u32 = 2;
+
+// Wayland xdg_toplevel states & decoration modes
+const XDG_TOPLEVEL_STATE_ACTIVATED: u32 = 4;
+const ZXDG_DECORATION_MODE_SERVER_SIDE: u32 = 2;
+
+// Wayland keyboard keymap format
+const WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1: u32 = 1;
+
+// Global registry IDs
+const GLOBAL_COMPOSITOR: u32 = 1;
+const GLOBAL_SHM: u32 = 2;
+const GLOBAL_XDG_WM_BASE: u32 = 3;
+const GLOBAL_SEAT: u32 = 4;
+const GLOBAL_OUTPUT: u32 = 5;
+const GLOBAL_SUBCOMPOSITOR: u32 = 6;
+const GLOBAL_DATA_DEVICE_MGR: u32 = 7;
+const GLOBAL_XDG_DECORATION_MGR: u32 = 8;
+
+/// Minimal valid XKB v1 US QWERTY keymap matching standard Linux evdev keycodes (+8 XKB offset).
+const MINIMAL_XKB_KEYMAP: &str = r#"xkb_keymap {
+xkb_keycodes "(unnamed)" {
+    minimum = 8;
+    maximum = 255;
+    <ESC>  = 9;
+    <AE01> = 10; <AE02> = 11; <AE03> = 12; <AE04> = 13; <AE05> = 14;
+    <AE06> = 15; <AE07> = 16; <AE08> = 17; <AE09> = 18; <AE10> = 19;
+    <AE11> = 20; <AE12> = 21; <BKSP> = 22; <TAB>  = 23;
+    <AD01> = 24; <AD02> = 25; <AD03> = 26; <AD04> = 27; <AD05> = 28;
+    <AD06> = 29; <AD07> = 30; <AD08> = 31; <AD09> = 32; <AD10> = 33;
+    <AD11> = 34; <AD12> = 35; <RTRN> = 36; <LCTL> = 37;
+    <AC01> = 38; <AC02> = 39; <AC03> = 40; <AC04> = 41; <AC05> = 42;
+    <AC06> = 43; <AC07> = 44; <AC08> = 45; <AC09> = 46; <AC10> = 47;
+    <AC11> = 48; <TLDE> = 49; <LFSH> = 50; <BKSL> = 51;
+    <AB01> = 52; <AB02> = 53; <AB03> = 54; <AB04> = 55; <AB05> = 56;
+    <AB06> = 57; <AB07> = 58; <AB08> = 59; <AB09> = 60; <AB10> = 61;
+    <RTSH> = 62; <LALT> = 64; <SPCE> = 65; <CAPS> = 66;
+    <FK01> = 67; <FK02> = 68; <FK03> = 69; <FK04> = 70; <FK05> = 71;
+    <FK06> = 72; <FK07> = 73; <FK08> = 74; <FK09> = 75; <FK10> = 76;
+    <FK11> = 95; <FK12> = 96; <RCTL> = 105; <RALT> = 108;
+    <HOME> = 110; <UP> = 111; <PGUP> = 112; <LEFT> = 113; <RGHT> = 114;
+    <END> = 115; <DOWN> = 116; <PGDN> = 117; <INS> = 118; <DELE> = 119;
+    <LWIN> = 133; <RWIN> = 134;
+};
+xkb_types "(unnamed)" {
+    virtual_modifiers NumLock,Alt,LevelThree,Super;
+    type "ONE_LEVEL" {
+        modifiers = none;
+        level_name[Level1] = "Any";
+    };
+    type "ALPHABETIC" {
+        modifiers = Shift+Lock;
+        map[Shift] = Level2;
+        map[Lock] = Level2;
+        level_name[Level1] = "Base";
+        level_name[Level2] = "Caps";
+    };
+    type "TWO_LEVEL" {
+        modifiers = Shift;
+        map[Shift] = Level2;
+        level_name[Level1] = "Base";
+        level_name[Level2] = "Shift";
+    };
+};
+xkb_compatibility "(unnamed)" {
+    interpret Any+AnyOf(all) { action = SetMods(modifiers=modMapMods,clearLocks); };
+};
+xkb_symbols "(unnamed)" {
+    key <ESC>  { [ Escape ] };
+    key <AE01> { [ 1, exclam ] };
+    key <AE02> { [ 2, at ] };
+    key <AE03> { [ 3, numbersign ] };
+    key <AE04> { [ 4, dollar ] };
+    key <AE05> { [ 5, percent ] };
+    key <AE06> { [ 6, asciicircum ] };
+    key <AE07> { [ 7, ampersand ] };
+    key <AE08> { [ 8, asterisk ] };
+    key <AE09> { [ 9, parenleft ] };
+    key <AE10> { [ 0, parenright ] };
+    key <AE11> { [ minus, underscore ] };
+    key <AE12> { [ equal, plus ] };
+    key <BKSP> { [ BackSpace ] };
+    key <TAB>  { [ Tab, ISO_Left_Tab ] };
+    key <AD01> { [ q, Q ] }; key <AD02> { [ w, W ] }; key <AD03> { [ e, E ] };
+    key <AD04> { [ r, R ] }; key <AD05> { [ t, T ] }; key <AD06> { [ y, Y ] };
+    key <AD07> { [ u, U ] }; key <AD08> { [ i, I ] }; key <AD09> { [ o, O ] };
+    key <AD10> { [ p, P ] }; key <AD11> { [ bracketleft, braceleft ] };
+    key <AD12> { [ bracketright, braceright ] }; key <RTRN> { [ Return ] };
+    key <LCTL> { [ Control_L ] };
+    key <AC01> { [ a, A ] }; key <AC02> { [ s, S ] }; key <AC03> { [ d, D ] };
+    key <AC04> { [ f, F ] }; key <AC05> { [ g, G ] }; key <AC06> { [ h, H ] };
+    key <AC07> { [ j, J ] }; key <AC08> { [ k, K ] }; key <AC09> { [ l, L ] };
+    key <AC10> { [ semicolon, colon ] }; key <AC11> { [ apostrophe, quotedbl ] };
+    key <TLDE> { [ grave, asciitilde ] }; key <LFSH> { [ Shift_L ] };
+    key <BKSL> { [ backslash, bar ] };
+    key <AB01> { [ z, Z ] }; key <AB02> { [ x, X ] }; key <AB03> { [ c, C ] };
+    key <AB04> { [ v, V ] }; key <AB05> { [ b, B ] }; key <AB06> { [ n, N ] };
+    key <AB07> { [ m, M ] }; key <AB08> { [ comma, less ] };
+    key <AB09> { [ period, greater ] }; key <AB10> { [ slash, question ] };
+    key <RTSH> { [ Shift_R ] }; key <LALT> { [ Alt_L ] };
+    key <SPCE> { [ space ] }; key <CAPS> { [ Caps_Lock ] };
+    key <FK01> { [ F1 ] }; key <FK02> { [ F2 ] }; key <FK03> { [ F3 ] };
+    key <FK04> { [ F4 ] }; key <FK05> { [ F5 ] }; key <FK06> { [ F6 ] };
+    key <FK07> { [ F7 ] }; key <FK08> { [ F8 ] }; key <FK09> { [ F9 ] };
+    key <FK10> { [ F10 ] }; key <FK11> { [ F11 ] }; key <FK12> { [ F12 ] };
+    key <RCTL> { [ Control_R ] }; key <RALT> { [ Alt_R ] };
+    key <HOME> { [ Home ] }; key <UP>   { [ Up ] }; key <PGUP> { [ Prior ] };
+    key <LEFT> { [ Left ] }; key <RGHT> { [ Right ] }; key <END> { [ End ] };
+    key <DOWN> { [ Down ] }; key <PGDN> { [ Next ] };
+    key <INS>  { [ Insert ] }; key <DELE> { [ Delete ] };
+    key <LWIN> { [ Super_L ] }; key <RWIN> { [ Super_R ] };
+    modifier_map Shift   { <LFSH>, <RTSH> };
+    modifier_map Lock    { <CAPS> };
+    modifier_map Control { <LCTL>, <RCTL> };
+    modifier_map Mod1    { <LALT>, <RALT> };
+    modifier_map Mod4    { <LWIN>, <RWIN> };
+};
+};
+"#;
+
+#[repr(C)]
+struct SockAddrVm {
+    svm_family: libc::sa_family_t,
+    svm_reserved1: u16,
+    svm_port: u32,
+    svm_cid: u32,
+    svm_flags: u8,
+    svm_zero: [u8; 3],
+}
+
+/// Where the in-guest Wayland bridge connects to reach the Haiku host `hsl-gui` renderer.
+#[derive(Clone, Debug)]
+pub enum GuiHostEndpoint {
+    /// VirtIO-Vsock `(VMADDR_CID_HOST = 2, port)`.
+    Vsock { port: u32 },
+    /// Unix domain socket (used in host unit tests).
+    Unix(PathBuf),
+}
+
+enum HostStream {
+    Unix(UnixStream),
+    Fd(OwnedFd),
+}
+
+impl HostStream {
+    fn try_clone(&self) -> io::Result<Self> {
+        match self {
+            Self::Unix(s) => Ok(Self::Unix(s.try_clone()?)),
+            Self::Fd(fd) => {
+                let dup = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+                if dup < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(Self::Fd(unsafe { OwnedFd::from_raw_fd(dup) }))
+            }
+        }
+    }
+}
+
+impl Read for HostStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Unix(s) => s.read(buf),
+            Self::Fd(fd) => loop {
+                let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+                if n >= 0 {
+                    return Ok(n as usize);
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() != ErrorKind::Interrupted {
+                    return Err(err);
+                }
+            },
+        }
+    }
+}
+
+impl Write for HostStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Unix(s) => s.write(buf),
+            Self::Fd(fd) => loop {
+                let n = unsafe { libc::write(fd.as_raw_fd(), buf.as_ptr().cast(), buf.len()) };
+                if n >= 0 {
+                    return Ok(n as usize);
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() != ErrorKind::Interrupted {
+                    return Err(err);
+                }
+            },
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Unix(s) => s.flush(),
+            Self::Fd(_) => Ok(()),
+        }
+    }
+}
+
+fn connect_host_stream(endpoint: &GuiHostEndpoint) -> io::Result<HostStream> {
+    match endpoint {
+        GuiHostEndpoint::Unix(path) => Ok(HostStream::Unix(UnixStream::connect(path)?)),
+        GuiHostEndpoint::Vsock { port } => {
+            let raw_fd =
+                unsafe { libc::socket(AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+            if raw_fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+            let addr = SockAddrVm {
+                svm_family: AF_VSOCK as libc::sa_family_t,
+                svm_reserved1: 0,
+                svm_port: *port,
+                svm_cid: VMADDR_CID_HOST,
+                svm_flags: 0,
+                svm_zero: [0; 3],
+            };
+            let rc = unsafe {
+                libc::connect(
+                    fd.as_raw_fd(),
+                    (&raw const addr).cast::<libc::sockaddr>(),
+                    std::mem::size_of::<SockAddrVm>() as libc::socklen_t,
+                )
+            };
+            if rc < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(HostStream::Fd(fd))
+        }
+    }
+}
+
+/// Pipe-backed wakeup queue delivering `GuiHostMsg` events into a Wayland client thread.
+struct ClientEventQueue {
+    queue: Mutex<VecDeque<GuiHostMsg>>,
+    wake_rx: OwnedFd,
+    wake_tx: OwnedFd,
+}
+
+impl ClientEventQueue {
+    fn new() -> io::Result<Self> {
+        let mut fds = [0 as RawFd; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            queue: Mutex::new(VecDeque::new()),
+            wake_rx: unsafe { OwnedFd::from_raw_fd(fds[0]) },
+            wake_tx: unsafe { OwnedFd::from_raw_fd(fds[1]) },
+        })
+    }
+
+    fn rx_fd(&self) -> RawFd {
+        self.wake_rx.as_raw_fd()
+    }
+
+    fn push(&self, msg: GuiHostMsg) {
+        if let Ok(mut q) = self.queue.lock() {
+            q.push_back(msg);
+        }
+        let b = [1u8];
+        let _ = unsafe { libc::write(self.wake_tx.as_raw_fd(), b.as_ptr().cast(), 1) };
+    }
+
+    fn drain(&self) -> Vec<GuiHostMsg> {
+        let mut drain_buf = [0u8; 64];
+        loop {
+            let n = unsafe {
+                libc::read(
+                    self.wake_rx.as_raw_fd(),
+                    drain_buf.as_mut_ptr().cast(),
+                    drain_buf.len(),
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+        }
+        self.queue
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default()
+    }
+}
+
+/// Shared link between all Wayland clients and the single Haiku host GUI renderer connection.
+struct SharedHostBridge {
+    endpoint: GuiHostEndpoint,
+    writer: Mutex<Option<HostStream>>,
+    screen_size: Mutex<(u32, u32)>,
+    next_window_id: AtomicU32,
+    window_routes: Mutex<HashMap<u32, Arc<ClientEventQueue>>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl SharedHostBridge {
+    fn new(endpoint: GuiHostEndpoint, stop: Arc<AtomicBool>) -> Arc<Self> {
+        Arc::new(Self {
+            endpoint,
+            writer: Mutex::new(None),
+            screen_size: Mutex::new((1920, 1080)),
+            next_window_id: AtomicU32::new(1),
+            window_routes: Mutex::new(HashMap::new()),
+            stop,
+        })
+    }
+
+    fn alloc_window_id(&self) -> u32 {
+        self.next_window_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn register_window(&self, window_id: u32, queue: Arc<ClientEventQueue>) {
+        if let Ok(mut routes) = self.window_routes.lock() {
+            routes.insert(window_id, queue);
+        }
+    }
+
+    fn unregister_window(&self, window_id: u32) {
+        if let Ok(mut routes) = self.window_routes.lock() {
+            routes.remove(&window_id);
+        }
+    }
+
+    fn screen_size(&self) -> (u32, u32) {
+        self.screen_size.lock().map(|s| *s).unwrap_or((1920, 1080))
+    }
+
+    /// Lazily establish the host GUI connection (with `Hello` / `HelloAck` handshake)
+    /// and spawn the host-event reader thread if not already connected.
+    fn ensure_connected(self: &Arc<Self>) -> io::Result<()> {
+        let mut guard = self
+            .writer
+            .lock()
+            .map_err(|_| io::Error::other("poisoned host writer lock"))?;
+        if guard.is_some() {
+            return Ok(());
+        }
+
+        let mut stream = connect_host_stream(&self.endpoint)?;
+        write_gui_guest_msg(
+            &mut stream,
+            &GuiGuestMsg::Hello {
+                version: GUI_PROTOCOL_VERSION,
+            },
+        )?;
+        match read_gui_host_msg(&mut stream)? {
+            GuiHostMsg::HelloAck {
+                version,
+                ok,
+                screen_width,
+                screen_height,
+            } if version == GUI_PROTOCOL_VERSION && ok => {
+                if let Ok(mut sz) = self.screen_size.lock()
+                    && screen_width > 0
+                    && screen_height > 0
+                {
+                    *sz = (
+                        screen_width.min(MAX_GUI_DIM),
+                        screen_height.min(MAX_GUI_DIM),
+                    );
+                }
+            }
+            other => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("unexpected GUI HelloAck: {other:?}"),
+                ));
+            }
+        }
+
+        let reader_stream = stream.try_clone()?;
+        *guard = Some(stream);
+        drop(guard);
+
+        let bridge = Arc::clone(self);
+        thread::Builder::new()
+            .name("hsl-gui-rx".into())
+            .spawn(move || bridge.host_reader_loop(reader_stream))
+            .map_err(io::Error::other)?;
+        Ok(())
+    }
+
+    fn host_reader_loop(&self, mut reader: HostStream) {
+        while !self.stop.load(Ordering::SeqCst) {
+            match read_gui_host_msg(&mut reader) {
+                Ok(msg) => {
+                    let target_id = match &msg {
+                        GuiHostMsg::WindowConfigure { window_id, .. }
+                        | GuiHostMsg::WindowClose { window_id }
+                        | GuiHostMsg::PointerEnter { window_id, .. }
+                        | GuiHostMsg::PointerLeave { window_id }
+                        | GuiHostMsg::PointerMotion { window_id, .. }
+                        | GuiHostMsg::PointerButton { window_id, .. }
+                        | GuiHostMsg::PointerWheel { window_id, .. }
+                        | GuiHostMsg::KeyEvent { window_id, .. } => Some(*window_id),
+                        GuiHostMsg::HelloAck { .. } | GuiHostMsg::ClipboardUpdate { .. } => None,
+                    };
+                    if let Some(wid) = target_id {
+                        let sink = self
+                            .window_routes
+                            .lock()
+                            .ok()
+                            .and_then(|r| r.get(&wid).cloned());
+                        if let Some(q) = sink {
+                            q.push(msg);
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        // Drop broken writer so subsequent windows can reconnect cleanly if host restarts.
+        if let Ok(mut w) = self.writer.lock() {
+            *w = None;
+        }
+    }
+
+    fn send(self: &Arc<Self>, msg: &GuiGuestMsg) -> io::Result<()> {
+        self.ensure_connected()?;
+        let mut guard = self
+            .writer
+            .lock()
+            .map_err(|_| io::Error::other("poisoned host writer lock"))?;
+        let Some(stream) = guard.as_mut() else {
+            return Err(io::Error::new(
+                ErrorKind::NotConnected,
+                "GUI host disconnected",
+            ));
+        };
+        let res = write_gui_guest_msg(stream, msg);
+        if res.is_err() {
+            *guard = None;
+        }
+        res
+    }
+}
+
+/// RAII wrapper around a Wayland client's `mmap`'d SHM pool.
+struct ShmPool {
+    fd: OwnedFd,
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl ShmPool {
+    fn new(fd: OwnedFd, size: usize) -> io::Result<Self> {
+        if size == 0 || size > MAX_SHM_POOL_SIZE {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "invalid wl_shm_pool size",
+            ));
+        }
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            fd,
+            ptr: ptr.cast::<u8>(),
+            len: size,
+        })
+    }
+
+    fn resize(&mut self, new_size: usize) -> io::Result<()> {
+        if new_size < self.len || new_size > MAX_SHM_POOL_SIZE {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "invalid wl_shm_pool resize",
+            ));
+        }
+        let new_ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                new_size,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                self.fd.as_raw_fd(),
+                0,
+            )
+        };
+        if new_ptr == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        unsafe {
+            libc::munmap(self.ptr.cast(), self.len);
+        }
+        self.ptr = new_ptr.cast::<u8>();
+        self.len = new_size;
+        Ok(())
+    }
+
+    fn slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl Drop for ShmPool {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                libc::munmap(self.ptr.cast(), self.len);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BufferInfo {
+    pool_id: u32,
+    offset: usize,
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: u32,
+}
+
+#[derive(Default)]
+struct SurfaceState {
+    pending_buffer: Option<Option<u32>>,
+    attached_buffer: Option<u32>,
+    pending_damage: Vec<(i32, i32, i32, i32)>,
+    pending_frame_cbs: Vec<u32>,
+    xdg_surface_id: Option<u32>,
+}
+
+struct XdgSurfaceState {
+    surface_id: u32,
+    toplevel_id: Option<u32>,
+    initial_configure_sent: bool,
+}
+
+struct XdgToplevelState {
+    xdg_surface_id: u32,
+    surface_id: u32,
+    window_id: u32,
+    created_on_host: bool,
+    title: String,
+    app_id: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ObjKind {
+    Display,
+    Registry,
+    Compositor,
+    Shm,
+    ShmPool,
+    Buffer,
+    Surface,
+    Region,
+    XdgWmBase,
+    XdgSurface,
+    XdgToplevel,
+    XdgPositioner,
+    XdgPopup,
+    XdgDecorationMgr,
+    XdgToplevelDecoration,
+    Seat,
+    Pointer,
+    Keyboard,
+    Output,
+    Subcompositor,
+    Subsurface,
+    DataDeviceMgr,
+    DataSource,
+    DataDevice,
+}
+
+/// Wayland wire-format message encoder/decoder helpers.
+struct WlMsgWriter {
+    buf: Vec<u8>,
+}
+
+impl WlMsgWriter {
+    fn new(object_id: u32, opcode: u16) -> Self {
+        let mut buf = Vec::with_capacity(32);
+        buf.extend_from_slice(&object_id.to_le_bytes());
+        buf.extend_from_slice(&u32::from(opcode).to_le_bytes());
+        Self { buf }
+    }
+
+    fn u32(&mut self, v: u32) -> &mut Self {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+
+    fn i32(&mut self, v: i32) -> &mut Self {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+
+    fn fixed(&mut self, v: f32) -> &mut Self {
+        let f = (v * 256.0).round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
+        self.i32(f)
+    }
+
+    fn string(&mut self, s: &str) -> &mut Self {
+        let bytes = s.as_bytes();
+        let len_with_nul = (bytes.len() + 1) as u32;
+        self.u32(len_with_nul);
+        self.buf.extend_from_slice(bytes);
+        self.buf.push(0);
+        while !self.buf.len().is_multiple_of(4) {
+            self.buf.push(0);
+        }
+        self
+    }
+
+    fn array(&mut self, data: &[u8]) -> &mut Self {
+        self.u32(data.len() as u32);
+        self.buf.extend_from_slice(data);
+        while !self.buf.len().is_multiple_of(4) {
+            self.buf.push(0);
+        }
+        self
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        let size = (self.buf.len() as u32) << 16;
+        let opcode =
+            u32::from_le_bytes([self.buf[4], self.buf[5], self.buf[6], self.buf[7]]) & 0xFFFF;
+        self.buf[4..8].copy_from_slice(&(size | opcode).to_le_bytes());
+        self.buf
+    }
+}
+
+struct WlArgReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> WlArgReader<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn u32(&mut self) -> io::Result<u32> {
+        if self.pos + 4 > self.buf.len() {
+            return Err(io::Error::new(ErrorKind::InvalidData, "truncated wl u32"));
+        }
+        let v = u32::from_le_bytes([
+            self.buf[self.pos],
+            self.buf[self.pos + 1],
+            self.buf[self.pos + 2],
+            self.buf[self.pos + 3],
+        ]);
+        self.pos += 4;
+        Ok(v)
+    }
+
+    fn i32(&mut self) -> io::Result<i32> {
+        Ok(self.u32()? as i32)
+    }
+
+    fn string(&mut self) -> io::Result<String> {
+        let len = self.u32()? as usize;
+        if len == 0 {
+            return Ok(String::new());
+        }
+        let padded = (len + 3) & !3;
+        if self.pos + padded > self.buf.len() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "truncated wl string",
+            ));
+        }
+        let raw = &self.buf[self.pos..self.pos + len];
+        self.pos += padded;
+        let trimmed = raw.strip_suffix(&[0]).unwrap_or(raw);
+        Ok(String::from_utf8_lossy(trimmed).into_owned())
+    }
+}
+
+fn send_with_opt_fd(sock_fd: RawFd, data: &[u8], fd: Option<RawFd>) -> io::Result<()> {
+    if fd.is_none() {
+        let mut written = 0;
+        while written < data.len() {
+            let n = unsafe {
+                libc::send(
+                    sock_fd,
+                    data[written..].as_ptr().cast(),
+                    data.len() - written,
+                    libc::MSG_NOSIGNAL,
+                )
+            };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if n == 0 {
+                return Err(io::Error::new(
+                    ErrorKind::WriteZero,
+                    "wayland client closed",
+                ));
+            }
+            written += n as usize;
+        }
+        return Ok(());
+    }
+
+    let raw_fd = fd.unwrap();
+    let mut iov = libc::iovec {
+        iov_base: data.as_ptr().cast_mut().cast(),
+        iov_len: data.len(),
+    };
+    let mut cmsg_buf = [0u8; 64];
+    let cmsg_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) as usize };
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &raw mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+    msg.msg_controllen = cmsg_space as _;
+
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
+        std::ptr::copy_nonoverlapping(
+            (&raw const raw_fd).cast::<u8>(),
+            libc::CMSG_DATA(cmsg),
+            std::mem::size_of::<RawFd>(),
+        );
+    }
+
+    loop {
+        let n = unsafe { libc::sendmsg(sock_fd, &raw const msg, libc::MSG_NOSIGNAL) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        let sent = n as usize;
+        if sent < data.len() {
+            return send_with_opt_fd(sock_fd, &data[sent..], None);
+        }
+        return Ok(());
+    }
+}
+
+fn recv_with_fds(
+    sock_fd: RawFd,
+    buf: &mut [u8],
+    fds_out: &mut VecDeque<OwnedFd>,
+) -> io::Result<usize> {
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast(),
+        iov_len: buf.len(),
+    };
+    let mut cmsg_buf = [0u8; 256];
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &raw mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+    msg.msg_controllen = cmsg_buf.len() as _;
+
+    let n = loop {
+        let r = unsafe { libc::recvmsg(sock_fd, &raw mut msg, libc::MSG_CMSG_CLOEXEC) };
+        if r < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        break r as usize;
+    };
+
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                let data_ptr = libc::CMSG_DATA(cmsg);
+                let data_len =
+                    ((*cmsg).cmsg_len as usize).saturating_sub(libc::CMSG_LEN(0) as usize);
+                let count = data_len / std::mem::size_of::<RawFd>();
+                for i in 0..count {
+                    let mut raw_fd: RawFd = 0;
+                    std::ptr::copy_nonoverlapping(
+                        data_ptr.add(i * std::mem::size_of::<RawFd>()),
+                        (&raw mut raw_fd).cast::<u8>(),
+                        std::mem::size_of::<RawFd>(),
+                    );
+                    let owned = OwnedFd::from_raw_fd(raw_fd);
+                    if fds_out.len() < MAX_PENDING_FDS {
+                        fds_out.push_back(owned);
+                    }
+                }
+            }
+            cmsg = libc::CMSG_NXTHDR(&raw const msg, cmsg);
+        }
+    }
+
+    Ok(n)
+}
+
+fn create_keymap_memfd() -> io::Result<(OwnedFd, u32)> {
+    let bytes = MINIMAL_XKB_KEYMAP.as_bytes();
+    let total_len = bytes.len() + 1; // NUL-terminated per Wayland XKB spec
+    let mut raw_fd = unsafe {
+        libc::syscall(
+            libc::SYS_memfd_create,
+            c"hsl-keymap".as_ptr(),
+            libc::MFD_CLOEXEC | MFD_NOEXEC_SEAL,
+        ) as RawFd
+    };
+    if raw_fd < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
+        raw_fd = unsafe {
+            libc::syscall(
+                libc::SYS_memfd_create,
+                c"hsl-keymap".as_ptr(),
+                libc::MFD_CLOEXEC,
+            ) as RawFd
+        };
+    }
+    if raw_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let mut with_nul = Vec::with_capacity(total_len);
+    with_nul.extend_from_slice(bytes);
+    with_nul.push(0);
+    let mut written = 0;
+    while written < with_nul.len() {
+        let n = unsafe {
+            libc::write(
+                fd.as_raw_fd(),
+                with_nul[written..].as_ptr().cast(),
+                with_nul.len() - written,
+            )
+        };
+        if n <= 0 {
+            return Err(io::Error::last_os_error());
+        }
+        written += n as usize;
+    }
+    let _ = unsafe { libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_SET) };
+    Ok((fd, total_len as u32))
+}
+
+/// Per-client Wayland protocol state machine.
+struct WaylandClient {
+    stream: UnixStream,
+    bridge: Arc<SharedHostBridge>,
+    host_events: Arc<ClientEventQueue>,
+    start_time: Instant,
+    serial: u32,
+    objects: HashMap<u32, ObjKind>,
+    pools: HashMap<u32, ShmPool>,
+    buffers: HashMap<u32, BufferInfo>,
+    surfaces: HashMap<u32, SurfaceState>,
+    xdg_surfaces: HashMap<u32, XdgSurfaceState>,
+    toplevels: HashMap<u32, XdgToplevelState>,
+    window_to_toplevel: HashMap<u32, u32>,
+    pointers: Vec<u32>,
+    keyboards: Vec<u32>,
+    focused_kb_surface: Option<u32>,
+    focused_ptr_surface: Option<u32>,
+}
+
+impl WaylandClient {
+    fn new(stream: UnixStream, bridge: Arc<SharedHostBridge>) -> io::Result<Self> {
+        let mut objects = HashMap::new();
+        objects.insert(1, ObjKind::Display);
+        Ok(Self {
+            stream,
+            bridge,
+            host_events: Arc::new(ClientEventQueue::new()?),
+            start_time: Instant::now(),
+            serial: 1,
+            objects,
+            pools: HashMap::new(),
+            buffers: HashMap::new(),
+            surfaces: HashMap::new(),
+            xdg_surfaces: HashMap::new(),
+            toplevels: HashMap::new(),
+            window_to_toplevel: HashMap::new(),
+            pointers: Vec::new(),
+            keyboards: Vec::new(),
+            focused_kb_surface: None,
+            focused_ptr_surface: None,
+        })
+    }
+
+    fn next_serial(&mut self) -> u32 {
+        let s = self.serial;
+        self.serial = self.serial.wrapping_add(1).max(1);
+        s
+    }
+
+    fn timestamp_ms(&self) -> u32 {
+        self.start_time.elapsed().as_millis() as u32
+    }
+
+    fn send_wl(&self, msg: Vec<u8>) -> io::Result<()> {
+        send_with_opt_fd(self.stream.as_raw_fd(), &msg, None)
+    }
+
+    fn send_wl_with_fd(&self, msg: Vec<u8>, fd: RawFd) -> io::Result<()> {
+        send_with_opt_fd(self.stream.as_raw_fd(), &msg, Some(fd))
+    }
+
+    fn send_delete_id(&self, id: u32) -> io::Result<()> {
+        let mut w = WlMsgWriter::new(1, 1); // wl_display.delete_id
+        w.u32(id);
+        self.send_wl(w.finish())
+    }
+
+    fn insert_obj(&mut self, id: u32, kind: ObjKind) -> io::Result<()> {
+        if self.objects.len() >= MAX_WL_OBJECTS {
+            return Err(io::Error::other("wayland object table limit reached"));
+        }
+        self.objects.insert(id, kind);
+        Ok(())
+    }
+
+    fn run(mut self, stop: Arc<AtomicBool>) {
+        let mut rx_buf = Vec::with_capacity(8192);
+        let mut tmp = [0u8; 4096];
+        let mut fds: VecDeque<OwnedFd> = VecDeque::new();
+
+        while !stop.load(Ordering::SeqCst) {
+            let mut pfds = [
+                libc::pollfd {
+                    fd: self.stream.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: self.host_events.rx_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 100) };
+            if rc < 0 {
+                if io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if rc == 0 {
+                continue;
+            }
+
+            if (pfds[1].revents & libc::POLLIN) != 0 {
+                for ev in self.host_events.drain() {
+                    if self.handle_host_event(ev).is_err() {
+                        self.cleanup_windows();
+                        return;
+                    }
+                }
+            }
+
+            if (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                match recv_with_fds(self.stream.as_raw_fd(), &mut tmp, &mut fds) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        rx_buf.extend_from_slice(&tmp[..n]);
+                        if self.drain_wl_messages(&mut rx_buf, &mut fds).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                    Err(_) => break,
+                }
+            }
+        }
+
+        self.cleanup_windows();
+    }
+
+    fn cleanup_windows(&mut self) {
+        let wids: Vec<u32> = self.window_to_toplevel.keys().copied().collect();
+        for wid in wids {
+            self.bridge.unregister_window(wid);
+            let _ = self
+                .bridge
+                .send(&GuiGuestMsg::WindowDestroy { window_id: wid });
+        }
+        self.window_to_toplevel.clear();
+        self.toplevels.clear();
+    }
+
+    fn drain_wl_messages(
+        &mut self,
+        rx_buf: &mut Vec<u8>,
+        fds: &mut VecDeque<OwnedFd>,
+    ) -> io::Result<()> {
+        let mut consumed = 0;
+        while rx_buf.len() - consumed >= 8 {
+            let hdr = &rx_buf[consumed..consumed + 8];
+            let obj_id = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+            let size_op = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+            let opcode = (size_op & 0xFFFF) as u16;
+            let size = (size_op >> 16) as usize;
+            if !(8..=MAX_WL_MSG_SIZE).contains(&size) || !size.is_multiple_of(4) {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("invalid wayland message size {size}"),
+                ));
+            }
+            if rx_buf.len() - consumed < size {
+                break;
+            }
+            let payload = rx_buf[consumed + 8..consumed + size].to_vec();
+            consumed += size;
+            self.dispatch_wl(obj_id, opcode, &payload, fds)?;
+        }
+        if consumed > 0 {
+            rx_buf.drain(..consumed);
+        }
+        Ok(())
+    }
+
+    fn dispatch_wl(
+        &mut self,
+        obj_id: u32,
+        opcode: u16,
+        payload: &[u8],
+        fds: &mut VecDeque<OwnedFd>,
+    ) -> io::Result<()> {
+        let Some(&kind) = self.objects.get(&obj_id) else {
+            return Ok(());
+        };
+        let mut r = WlArgReader::new(payload);
+
+        match (kind, opcode) {
+            // wl_display
+            (ObjKind::Display, 0) => {
+                // sync(callback: new_id)
+                let cb_id = r.u32()?;
+                let serial = self.next_serial();
+                let mut done = WlMsgWriter::new(cb_id, 0);
+                done.u32(serial);
+                self.send_wl(done.finish())?;
+                self.send_delete_id(cb_id)?;
+            }
+            (ObjKind::Display, 1) => {
+                // get_registry(registry: new_id)
+                let reg_id = r.u32()?;
+                self.insert_obj(reg_id, ObjKind::Registry)?;
+                let globals = [
+                    (GLOBAL_COMPOSITOR, "wl_compositor", 4u32),
+                    (GLOBAL_SHM, "wl_shm", 1),
+                    (GLOBAL_XDG_WM_BASE, "xdg_wm_base", 2),
+                    (GLOBAL_SEAT, "wl_seat", 5),
+                    (GLOBAL_OUTPUT, "wl_output", 2),
+                    (GLOBAL_SUBCOMPOSITOR, "wl_subcompositor", 1),
+                    (GLOBAL_DATA_DEVICE_MGR, "wl_data_device_manager", 3),
+                    (GLOBAL_XDG_DECORATION_MGR, "zxdg_decoration_manager_v1", 1),
+                ];
+                for (name, iface, ver) in globals {
+                    let mut g = WlMsgWriter::new(reg_id, 0);
+                    g.u32(name).string(iface).u32(ver);
+                    self.send_wl(g.finish())?;
+                }
+            }
+
+            // wl_registry.bind
+            (ObjKind::Registry, 0) => {
+                let name = r.u32()?;
+                let _iface = r.string()?;
+                let _version = r.u32()?;
+                let new_id = r.u32()?;
+                match name {
+                    GLOBAL_COMPOSITOR => self.insert_obj(new_id, ObjKind::Compositor)?,
+                    GLOBAL_SHM => {
+                        self.insert_obj(new_id, ObjKind::Shm)?;
+                        for fmt in [WL_SHM_FORMAT_ARGB8888, WL_SHM_FORMAT_XRGB8888] {
+                            let mut w = WlMsgWriter::new(new_id, 0);
+                            w.u32(fmt);
+                            self.send_wl(w.finish())?;
+                        }
+                    }
+                    GLOBAL_XDG_WM_BASE => self.insert_obj(new_id, ObjKind::XdgWmBase)?,
+                    GLOBAL_SEAT => {
+                        self.insert_obj(new_id, ObjKind::Seat)?;
+                        let mut cap = WlMsgWriter::new(new_id, 0);
+                        cap.u32(WL_SEAT_CAPABILITY_POINTER | WL_SEAT_CAPABILITY_KEYBOARD);
+                        self.send_wl(cap.finish())?;
+                        let mut nm = WlMsgWriter::new(new_id, 1);
+                        nm.string("haiku");
+                        self.send_wl(nm.finish())?;
+                    }
+                    GLOBAL_OUTPUT => {
+                        self.insert_obj(new_id, ObjKind::Output)?;
+                        let (sw, sh) = self.bridge.screen_size();
+                        let mut geo = WlMsgWriter::new(new_id, 0);
+                        geo.i32(0)
+                            .i32(0)
+                            .i32(340)
+                            .i32(190)
+                            .i32(0)
+                            .string("Haiku")
+                            .string("HSL Display")
+                            .i32(0);
+                        self.send_wl(geo.finish())?;
+                        let mut mode = WlMsgWriter::new(new_id, 1);
+                        mode.u32(3).i32(sw as i32).i32(sh as i32).i32(60_000);
+                        self.send_wl(mode.finish())?;
+                        let mut scale = WlMsgWriter::new(new_id, 3);
+                        scale.i32(1);
+                        self.send_wl(scale.finish())?;
+                        let done = WlMsgWriter::new(new_id, 2);
+                        self.send_wl(done.finish())?;
+                    }
+                    GLOBAL_SUBCOMPOSITOR => self.insert_obj(new_id, ObjKind::Subcompositor)?,
+                    GLOBAL_DATA_DEVICE_MGR => self.insert_obj(new_id, ObjKind::DataDeviceMgr)?,
+                    GLOBAL_XDG_DECORATION_MGR => {
+                        self.insert_obj(new_id, ObjKind::XdgDecorationMgr)?;
+                    }
+                    _ => {}
+                }
+            }
+
+            // wl_compositor
+            (ObjKind::Compositor, 0) => {
+                let surf_id = r.u32()?;
+                self.insert_obj(surf_id, ObjKind::Surface)?;
+                self.surfaces.insert(surf_id, SurfaceState::default());
+            }
+            (ObjKind::Compositor, 1) => {
+                let reg_id = r.u32()?;
+                self.insert_obj(reg_id, ObjKind::Region)?;
+            }
+
+            // wl_region
+            (ObjKind::Region, 0) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+
+            // wl_shm.create_pool
+            (ObjKind::Shm, 0) => {
+                let pool_id = r.u32()?;
+                let size = r.i32()?;
+                let Some(fd) = fds.pop_front() else {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "wl_shm.create_pool missing fd",
+                    ));
+                };
+                if size <= 0 {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        "wl_shm.create_pool non-positive size",
+                    ));
+                }
+                let pool = ShmPool::new(fd, size as usize)?;
+                self.insert_obj(pool_id, ObjKind::ShmPool)?;
+                self.pools.insert(pool_id, pool);
+            }
+
+            // wl_shm_pool
+            (ObjKind::ShmPool, 0) => {
+                // create_buffer(id, offset, width, height, stride, format)
+                let buf_id = r.u32()?;
+                let offset = r.i32()?;
+                let width = r.i32()?;
+                let height = r.i32()?;
+                let stride = r.i32()?;
+                let format = r.u32()?;
+                if offset < 0
+                    || width <= 0
+                    || height <= 0
+                    || stride < width.saturating_mul(4)
+                    || (width as u32) > MAX_GUI_DIM
+                    || (height as u32) > MAX_GUI_DIM
+                {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        "invalid wl_shm_pool.create_buffer dimensions",
+                    ));
+                }
+                if format != WL_SHM_FORMAT_ARGB8888 && format != WL_SHM_FORMAT_XRGB8888 {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        format!("unsupported wl_shm format {format}"),
+                    ));
+                }
+                let Some(pool) = self.pools.get(&obj_id) else {
+                    return Err(io::Error::new(ErrorKind::InvalidData, "unknown shm pool"));
+                };
+                let byte_span =
+                    (stride as usize)
+                        .checked_mul(height as usize)
+                        .ok_or_else(|| {
+                            io::Error::new(ErrorKind::InvalidInput, "buffer size overflow")
+                        })?;
+                let needed = (offset as usize).checked_add(byte_span).ok_or_else(|| {
+                    io::Error::new(ErrorKind::InvalidInput, "buffer size overflow")
+                })?;
+                if needed > pool.len {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        "wl_buffer exceeds wl_shm_pool size",
+                    ));
+                }
+                self.insert_obj(buf_id, ObjKind::Buffer)?;
+                self.buffers.insert(
+                    buf_id,
+                    BufferInfo {
+                        pool_id: obj_id,
+                        offset: offset as usize,
+                        width: width as u32,
+                        height: height as u32,
+                        stride: stride as u32,
+                        format,
+                    },
+                );
+            }
+            (ObjKind::ShmPool, 1) => {
+                // destroy
+                self.pools.remove(&obj_id);
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+            (ObjKind::ShmPool, 2) => {
+                // resize
+                let new_size = r.i32()?;
+                if new_size <= 0 {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        "invalid wl_shm_pool resize",
+                    ));
+                }
+                if let Some(pool) = self.pools.get_mut(&obj_id) {
+                    pool.resize(new_size as usize)?;
+                }
+            }
+
+            // wl_buffer.destroy
+            (ObjKind::Buffer, 0) => {
+                self.buffers.remove(&obj_id);
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+
+            // wl_surface
+            (ObjKind::Surface, 0) => {
+                self.surfaces.remove(&obj_id);
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+            (ObjKind::Surface, 1) => {
+                // attach(buffer, x, y)
+                let buf_id = r.u32()?;
+                if let Some(surf) = self.surfaces.get_mut(&obj_id) {
+                    surf.pending_buffer = Some(if buf_id == 0 { None } else { Some(buf_id) });
+                }
+            }
+            (ObjKind::Surface, 2) | (ObjKind::Surface, 9) => {
+                // damage(x,y,w,h) or damage_buffer(x,y,w,h)
+                let x = r.i32()?;
+                let y = r.i32()?;
+                let w = r.i32()?;
+                let h = r.i32()?;
+                if let Some(surf) = self.surfaces.get_mut(&obj_id) {
+                    surf.pending_damage.push((x, y, w, h));
+                }
+            }
+            (ObjKind::Surface, 3) => {
+                // frame(callback: new_id)
+                let cb_id = r.u32()?;
+                if let Some(surf) = self.surfaces.get_mut(&obj_id) {
+                    surf.pending_frame_cbs.push(cb_id);
+                }
+            }
+            (ObjKind::Surface, 6) => {
+                // commit
+                self.handle_surface_commit(obj_id)?;
+            }
+
+            // xdg_wm_base
+            (ObjKind::XdgWmBase, 0) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+            (ObjKind::XdgWmBase, 1) => {
+                let pos_id = r.u32()?;
+                self.insert_obj(pos_id, ObjKind::XdgPositioner)?;
+            }
+            (ObjKind::XdgWmBase, 2) => {
+                // get_xdg_surface(id, surface)
+                let xdg_id = r.u32()?;
+                let surf_id = r.u32()?;
+                self.insert_obj(xdg_id, ObjKind::XdgSurface)?;
+                self.xdg_surfaces.insert(
+                    xdg_id,
+                    XdgSurfaceState {
+                        surface_id: surf_id,
+                        toplevel_id: None,
+                        initial_configure_sent: false,
+                    },
+                );
+                if let Some(surf) = self.surfaces.get_mut(&surf_id) {
+                    surf.xdg_surface_id = Some(xdg_id);
+                }
+            }
+
+            // xdg_surface
+            (ObjKind::XdgSurface, 0) => {
+                self.xdg_surfaces.remove(&obj_id);
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+            (ObjKind::XdgSurface, 1) => {
+                // get_toplevel(id)
+                let tl_id = r.u32()?;
+                let surf_id = self
+                    .xdg_surfaces
+                    .get(&obj_id)
+                    .map(|x| x.surface_id)
+                    .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "missing xdg_surface"))?;
+                if let Some(xs) = self.xdg_surfaces.get_mut(&obj_id) {
+                    xs.toplevel_id = Some(tl_id);
+                }
+                let wid = self.bridge.alloc_window_id();
+                self.insert_obj(tl_id, ObjKind::XdgToplevel)?;
+                self.toplevels.insert(
+                    tl_id,
+                    XdgToplevelState {
+                        xdg_surface_id: obj_id,
+                        surface_id: surf_id,
+                        window_id: wid,
+                        created_on_host: false,
+                        title: String::from("Linux App"),
+                        app_id: String::new(),
+                    },
+                );
+                self.window_to_toplevel.insert(wid, tl_id);
+                self.bridge
+                    .register_window(wid, Arc::clone(&self.host_events));
+            }
+            (ObjKind::XdgSurface, 2) => {
+                // get_popup(id, parent, positioner)
+                let popup_id = r.u32()?;
+                self.insert_obj(popup_id, ObjKind::XdgPopup)?;
+                let serial = self.next_serial();
+                let mut pc = WlMsgWriter::new(popup_id, 0);
+                pc.i32(0).i32(0).i32(200).i32(150);
+                self.send_wl(pc.finish())?;
+                let mut xc = WlMsgWriter::new(obj_id, 0);
+                xc.u32(serial);
+                self.send_wl(xc.finish())?;
+            }
+
+            // xdg_toplevel
+            (ObjKind::XdgToplevel, 0) => {
+                // destroy
+                if let Some(tl) = self.toplevels.remove(&obj_id) {
+                    self.window_to_toplevel.remove(&tl.window_id);
+                    self.bridge.unregister_window(tl.window_id);
+                    if tl.created_on_host {
+                        let _ = self.bridge.send(&GuiGuestMsg::WindowDestroy {
+                            window_id: tl.window_id,
+                        });
+                    }
+                }
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+            (ObjKind::XdgToplevel, 2) => {
+                // set_title
+                let title = r.string()?;
+                let notify = if let Some(tl) = self.toplevels.get_mut(&obj_id) {
+                    tl.title.clone_from(&title);
+                    if tl.created_on_host {
+                        Some(tl.window_id)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(window_id) = notify {
+                    let _ = self
+                        .bridge
+                        .send(&GuiGuestMsg::WindowTitle { window_id, title });
+                }
+            }
+            (ObjKind::XdgToplevel, 3) => {
+                // set_app_id
+                let app_id = r.string()?;
+                if let Some(tl) = self.toplevels.get_mut(&obj_id) {
+                    tl.app_id = app_id;
+                }
+            }
+
+            // xdg_positioner / xdg_popup destroy
+            (ObjKind::XdgPositioner | ObjKind::XdgPopup, 0) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+
+            // zxdg_decoration_manager_v1
+            (ObjKind::XdgDecorationMgr, 0) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+            (ObjKind::XdgDecorationMgr, 1) => {
+                // get_toplevel_decoration(id, toplevel)
+                let dec_id = r.u32()?;
+                let _tl_id = r.u32()?;
+                self.insert_obj(dec_id, ObjKind::XdgToplevelDecoration)?;
+                let mut cfg = WlMsgWriter::new(dec_id, 0);
+                cfg.u32(ZXDG_DECORATION_MODE_SERVER_SIDE);
+                self.send_wl(cfg.finish())?;
+            }
+            (ObjKind::XdgToplevelDecoration, 0) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+            (ObjKind::XdgToplevelDecoration, 1 | 2) => {
+                // set_mode / unset_mode -> always enforce server-side (Haiku yellow titlebar)
+                let mut cfg = WlMsgWriter::new(obj_id, 0);
+                cfg.u32(ZXDG_DECORATION_MODE_SERVER_SIDE);
+                self.send_wl(cfg.finish())?;
+            }
+
+            // wl_seat
+            (ObjKind::Seat, 0) => {
+                // get_pointer
+                let ptr_id = r.u32()?;
+                self.insert_obj(ptr_id, ObjKind::Pointer)?;
+                self.pointers.push(ptr_id);
+            }
+            (ObjKind::Seat, 1) => {
+                // get_keyboard
+                let kb_id = r.u32()?;
+                self.insert_obj(kb_id, ObjKind::Keyboard)?;
+                self.keyboards.push(kb_id);
+                if let Ok((keymap_fd, keymap_size)) = create_keymap_memfd() {
+                    let mut km = WlMsgWriter::new(kb_id, 0);
+                    km.u32(WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1).u32(keymap_size);
+                    self.send_wl_with_fd(km.finish(), keymap_fd.as_raw_fd())?;
+                }
+                let mut rep = WlMsgWriter::new(kb_id, 5);
+                rep.i32(25).i32(400);
+                self.send_wl(rep.finish())?;
+            }
+            (ObjKind::Seat, 3) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+            (ObjKind::Pointer, 1) => {
+                self.pointers.retain(|&id| id != obj_id);
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+            (ObjKind::Keyboard, 0) => {
+                self.keyboards.retain(|&id| id != obj_id);
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+
+            // wl_subcompositor / wl_data_device_manager minimal stubs
+            (ObjKind::Subcompositor, 0) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+            (ObjKind::Subcompositor, 1) => {
+                let sub_id = r.u32()?;
+                self.insert_obj(sub_id, ObjKind::Subsurface)?;
+            }
+            (ObjKind::Subsurface, 0) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+            (ObjKind::DataDeviceMgr, 0) => {
+                let ds_id = r.u32()?;
+                self.insert_obj(ds_id, ObjKind::DataSource)?;
+            }
+            (ObjKind::DataDeviceMgr, 1) => {
+                let dd_id = r.u32()?;
+                self.insert_obj(dd_id, ObjKind::DataDevice)?;
+            }
+            (ObjKind::DataSource, 1) | (ObjKind::DataDevice, 2) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_surface_commit(&mut self, surf_id: u32) -> io::Result<()> {
+        let (attached_buf, damage_rects, frame_cbs, xdg_surface_id) = {
+            let Some(surf) = self.surfaces.get_mut(&surf_id) else {
+                return Ok(());
+            };
+            if let Some(next_buf) = surf.pending_buffer.take() {
+                surf.attached_buffer = next_buf;
+            }
+            let dmg = std::mem::take(&mut surf.pending_damage);
+            let cbs = std::mem::take(&mut surf.pending_frame_cbs);
+            (surf.attached_buffer, dmg, cbs, surf.xdg_surface_id)
+        };
+
+        // Send initial xdg_toplevel.configure + xdg_surface.configure on first commit.
+        if let Some(xs_id) = xdg_surface_id {
+            let need_init = self
+                .xdg_surfaces
+                .get(&xs_id)
+                .is_some_and(|xs| !xs.initial_configure_sent && xs.toplevel_id.is_some());
+            if need_init {
+                let tl_id = self.xdg_surfaces[&xs_id].toplevel_id.unwrap();
+                if let Some(xs) = self.xdg_surfaces.get_mut(&xs_id) {
+                    xs.initial_configure_sent = true;
+                }
+                let serial = self.next_serial();
+                let mut states = Vec::with_capacity(4);
+                states.extend_from_slice(&XDG_TOPLEVEL_STATE_ACTIVATED.to_le_bytes());
+                let mut tc = WlMsgWriter::new(tl_id, 0);
+                tc.i32(0).i32(0).array(&states);
+                self.send_wl(tc.finish())?;
+                let mut xc = WlMsgWriter::new(xs_id, 0);
+                xc.u32(serial);
+                self.send_wl(xc.finish())?;
+            }
+        }
+
+        // If a buffer is attached on an xdg_toplevel surface, ship the damaged BGRA32 rectangle.
+        if let Some(buf_id) = attached_buf
+            && let Some(buf_info) = self.buffers.get(&buf_id).copied()
+            && let Some(xs_id) = xdg_surface_id
+            && let Some(tl_id) = self.xdg_surfaces.get(&xs_id).and_then(|x| x.toplevel_id)
+        {
+            let create_msg = if let Some(tl) = self.toplevels.get_mut(&tl_id) {
+                if !tl.created_on_host {
+                    tl.created_on_host = true;
+                    Some(GuiGuestMsg::WindowCreate {
+                        window_id: tl.window_id,
+                        width: buf_info.width,
+                        height: buf_info.height,
+                        title: tl.title.clone(),
+                        app_id: tl.app_id.clone(),
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let window_id = self.toplevels.get(&tl_id).map(|t| t.window_id);
+            if let Some(msg) = create_msg {
+                let _ = self.bridge.send(&msg);
+            }
+
+            if let Some(wid) = window_id
+                && let Some(pool) = self.pools.get(&buf_info.pool_id)
+            {
+                let (dx, dy, dw, dh) =
+                    compute_clipped_damage(buf_info.width, buf_info.height, &damage_rects);
+                if dw > 0 && dh > 0 {
+                    let row_bytes = (dw as usize) * 4;
+                    let max_rows_per_strip = (MAX_FRAME_STRIP_BYTES / row_bytes).max(1) as u32;
+                    let src = pool.slice();
+                    let src_stride = buf_info.stride as usize;
+                    let mut y_off = 0u32;
+                    while y_off < dh {
+                        let strip_h = (dh - y_off).min(max_rows_per_strip);
+                        let mut pixels = vec![0u8; row_bytes * (strip_h as usize)];
+                        for row in 0..(strip_h as usize) {
+                            let src_off = buf_info.offset
+                                + ((dy + y_off) as usize + row) * src_stride
+                                + (dx as usize) * 4;
+                            let dst_off = row * row_bytes;
+                            if src_off + row_bytes <= src.len() {
+                                pixels[dst_off..dst_off + row_bytes]
+                                    .copy_from_slice(&src[src_off..src_off + row_bytes]);
+                                if buf_info.format == WL_SHM_FORMAT_XRGB8888 {
+                                    for px in
+                                        pixels[dst_off..dst_off + row_bytes].as_chunks_mut::<4>().0
+                                    {
+                                        px[3] = 0xFF;
+                                    }
+                                }
+                            }
+                        }
+                        let _ = self.bridge.send(&GuiGuestMsg::WindowFrame {
+                            window_id: wid,
+                            buf_width: buf_info.width,
+                            buf_height: buf_info.height,
+                            damage_x: dx,
+                            damage_y: dy + y_off,
+                            damage_w: dw,
+                            damage_h: strip_h,
+                            stride: row_bytes as u32,
+                            pixels,
+                        });
+                        y_off += strip_h;
+                    }
+                }
+            }
+
+            // Release the wl_buffer immediately since pixels were copied into the frame message.
+            let rel = WlMsgWriter::new(buf_id, 0);
+            self.send_wl(rel.finish())?;
+        }
+
+        // Fire any pending wl_surface.frame callbacks so smooth animations continue.
+        let ts = self.timestamp_ms();
+        for cb_id in frame_cbs {
+            let mut done = WlMsgWriter::new(cb_id, 0);
+            done.u32(ts);
+            self.send_wl(done.finish())?;
+            self.send_delete_id(cb_id)?;
+        }
+        Ok(())
+    }
+
+    fn handle_host_event(&mut self, ev: GuiHostMsg) -> io::Result<()> {
+        let ts = self.timestamp_ms();
+        match ev {
+            GuiHostMsg::WindowConfigure {
+                window_id,
+                width,
+                height,
+                active,
+            } => {
+                let Some(&tl_id) = self.window_to_toplevel.get(&window_id) else {
+                    return Ok(());
+                };
+                let Some(tl) = self.toplevels.get(&tl_id) else {
+                    return Ok(());
+                };
+                let xs_id = tl.xdg_surface_id;
+                let surf_id = tl.surface_id;
+
+                let mut states = Vec::new();
+                if active {
+                    states.extend_from_slice(&XDG_TOPLEVEL_STATE_ACTIVATED.to_le_bytes());
+                }
+                let serial = self.next_serial();
+                let mut tc = WlMsgWriter::new(tl_id, 0);
+                tc.i32(width as i32).i32(height as i32).array(&states);
+                self.send_wl(tc.finish())?;
+                let mut xc = WlMsgWriter::new(xs_id, 0);
+                xc.u32(serial);
+                self.send_wl(xc.finish())?;
+
+                // Sync wl_keyboard focus with Haiku window activation.
+                if active && self.focused_kb_surface != Some(surf_id) {
+                    if let Some(prev) = self.focused_kb_surface.take() {
+                        let s = self.next_serial();
+                        for &kb in &self.keyboards.clone() {
+                            let mut lv = WlMsgWriter::new(kb, 2);
+                            lv.u32(s).u32(prev);
+                            self.send_wl(lv.finish())?;
+                        }
+                    }
+                    let s = self.next_serial();
+                    for &kb in &self.keyboards.clone() {
+                        let mut ent = WlMsgWriter::new(kb, 1);
+                        ent.u32(s).u32(surf_id).array(&[]);
+                        self.send_wl(ent.finish())?;
+                    }
+                    self.focused_kb_surface = Some(surf_id);
+                } else if !active && self.focused_kb_surface == Some(surf_id) {
+                    let s = self.next_serial();
+                    for &kb in &self.keyboards.clone() {
+                        let mut lv = WlMsgWriter::new(kb, 2);
+                        lv.u32(s).u32(surf_id);
+                        self.send_wl(lv.finish())?;
+                    }
+                    self.focused_kb_surface = None;
+                }
+            }
+            GuiHostMsg::WindowClose { window_id } => {
+                if let Some(&tl_id) = self.window_to_toplevel.get(&window_id) {
+                    let close = WlMsgWriter::new(tl_id, 1);
+                    self.send_wl(close.finish())?;
+                }
+            }
+            GuiHostMsg::PointerEnter { window_id, x, y } => {
+                let Some(surf_id) = self
+                    .window_to_toplevel
+                    .get(&window_id)
+                    .and_then(|tl| self.toplevels.get(tl))
+                    .map(|t| t.surface_id)
+                else {
+                    return Ok(());
+                };
+                let serial = self.next_serial();
+                for &ptr in &self.pointers.clone() {
+                    let mut ent = WlMsgWriter::new(ptr, 0);
+                    ent.u32(serial).u32(surf_id).fixed(x).fixed(y);
+                    self.send_wl(ent.finish())?;
+                    self.send_wl(WlMsgWriter::new(ptr, 5).finish())?;
+                }
+                self.focused_ptr_surface = Some(surf_id);
+            }
+            GuiHostMsg::PointerLeave { window_id } => {
+                let Some(surf_id) = self
+                    .window_to_toplevel
+                    .get(&window_id)
+                    .and_then(|tl| self.toplevels.get(tl))
+                    .map(|t| t.surface_id)
+                else {
+                    return Ok(());
+                };
+                let serial = self.next_serial();
+                for &ptr in &self.pointers.clone() {
+                    let mut lv = WlMsgWriter::new(ptr, 1);
+                    lv.u32(serial).u32(surf_id);
+                    self.send_wl(lv.finish())?;
+                    self.send_wl(WlMsgWriter::new(ptr, 5).finish())?;
+                }
+                if self.focused_ptr_surface == Some(surf_id) {
+                    self.focused_ptr_surface = None;
+                }
+            }
+            GuiHostMsg::PointerMotion { window_id, x, y } => {
+                if let Some(surf_id) = self
+                    .window_to_toplevel
+                    .get(&window_id)
+                    .and_then(|tl| self.toplevels.get(tl))
+                    .map(|t| t.surface_id)
+                    && self.focused_ptr_surface != Some(surf_id)
+                {
+                    let serial = self.next_serial();
+                    for &ptr in &self.pointers.clone() {
+                        let mut ent = WlMsgWriter::new(ptr, 0);
+                        ent.u32(serial).u32(surf_id).fixed(x).fixed(y);
+                        self.send_wl(ent.finish())?;
+                    }
+                    self.focused_ptr_surface = Some(surf_id);
+                }
+                for &ptr in &self.pointers.clone() {
+                    let mut m = WlMsgWriter::new(ptr, 2);
+                    m.u32(ts).fixed(x).fixed(y);
+                    self.send_wl(m.finish())?;
+                    self.send_wl(WlMsgWriter::new(ptr, 5).finish())?;
+                }
+            }
+            GuiHostMsg::PointerButton {
+                window_id,
+                button,
+                pressed,
+            } => {
+                // Ensure pointer focus is on this window before delivering click.
+                if let Some(surf_id) = self
+                    .window_to_toplevel
+                    .get(&window_id)
+                    .and_then(|tl| self.toplevels.get(tl))
+                    .map(|t| t.surface_id)
+                    && self.focused_ptr_surface != Some(surf_id)
+                {
+                    let serial = self.next_serial();
+                    for &ptr in &self.pointers.clone() {
+                        let mut ent = WlMsgWriter::new(ptr, 0);
+                        ent.u32(serial).u32(surf_id).fixed(0.0).fixed(0.0);
+                        self.send_wl(ent.finish())?;
+                    }
+                    self.focused_ptr_surface = Some(surf_id);
+                }
+                let serial = self.next_serial();
+                for &ptr in &self.pointers.clone() {
+                    let mut b = WlMsgWriter::new(ptr, 3);
+                    b.u32(serial).u32(ts).u32(button).u32(u32::from(pressed));
+                    self.send_wl(b.finish())?;
+                    self.send_wl(WlMsgWriter::new(ptr, 5).finish())?;
+                }
+            }
+            GuiHostMsg::PointerWheel {
+                window_id: _,
+                dx,
+                dy,
+            } => {
+                for &ptr in &self.pointers.clone() {
+                    if dy.abs() > f32::EPSILON {
+                        let mut ax = WlMsgWriter::new(ptr, 4);
+                        ax.u32(ts).u32(0).fixed(dy);
+                        self.send_wl(ax.finish())?;
+                    }
+                    if dx.abs() > f32::EPSILON {
+                        let mut ax = WlMsgWriter::new(ptr, 4);
+                        ax.u32(ts).u32(1).fixed(dx);
+                        self.send_wl(ax.finish())?;
+                    }
+                    self.send_wl(WlMsgWriter::new(ptr, 5).finish())?;
+                }
+            }
+            GuiHostMsg::KeyEvent {
+                window_id,
+                keycode,
+                pressed,
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+            } => {
+                if let Some(surf_id) = self
+                    .window_to_toplevel
+                    .get(&window_id)
+                    .and_then(|tl| self.toplevels.get(tl))
+                    .map(|t| t.surface_id)
+                    && self.focused_kb_surface != Some(surf_id)
+                {
+                    let s = self.next_serial();
+                    for &kb in &self.keyboards.clone() {
+                        let mut ent = WlMsgWriter::new(kb, 1);
+                        ent.u32(s).u32(surf_id).array(&[]);
+                        self.send_wl(ent.finish())?;
+                    }
+                    self.focused_kb_surface = Some(surf_id);
+                }
+                let s_mod = self.next_serial();
+                let s_key = self.next_serial();
+                for &kb in &self.keyboards.clone() {
+                    let mut md = WlMsgWriter::new(kb, 4);
+                    md.u32(s_mod)
+                        .u32(mods_depressed)
+                        .u32(mods_latched)
+                        .u32(mods_locked)
+                        .u32(0);
+                    self.send_wl(md.finish())?;
+                    let mut k = WlMsgWriter::new(kb, 3);
+                    k.u32(s_key).u32(ts).u32(keycode).u32(u32::from(pressed));
+                    self.send_wl(k.finish())?;
+                }
+            }
+            GuiHostMsg::HelloAck { .. } | GuiHostMsg::ClipboardUpdate { .. } => {}
+        }
+        Ok(())
+    }
+}
+
+/// Compute the clipped bounding box of Wayland damage rectangles within `(0, 0, buf_w, buf_h)`.
+/// If no damage rects were supplied, returns the full buffer rectangle.
+fn compute_clipped_damage(
+    buf_w: u32,
+    buf_h: u32,
+    rects: &[(i32, i32, i32, i32)],
+) -> (u32, u32, u32, u32) {
+    if buf_w == 0 || buf_h == 0 {
+        return (0, 0, 0, 0);
+    }
+    if rects.is_empty() {
+        return (0, 0, buf_w, buf_h);
+    }
+    let bw = i64::from(buf_w);
+    let bh = i64::from(buf_h);
+    let mut min_x = bw;
+    let mut min_y = bh;
+    let mut max_x = 0i64;
+    let mut max_y = 0i64;
+    for &(rx, ry, rw, rh) in rects {
+        if rw <= 0 || rh <= 0 {
+            continue;
+        }
+        let x0 = i64::from(rx).clamp(0, bw);
+        let y0 = i64::from(ry).clamp(0, bh);
+        let x1 = (i64::from(rx) + i64::from(rw)).clamp(0, bw);
+        let y1 = (i64::from(ry) + i64::from(rh)).clamp(0, bh);
+        if x1 > x0 && y1 > y0 {
+            min_x = min_x.min(x0);
+            min_y = min_y.min(y0);
+            max_x = max_x.max(x1);
+            max_y = max_y.max(y1);
+        }
+    }
+    if max_x <= min_x || max_y <= min_y {
+        return (0, 0, 0, 0);
+    }
+    (
+        min_x as u32,
+        min_y as u32,
+        (max_x - min_x) as u32,
+        (max_y - min_y) as u32,
+    )
+}
+
+/// Background Wayland compositor server listening on a Unix socket (e.g. `/run/user/0/wayland-0`).
+pub struct WaylandBridge {
+    socket_path: PathBuf,
+    stop: Arc<AtomicBool>,
+    accept_thread: Option<JoinHandle<()>>,
+}
+
+impl WaylandBridge {
+    /// Start the Wayland compositor on `socket_path`, bridging GUI traffic to `host_endpoint`.
+    pub fn start(socket_path: PathBuf, host_endpoint: GuiHostEndpoint) -> io::Result<Self> {
+        if let Some(parent) = socket_path.parent() {
+            fs::create_dir_all(parent)?;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+        if socket_path.exists() {
+            let _ = fs::remove_file(&socket_path);
+        }
+        let listener = UnixListener::bind(&socket_path)?;
+        let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600));
+        listener.set_nonblocking(true)?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let bridge = SharedHostBridge::new(host_endpoint, Arc::clone(&stop));
+        let stop_bg = Arc::clone(&stop);
+
+        let accept_thread = thread::Builder::new()
+            .name("hsl-wayland".into())
+            .spawn(move || {
+                while !stop_bg.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let _ = stream.set_nonblocking(true);
+                            let b = Arc::clone(&bridge);
+                            let s = Arc::clone(&stop_bg);
+                            let _ = thread::Builder::new().name("hsl-wl-client".into()).spawn(
+                                move || {
+                                    if let Ok(client) = WaylandClient::new(stream, b) {
+                                        client.run(s);
+                                    }
+                                },
+                            );
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+            .map_err(io::Error::other)?;
+
+        Ok(Self {
+            socket_path,
+            stop,
+            accept_thread: Some(accept_thread),
+        })
+    }
+
+    #[must_use]
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+}
+
+impl Drop for WaylandBridge {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.accept_thread.take() {
+            let _ = h.join();
+        }
+        let _ = fs::remove_file(&self.socket_path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hsl_proto::gui::{BTN_LEFT, read_gui_guest_msg, write_gui_host_msg};
+
+    fn wl_recv_one(fd: RawFd) -> (u32, u16, Vec<u8>, Vec<OwnedFd>) {
+        let mut hdr = [0u8; 8];
+        let mut fds = VecDeque::new();
+        let mut got = 0;
+        while got < 8 {
+            let n = recv_with_fds(fd, &mut hdr[got..], &mut fds).expect("recv wl hdr");
+            assert!(n > 0, "unexpected EOF");
+            got += n;
+        }
+        let obj_id = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let size_op = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        let opcode = (size_op & 0xFFFF) as u16;
+        let size = (size_op >> 16) as usize;
+        let mut payload = vec![0u8; size - 8];
+        let mut pgot = 0;
+        while pgot < payload.len() {
+            let n = recv_with_fds(fd, &mut payload[pgot..], &mut fds).expect("recv wl body");
+            assert!(n > 0);
+            pgot += n;
+        }
+        (obj_id, opcode, payload, fds.into_iter().collect())
+    }
+
+    #[test]
+    fn test_compute_clipped_damage_clips_and_unions() {
+        assert_eq!(compute_clipped_damage(100, 50, &[]), (0, 0, 100, 50));
+        assert_eq!(
+            compute_clipped_damage(100, 50, &[(-10, 5, 30, 10), (40, 20, 90, 40)]),
+            (0, 5, 100, 45)
+        );
+        assert_eq!(
+            compute_clipped_damage(100, 50, &[(200, 200, 10, 10)]),
+            (0, 0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn test_wayland_bridge_end_to_end_window_frame_and_input_events() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "hsl-wl-test-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let host_sock = tmp_dir.join("host-gui.sock");
+        let wl_sock = tmp_dir.join("wayland-0");
+
+        let host_listener = UnixListener::bind(&host_sock).unwrap();
+        let bridge =
+            WaylandBridge::start(wl_sock.clone(), GuiHostEndpoint::Unix(host_sock.clone()))
+                .expect("start WaylandBridge");
+
+        // Mock Haiku hsl-gui host thread
+        let host_thread = thread::spawn(move || {
+            let (mut conn, _) = host_listener.accept().unwrap();
+            let hello = read_gui_guest_msg(&mut conn).unwrap();
+            assert_eq!(
+                hello,
+                GuiGuestMsg::Hello {
+                    version: GUI_PROTOCOL_VERSION
+                }
+            );
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::HelloAck {
+                    version: GUI_PROTOCOL_VERSION,
+                    ok: true,
+                    screen_width: 1440,
+                    screen_height: 900,
+                },
+            )
+            .unwrap();
+
+            let create = read_gui_guest_msg(&mut conn).unwrap();
+            let wid = match create {
+                GuiGuestMsg::WindowCreate {
+                    window_id,
+                    width,
+                    height,
+                    title,
+                    app_id,
+                } => {
+                    assert_eq!(width, 4);
+                    assert_eq!(height, 4);
+                    assert_eq!(title, "Hello Haiku");
+                    assert_eq!(app_id, "demo.app");
+                    window_id
+                }
+                other => panic!("expected WindowCreate, got {other:?}"),
+            };
+
+            let frame = read_gui_guest_msg(&mut conn).unwrap();
+            match frame {
+                GuiGuestMsg::WindowFrame {
+                    window_id,
+                    buf_width,
+                    buf_height,
+                    damage_x,
+                    damage_y,
+                    damage_w,
+                    damage_h,
+                    stride,
+                    pixels,
+                } => {
+                    assert_eq!(window_id, wid);
+                    assert_eq!((buf_width, buf_height), (4, 4));
+                    assert_eq!((damage_x, damage_y, damage_w, damage_h), (1, 1, 2, 2));
+                    assert_eq!(stride, 8);
+                    // XRGB8888 input had alpha=0x00; bridge must force alpha=0xFF.
+                    assert_eq!(pixels, [0xAA, 0xBB, 0xCC, 0xFF].repeat(4));
+                }
+                other => panic!("expected WindowFrame, got {other:?}"),
+            }
+
+            // Send host resize, click, key press, and close back to the Linux Wayland client.
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::WindowConfigure {
+                    window_id: wid,
+                    width: 640,
+                    height: 480,
+                    active: true,
+                },
+            )
+            .unwrap();
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::PointerButton {
+                    window_id: wid,
+                    button: BTN_LEFT,
+                    pressed: true,
+                },
+            )
+            .unwrap();
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::KeyEvent {
+                    window_id: wid,
+                    keycode: 30,
+                    pressed: true,
+                    mods_depressed: 1,
+                    mods_latched: 0,
+                    mods_locked: 0,
+                },
+            )
+            .unwrap();
+            write_gui_host_msg(&mut conn, &GuiHostMsg::WindowClose { window_id: wid }).unwrap();
+
+            let destroy = read_gui_guest_msg(&mut conn).unwrap();
+            assert_eq!(destroy, GuiGuestMsg::WindowDestroy { window_id: wid });
+        });
+
+        // Synthetic Linux Wayland client connecting to wayland-0
+        let client = UnixStream::connect(&wl_sock).unwrap();
+        let cfd = client.as_raw_fd();
+
+        // 1. wl_display.get_registry(2) + sync(3)
+        let mut w = WlMsgWriter::new(1, 1);
+        w.u32(2);
+        send_with_opt_fd(cfd, &w.finish(), None).unwrap();
+        let mut w = WlMsgWriter::new(1, 0);
+        w.u32(3);
+        send_with_opt_fd(cfd, &w.finish(), None).unwrap();
+
+        // Drain registry globals until wl_callback(3).done
+        let mut saw_compositor = false;
+        let mut saw_xdg = false;
+        let mut saw_deco = false;
+        loop {
+            let (oid, op, payload, _) = wl_recv_one(cfd);
+            if oid == 2 && op == 0 {
+                let mut r = WlArgReader::new(&payload);
+                let _name = r.u32().unwrap();
+                let iface = r.string().unwrap();
+                if iface == "wl_compositor" {
+                    saw_compositor = true;
+                } else if iface == "xdg_wm_base" {
+                    saw_xdg = true;
+                } else if iface == "zxdg_decoration_manager_v1" {
+                    saw_deco = true;
+                }
+            }
+            if oid == 3 && op == 0 {
+                break;
+            }
+        }
+        assert!(saw_compositor && saw_xdg && saw_deco);
+
+        // 2. Bind compositor(10), shm(11), xdg_wm_base(12), seat(13), deco_mgr(14)
+        for (name, iface, ver, id) in [
+            (GLOBAL_COMPOSITOR, "wl_compositor", 4u32, 10u32),
+            (GLOBAL_SHM, "wl_shm", 1, 11),
+            (GLOBAL_XDG_WM_BASE, "xdg_wm_base", 2, 12),
+            (GLOBAL_SEAT, "wl_seat", 5, 13),
+            (
+                GLOBAL_XDG_DECORATION_MGR,
+                "zxdg_decoration_manager_v1",
+                1,
+                14,
+            ),
+        ] {
+            let mut b = WlMsgWriter::new(2, 0);
+            b.u32(name).string(iface).u32(ver).u32(id);
+            send_with_opt_fd(cfd, &b.finish(), None).unwrap();
+        }
+
+        // Get pointer(15) + keyboard(16)
+        let mut gp = WlMsgWriter::new(13, 0);
+        gp.u32(15);
+        send_with_opt_fd(cfd, &gp.finish(), None).unwrap();
+        let mut gk = WlMsgWriter::new(13, 1);
+        gk.u32(16);
+        send_with_opt_fd(cfd, &gk.finish(), None).unwrap();
+
+        // Create surface(20) -> xdg_surface(21) -> xdg_toplevel(22) + decoration(23)
+        let mut cs = WlMsgWriter::new(10, 0);
+        cs.u32(20);
+        send_with_opt_fd(cfd, &cs.finish(), None).unwrap();
+        let mut xs = WlMsgWriter::new(12, 2);
+        xs.u32(21).u32(20);
+        send_with_opt_fd(cfd, &xs.finish(), None).unwrap();
+        let mut tl = WlMsgWriter::new(21, 1);
+        tl.u32(22);
+        send_with_opt_fd(cfd, &tl.finish(), None).unwrap();
+        let mut dc = WlMsgWriter::new(14, 1);
+        dc.u32(23).u32(22);
+        send_with_opt_fd(cfd, &dc.finish(), None).unwrap();
+
+        // Set title + app_id + initial commit
+        let mut st = WlMsgWriter::new(22, 2);
+        st.string("Hello Haiku");
+        send_with_opt_fd(cfd, &st.finish(), None).unwrap();
+        let mut sa = WlMsgWriter::new(22, 3);
+        sa.string("demo.app");
+        send_with_opt_fd(cfd, &sa.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(20, 6).finish(), None).unwrap();
+
+        // Expect keymap fd + server-side decoration + initial xdg_surface.configure
+        let mut saw_keymap_fd = false;
+        let mut saw_ssd = false;
+        loop {
+            let (oid, op, payload, fds) = wl_recv_one(cfd);
+            if oid == 16 && op == 0 && !fds.is_empty() {
+                saw_keymap_fd = true;
+            }
+            if oid == 23 && op == 0 {
+                let mut r = WlArgReader::new(&payload);
+                assert_eq!(r.u32().unwrap(), ZXDG_DECORATION_MODE_SERVER_SIDE);
+                saw_ssd = true;
+            }
+            if oid == 21 && op == 0 {
+                break;
+            }
+        }
+        assert!(saw_keymap_fd && saw_ssd);
+
+        // 3. Create 4x4 XRGB8888 memfd buffer filled with [0xAA, 0xBB, 0xCC, 0x00]
+        let memfd_raw = unsafe {
+            libc::syscall(
+                libc::SYS_memfd_create,
+                c"wl-test-buf".as_ptr(),
+                libc::MFD_CLOEXEC,
+            ) as RawFd
+        };
+        assert!(memfd_raw >= 0);
+        let memfd = unsafe { OwnedFd::from_raw_fd(memfd_raw) };
+        let img = [0xAAu8, 0xBB, 0xCC, 0x00].repeat(16);
+        let written = unsafe { libc::write(memfd.as_raw_fd(), img.as_ptr().cast(), img.len()) };
+        assert_eq!(written as usize, img.len());
+
+        let mut cp = WlMsgWriter::new(11, 0);
+        cp.u32(30).i32(img.len() as i32);
+        send_with_opt_fd(cfd, &cp.finish(), Some(memfd.as_raw_fd())).unwrap();
+        let mut cb = WlMsgWriter::new(30, 0);
+        cb.u32(31)
+            .i32(0)
+            .i32(4)
+            .i32(4)
+            .i32(16)
+            .u32(WL_SHM_FORMAT_XRGB8888);
+        send_with_opt_fd(cfd, &cb.finish(), None).unwrap();
+
+        // attach(31, 0, 0) + damage_buffer(1, 1, 2, 2) + frame(32) + commit
+        let mut att = WlMsgWriter::new(20, 1);
+        att.u32(31).i32(0).i32(0);
+        send_with_opt_fd(cfd, &att.finish(), None).unwrap();
+        let mut dmg = WlMsgWriter::new(20, 9);
+        dmg.i32(1).i32(1).i32(2).i32(2);
+        send_with_opt_fd(cfd, &dmg.finish(), None).unwrap();
+        let mut frm = WlMsgWriter::new(20, 3);
+        frm.u32(32);
+        send_with_opt_fd(cfd, &frm.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(20, 6).finish(), None).unwrap();
+
+        // 4. Verify client receives buffer.release, frame.done, configure(640x480), pointer click, key 30, close
+        let mut saw_release = false;
+        let mut saw_frame_done = false;
+        let mut saw_resize = false;
+        let mut saw_click = false;
+        let mut saw_key = false;
+        let mut saw_close = false;
+        while !saw_close {
+            let (oid, op, payload, _) = wl_recv_one(cfd);
+            match (oid, op) {
+                (31, 0) => saw_release = true,
+                (32, 0) => saw_frame_done = true,
+                (22, 0) => {
+                    let mut r = WlArgReader::new(&payload);
+                    if r.i32().unwrap() == 640 && r.i32().unwrap() == 480 {
+                        saw_resize = true;
+                    }
+                }
+                (15, 3) => {
+                    let mut r = WlArgReader::new(&payload);
+                    let _serial = r.u32().unwrap();
+                    let _time = r.u32().unwrap();
+                    if r.u32().unwrap() == BTN_LEFT && r.u32().unwrap() == 1 {
+                        saw_click = true;
+                    }
+                }
+                (16, 3) => {
+                    let mut r = WlArgReader::new(&payload);
+                    let _serial = r.u32().unwrap();
+                    let _time = r.u32().unwrap();
+                    if r.u32().unwrap() == 30 && r.u32().unwrap() == 1 {
+                        saw_key = true;
+                    }
+                }
+                (22, 1) => saw_close = true,
+                _ => {}
+            }
+        }
+        assert!(saw_release && saw_frame_done && saw_resize && saw_click && saw_key && saw_close);
+
+        drop(client);
+        host_thread.join().unwrap();
+        drop(bridge);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+}

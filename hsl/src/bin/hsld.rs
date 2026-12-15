@@ -9,6 +9,7 @@ use clap::Parser;
 use hsl::launcher::{VmmCliConfig, VmmCliLauncher};
 use hsl::{DEFAULT_SOCKET_PATH, DaemonConfig, HslDaemon};
 use hsl_proto::DEFAULT_AGENT_PORT;
+use hsl_proto::gui::DEFAULT_GUI_PORT;
 
 #[derive(Parser, Debug)]
 #[command(name = "hsld", about = "Haiku Subsystem for Linux background daemon")]
@@ -80,12 +81,25 @@ struct Args {
     /// Enable Modern VirtIO-Balloon automatic free-page memory reclamation
     #[arg(long)]
     balloon: bool,
+
+    /// Enable WSLg-style Linux GUI bridge (auto-starts `hsl-gui` and enables `--vsock`)
+    #[arg(long)]
+    gui: bool,
+
+    /// Path to the Haiku native `hsl-gui` renderer binary
+    #[arg(long, default_value = "./hsl-gui")]
+    hsl_gui: PathBuf,
+
+    /// VirtIO-Vsock port used by the Linux GUI Wayland bridge
+    #[arg(long, default_value_t = DEFAULT_GUI_PORT)]
+    gui_port: u16,
 }
 
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
-    if args.no_net && !args.vsock {
+    let use_vsock = args.vsock || args.gui;
+    if args.no_net && !use_vsock {
         anyhow::bail!("--no-net requires --vsock so hsld can reach hsl-agent without a NIC");
     }
     if !(1..=15).contains(&args.cpus) {
@@ -97,7 +111,7 @@ fn main() -> anyhow::Result<()> {
     } else {
         Some(args.socket.with_extension("netctl.sock"))
     };
-    let vsock_socket = if args.vsock {
+    let vsock_socket = if use_vsock {
         Some(args.socket.with_extension("vsock.sock"))
     } else {
         None
@@ -108,7 +122,11 @@ fn main() -> anyhow::Result<()> {
         disk: args.disk,
         memory_mib: args.memory,
         num_cpus: args.cpus,
-        share_dir: if args.no_share { None } else { Some(args.share) },
+        share_dir: if args.no_share {
+            None
+        } else {
+            Some(args.share)
+        },
         cloud_init: args.cloud_init,
         init_path: args.init,
         host_agent_port: args.agent_port,
@@ -117,6 +135,8 @@ fn main() -> anyhow::Result<()> {
         vsock_socket,
         enable_net: !args.no_net,
         enable_balloon: args.balloon,
+        gui_binary: if args.gui { Some(args.hsl_gui) } else { None },
+        gui_port: args.gui_port,
         log_file: args.vmm_log,
     }));
 

@@ -4,6 +4,8 @@
 pub mod ports;
 #[cfg(target_os = "linux")]
 pub mod pty;
+#[cfg(target_os = "linux")]
+pub mod wayland;
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -110,9 +112,7 @@ impl Read for AgentStream {
             Self::Tcp(s) => s.read(buf),
             #[cfg(target_os = "linux")]
             Self::Fd(fd) => loop {
-                let n = unsafe {
-                    libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
-                };
+                let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
                 if n >= 0 {
                     return Ok(n as usize);
                 }
@@ -584,6 +584,22 @@ fn build_base_command(argv: &[String], env: &[(String, String)], cwd: &str) -> i
     if std::env::var_os("HOME").is_none() {
         cmd.env("HOME", "/root");
     }
+    #[cfg(target_os = "linux")]
+    {
+        let wl_sock =
+            Path::new(wayland::DEFAULT_XDG_RUNTIME_DIR).join(wayland::DEFAULT_WAYLAND_DISPLAY);
+        if wl_sock.exists() {
+            cmd.env("XDG_RUNTIME_DIR", wayland::DEFAULT_XDG_RUNTIME_DIR);
+            cmd.env("WAYLAND_DISPLAY", wayland::DEFAULT_WAYLAND_DISPLAY);
+            cmd.env("GDK_BACKEND", "wayland");
+            cmd.env("QT_QPA_PLATFORM", "wayland");
+            cmd.env("SDL_VIDEODRIVER", "wayland");
+            cmd.env("MOZ_ENABLE_WAYLAND", "1");
+        }
+        if Path::new("/tmp/.X11-unix/X0").exists() {
+            cmd.env("DISPLAY", ":0");
+        }
+    }
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -897,7 +913,9 @@ fn write_session_stdin(sessions: &SessionTable, id: u32, data: &[u8]) {
                     };
                     if n > 0 {
                         written += n as usize;
-                    } else if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    } else if n < 0
+                        && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+                    {
                         continue;
                     } else {
                         break;
@@ -1009,7 +1027,14 @@ mod tests {
             },
         )
         .unwrap();
-        write_frame(&mut s, &Frame::Stdin { id: 1, data: vec![] }).unwrap();
+        write_frame(
+            &mut s,
+            &Frame::Stdin {
+                id: 1,
+                data: vec![],
+            },
+        )
+        .unwrap();
 
         let mut out = Vec::new();
         let mut err = Vec::new();

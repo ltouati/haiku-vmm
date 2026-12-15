@@ -3,9 +3,15 @@
 
 use std::env;
 use std::fs;
-use std::process::Command;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
 
 use hsl_agent::AgentServer;
+#[cfg(target_os = "linux")]
+use hsl_agent::wayland::{
+    DEFAULT_WAYLAND_DISPLAY, DEFAULT_XDG_RUNTIME_DIR, GuiHostEndpoint, WaylandBridge,
+};
+use hsl_proto::gui::DEFAULT_GUI_PORT;
 use hsl_proto::{DEFAULT_AGENT_PORT, DEFAULT_HOST_MOUNT};
 
 fn run_best_effort(prog: &str, args: &[&str]) {
@@ -19,12 +25,22 @@ fn bootstrap_guest_init() {
     let _ = fs::create_dir_all("/proc");
     let _ = fs::create_dir_all("/sys");
     let _ = fs::create_dir_all("/dev/pts");
+    let _ = fs::create_dir_all("/dev/shm");
     let _ = fs::create_dir_all("/tmp");
+    let _ = fs::create_dir_all("/tmp/.X11-unix");
+    let _ = fs::create_dir_all("/run/user/0");
     let _ = fs::create_dir_all(DEFAULT_HOST_MOUNT);
 
     run_best_effort("mount", &["-t", "proc", "proc", "/proc"]);
     run_best_effort("mount", &["-t", "sysfs", "sysfs", "/sys"]);
     run_best_effort("mount", &["-t", "devpts", "devpts", "/dev/pts"]);
+    run_best_effort("mount", &["-t", "tmpfs", "tmpfs", "/dev/shm"]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions("/run/user/0", fs::Permissions::from_mode(0o700));
+        let _ = fs::set_permissions("/tmp/.X11-unix", fs::Permissions::from_mode(0o1777));
+    }
 
     run_best_effort("ip", &["link", "set", "lo", "up"]);
     run_best_effort("ip", &["link", "set", "eth0", "up"]);
@@ -99,11 +115,21 @@ fn run_pid1_reaper_if_needed() -> bool {
 fn main() -> std::io::Result<()> {
     let mut listen_addr = format!("0.0.0.0:{DEFAULT_AGENT_PORT}");
     let mut init_mode = std::process::id() == 1;
+    let mut enable_gui = true;
+    let mut gui_port: u32 = u32::from(DEFAULT_GUI_PORT);
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--init" => init_mode = true,
+            "--no-gui" => enable_gui = false,
+            "--gui-port" => {
+                if let Some(p) = args.next()
+                    && let Ok(parsed) = p.parse::<u32>()
+                {
+                    gui_port = parsed;
+                }
+            }
             "--listen" => {
                 if let Some(a) = args.next() {
                     listen_addr = a;
@@ -120,6 +146,42 @@ fn main() -> std::io::Result<()> {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    let _wayland_bridge: Option<WaylandBridge> = if enable_gui {
+        let sock_path = Path::new(DEFAULT_XDG_RUNTIME_DIR).join(DEFAULT_WAYLAND_DISPLAY);
+        match WaylandBridge::start(sock_path.clone(), GuiHostEndpoint::Vsock { port: gui_port }) {
+            Ok(b) => {
+                eprintln!(
+                    "hsl-agent Wayland bridge listening on {} -> AF_VSOCK port {gui_port}",
+                    sock_path.display()
+                );
+                Some(b)
+            }
+            Err(e) => {
+                eprintln!("hsl-agent Wayland bridge disabled: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    #[cfg(target_os = "linux")]
+    let mut xwayland_child: Option<Child> =
+        if _wayland_bridge.is_some() && Path::new("/usr/bin/Xwayland").exists() {
+            Command::new("/usr/bin/Xwayland")
+                .args([":0", "-rootless", "-noreset"])
+                .env("XDG_RUNTIME_DIR", DEFAULT_XDG_RUNTIME_DIR)
+                .env("WAYLAND_DISPLAY", DEFAULT_WAYLAND_DISPLAY)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()
+        } else {
+            None
+        };
+
     let server = AgentServer::bind(&listen_addr)?
         .with_vsock_port(u32::from(DEFAULT_AGENT_PORT))
         .with_port_watcher(true);
@@ -134,6 +196,13 @@ fn main() -> std::io::Result<()> {
     }
 
     let res = server.run_until_stopped();
+
+    #[cfg(target_os = "linux")]
+    if let Some(mut xw) = xwayland_child.take() {
+        let _ = xw.kill();
+        let _ = xw.wait();
+    }
+
     if init_mode && std::process::id() == 1 && shutdown.is_requested() {
         poweroff_guest();
     }

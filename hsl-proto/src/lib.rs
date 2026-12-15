@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! Wire protocol framing and Haiku <-> Linux path mapping for HSL (Haiku Subsystem for Linux).
 
+pub mod gui;
+
 use std::io::{self, ErrorKind, Read, Write};
 
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -647,7 +649,10 @@ mod tests {
             Some("/mnt/boot/home/b/c")
         );
         // Must reject escaping /boot or paths outside /boot
-        assert_eq!(haiku_to_linux_path("/boot/../etc", DEFAULT_HOST_MOUNT), None);
+        assert_eq!(
+            haiku_to_linux_path("/boot/../etc", DEFAULT_HOST_MOUNT),
+            None
+        );
         assert_eq!(
             haiku_to_linux_path("/boot/home/../../etc", DEFAULT_HOST_MOUNT),
             None
