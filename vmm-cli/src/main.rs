@@ -48,6 +48,10 @@ struct Args {
     #[arg(long)]
     cloud_init: Option<PathBuf>,
 
+    /// Enable Modern VirtIO-Balloon memory reclamation with automatic Free Page Reporting
+    #[arg(long)]
+    balloon: bool,
+
     /// Path to initrd
     #[arg(long)]
     initrd: Option<PathBuf>,
@@ -191,6 +195,10 @@ fn main() -> anyhow::Result<()> {
                 .map_or(String::new(), |n| format!(", network-config={} B", n.len()))
         );
         guest = guest.with_cloud_init(seed);
+    }
+    if args.balloon {
+        println!("VirtIO-Balloon: enabled (Modern PCI 1.0, free-page reporting)");
+        guest = guest.with_balloon(true);
     }
     let (guest_mem, mut vcpu) = guest.load(&mut machine)?;
 

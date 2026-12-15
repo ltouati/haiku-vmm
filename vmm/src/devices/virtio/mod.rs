@@ -32,6 +32,7 @@ pub mod net_tap;
 pub mod net_user;
 pub mod p9_proto;
 pub mod virtio_9p;
+pub mod virtio_balloon;
 pub mod virtio_blk;
 pub mod virtio_console;
 pub mod virtio_net;

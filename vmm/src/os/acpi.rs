@@ -270,6 +270,10 @@ pub const PCI_SLOT_NET: u8 = 6;
 pub const PCI_IRQ_NET: u8 = 11;
 pub const PCI_SLOT_CIDATA: u8 = 7;
 pub const PCI_IRQ_CIDATA: u8 = 5;
+pub const PCI_SLOT_BALLOON: u8 = 8;
+pub const PCI_IRQ_BALLOON: u8 = 9;
+pub const PCI_SLOT_VSOCK: u8 = 9;
+pub const PCI_IRQ_VSOCK: u8 = 10;
 
 // AML source (for reference):
 //   Scope(_SB) {
@@ -277,32 +281,34 @@ pub const PCI_IRQ_CIDATA: u8 = 5;
 //       Name(_HID, EisaId("PNP0A03"))
 //       Name(_ADR, 0)
 //       Name(_BBN, 0)
-//       Name(_PRT, Package(6) {
+//       Name(_PRT, Package(8) {
 //         Package(4) { 0x0002FFFF, 0, 0, 5  }, // Slot 2 INT A -> GSI 5  (VirtIO Console)
 //         Package(4) { 0x0003FFFF, 0, 0, 11 }, // Slot 3 INT A -> GSI 11 (VirtIO RNG)
 //         Package(4) { 0x0004FFFF, 0, 0, 9  }, // Slot 4 INT A -> GSI 9  (VirtIO Block /dev/vda)
 //         Package(4) { 0x0005FFFF, 0, 0, 10 }, // Slot 5 INT A -> GSI 10 (VirtIO 9P Host FS)
 //         Package(4) { 0x0006FFFF, 0, 0, 11 }, // Slot 6 INT A -> GSI 11 (VirtIO Net)
 //         Package(4) { 0x0007FFFF, 0, 0, 5  }, // Slot 7 INT A -> GSI 5  (VirtIO Block CIDATA /dev/vdb)
+//         Package(4) { 0x0008FFFF, 0, 0, 9  }, // Slot 8 INT A -> GSI 9  (VirtIO Balloon Modern PCI)
+//         Package(4) { 0x0009FFFF, 0, 0, 10 }, // Slot 9 INT A -> GSI 10 (VirtIO Vsock Modern PCI)
 //       })
 //     }
 //   }
 //
 // PkgLength accounting (2-byte PkgLength when >= 64):
 //   Inner Package(4) : 1 (PkgLen=0x0B) + 1 (NumElem=4) + 5 (DWord) + 1 (0) + 1 (0) + 2 (Byte) = 11 (12 w/ op)
-//   Outer Package(6) : 2 (PkgLen=75=0x4B -> [0x4B, 0x04]) + 1 (NumElem=6) + 6*12 = 75 (76 w/ op)
-//   Name(_PRT, ...)  : 5 + 76 = 81 bytes
-//   Device(PCI0)     : 2 (PkgLen=111=0x6F -> [0x4F, 0x06]) + 4 ("PCI0") + 24 + 81 = 111 (113 w/ ExtOp+DeviceOp)
-//   Scope(_SB)       : 2 (PkgLen=119=0x77 -> [0x47, 0x07]) + 4 ("_SB_") + 113 = 119 (120 w/ ScopeOp)
+//   Outer Package(8) : 2 (PkgLen=99=0x63 -> [0x43, 0x06]) + 1 (NumElem=8) + 8*12 = 99 (100 w/ op)
+//   Name(_PRT, ...)  : 5 + 100 = 105 bytes
+//   Device(PCI0)     : 2 (PkgLen=135=0x87 -> [0x47, 0x08]) + 4 ("PCI0") + 24 + 105 = 135 (137 w/ ExtOp+DeviceOp)
+//   Scope(_SB)       : 2 (PkgLen=143=0x8F -> [0x4F, 0x08]) + 4 ("_SB_") + 137 = 143 (144 w/ ScopeOp)
 #[rustfmt::skip]
 const PCI0_AML: &[u8] = &[
     // Scope(_SB)
-    0x10, 0x47, 0x07,                         // ScopeOp, PkgLength=119 (0x77)
+    0x10, 0x4F, 0x08,                         // ScopeOp, PkgLength=143 (0x8F)
     0x5F, 0x53, 0x42, 0x5F,                   // "_SB_"
 
         // Device(PCI0)
         0x5B, 0x82,                           // ExtOpPrefix + DeviceOp
-        0x4F, 0x06,                           // PkgLength=111 (0x6F)
+        0x47, 0x08,                           // PkgLength=135 (0x87)
         0x50, 0x43, 0x49, 0x30,               // "PCI0"
 
             // Name(_HID, EisaId("PNP0A03"))
@@ -317,9 +323,9 @@ const PCI0_AML: &[u8] = &[
             0x08, 0x5F, 0x42, 0x42, 0x4E,
             0x0A, 0x00,
 
-            // Name(_PRT, Package(6) { ... })
+            // Name(_PRT, Package(8) { ... })
             0x08, 0x5F, 0x50, 0x52, 0x54,
-            0x12, 0x4B, 0x04, 0x06,           // PackageOp, PkgLength=75 (0x4B), NumElements=6
+            0x12, 0x43, 0x06, 0x08,           // PackageOp, PkgLength=99 (0x63), NumElements=8
                 // Slot 2, INTA -> GSI 5
                 0x12, 0x0B, 0x04, 0x0C, 0xFF, 0xFF, PCI_SLOT_CONSOLE, 0x00, 0x00, 0x00, 0x0A, PCI_IRQ_CONSOLE,
                 // Slot 3, INTA -> GSI 11
@@ -332,6 +338,10 @@ const PCI0_AML: &[u8] = &[
                 0x12, 0x0B, 0x04, 0x0C, 0xFF, 0xFF, PCI_SLOT_NET, 0x00, 0x00, 0x00, 0x0A, PCI_IRQ_NET,
                 // Slot 7, INTA -> GSI 5
                 0x12, 0x0B, 0x04, 0x0C, 0xFF, 0xFF, PCI_SLOT_CIDATA, 0x00, 0x00, 0x00, 0x0A, PCI_IRQ_CIDATA,
+                // Slot 8, INTA -> GSI 9 (VirtIO Balloon)
+                0x12, 0x0B, 0x04, 0x0C, 0xFF, 0xFF, PCI_SLOT_BALLOON, 0x00, 0x00, 0x00, 0x0A, PCI_IRQ_BALLOON,
+                // Slot 9, INTA -> GSI 10 (VirtIO Vsock)
+                0x12, 0x0B, 0x04, 0x0C, 0xFF, 0xFF, PCI_SLOT_VSOCK, 0x00, 0x00, 0x00, 0x0A, PCI_IRQ_VSOCK,
 ];
 
 #[rustfmt::skip]

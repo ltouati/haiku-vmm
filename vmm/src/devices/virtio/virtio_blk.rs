@@ -1,11 +1,14 @@
 use std::borrow::{Borrow, BorrowMut};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::io::AsRawFd;
 use std::sync::{Arc, Mutex};
 
 use virtio_bindings::virtio_blk::{
-    VIRTIO_BLK_F_BLK_SIZE, VIRTIO_BLK_F_FLUSH, VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_RO,
-    VIRTIO_BLK_F_SEG_MAX, VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK, virtio_blk_config,
+    VIRTIO_BLK_F_BLK_SIZE, VIRTIO_BLK_F_DISCARD, VIRTIO_BLK_F_FLUSH, VIRTIO_BLK_F_MQ,
+    VIRTIO_BLK_F_RO, VIRTIO_BLK_F_SEG_MAX, VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK,
+    VIRTIO_BLK_S_UNSUPP, virtio_blk_config,
 };
 
 use virtio_blk::defs::SECTOR_SHIFT;
@@ -26,6 +29,7 @@ struct ParsedRequest {
     sector: u64,
     status_addr: GuestAddress,
     data_segments: Vec<DataSegment>,
+    read_error: bool,
 }
 
 enum DataSegment {
@@ -88,6 +92,9 @@ impl<B: HypervisorBackend> BlockDevice<B> {
             seg_max: 31u32.to_le(),
             blk_size: 512u32.to_le(),
             num_queues: 1u16.to_le(),
+            max_discard_sectors: if read_only { 0 } else { 2_097_152u32.to_le() },
+            max_discard_seg: if read_only { 0 } else { 16u32.to_le() },
+            discard_sector_alignment: if read_only { 0 } else { 8u32.to_le() },
             ..Default::default()
         };
 
@@ -99,6 +106,7 @@ impl<B: HypervisorBackend> BlockDevice<B> {
             device_features |= 1 << VIRTIO_BLK_F_RO;
         } else {
             device_features |= 1 << VIRTIO_BLK_F_FLUSH;
+            device_features |= 1 << VIRTIO_BLK_F_DISCARD;
         }
 
         let config_space = unsafe {
@@ -145,6 +153,8 @@ impl<B: HypervisorBackend> BlockDevice<B> {
         chain: &mut virtio_queue::DescriptorChain<&GuestMemoryMmap>,
     ) -> ParsedRequest {
         let mut data_segments = Vec::new();
+        let mut read_error = false;
+        const MAX_DISCARD_BYTES: u32 = 16 * 1024;
 
         match request.request_type() {
             RequestType::In => {
@@ -155,11 +165,21 @@ impl<B: HypervisorBackend> BlockDevice<B> {
                     });
                 }
             }
-            RequestType::Out => {
+            RequestType::Out | RequestType::Discard => {
+                let mut total_discard = 0u32;
                 for (addr, len) in request.data() {
+                    if request.request_type() == RequestType::Discard {
+                        total_discard = total_discard.saturating_add(*len);
+                        if total_discard > MAX_DISCARD_BYTES {
+                            read_error = true;
+                            break;
+                        }
+                    }
                     let mut buf = vec![0u8; *len as usize];
                     if let Err(e) = chain.memory().read_slice(&mut buf, *addr) {
-                        log::error!("Failed to read guest data for write: {e:?}");
+                        log::error!("Failed to read guest data for write/discard: {e:?}");
+                        read_error = true;
+                        break;
                     }
                     data_segments.push(DataSegment::Write { data: buf });
                 }
@@ -172,6 +192,7 @@ impl<B: HypervisorBackend> BlockDevice<B> {
             sector: request.sector(),
             status_addr: request.status_addr(),
             data_segments,
+            read_error,
         }
     }
 
@@ -188,6 +209,11 @@ impl<B: HypervisorBackend> BlockDevice<B> {
         );
         let mut status = VIRTIO_BLK_S_OK;
         let mut total_bytes = 0;
+
+        if request.read_error {
+            let _ = mem.write_obj(VIRTIO_BLK_S_IOERR as u8, request.status_addr);
+            return (1, VIRTIO_BLK_S_IOERR as u8);
+        }
 
         match request.request_type {
             RequestType::In => {
@@ -284,9 +310,12 @@ impl<B: HypervisorBackend> BlockDevice<B> {
                     status = VIRTIO_BLK_S_IOERR;
                 }
             }
+            RequestType::Discard => {
+                status = Self::process_discard(backing, &request.data_segments);
+            }
             _ => {
                 log::warn!("Unsupported block request type: {:?}", request.request_type);
-                status = virtio_bindings::virtio_blk::VIRTIO_BLK_S_UNSUPP;
+                status = VIRTIO_BLK_S_UNSUPP;
             }
         }
 
@@ -301,6 +330,108 @@ impl<B: HypervisorBackend> BlockDevice<B> {
         };
 
         (reported_len, status as u8)
+    }
+
+    fn process_discard(backing: &mut BlockBacking, segments: &[DataSegment]) -> u32 {
+        let BlockBacking::File(disk_file) = backing else {
+            log::warn!("VirtIO Block: rejected DISCARD on read-only device");
+            return VIRTIO_BLK_S_IOERR;
+        };
+
+        let Ok(file_len) = disk_file.metadata().map(|m| m.len()) else {
+            return VIRTIO_BLK_S_IOERR;
+        };
+
+        let mut payload = Vec::new();
+        for seg in segments {
+            if let DataSegment::Write { data } = seg {
+                payload.extend_from_slice(data);
+            }
+        }
+
+        if payload.is_empty() || !payload.len().is_multiple_of(16) {
+            return VIRTIO_BLK_S_IOERR;
+        }
+
+        // First validate all descriptors atomically before punching any hole.
+        let mut ranges = Vec::with_capacity(payload.len() / 16);
+        let (chunks, _) = payload.as_chunks::<16>();
+        for chunk in chunks {
+            let sector = u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            let num_sectors = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+            let flags = u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
+
+            if flags != 0 {
+                return VIRTIO_BLK_S_UNSUPP;
+            }
+            let Some(byte_offset) = sector.checked_mul(1u64 << SECTOR_SHIFT) else {
+                return VIRTIO_BLK_S_IOERR;
+            };
+            let Some(byte_len) = u64::from(num_sectors).checked_mul(1u64 << SECTOR_SHIFT) else {
+                return VIRTIO_BLK_S_IOERR;
+            };
+            let Some(byte_end) = byte_offset.checked_add(byte_len) else {
+                return VIRTIO_BLK_S_IOERR;
+            };
+            if byte_end > file_len {
+                return VIRTIO_BLK_S_IOERR;
+            }
+            if byte_len > 0 {
+                ranges.push((byte_offset, byte_len));
+            }
+        }
+
+        for (byte_offset, byte_len) in ranges {
+            if let Err(e) = Self::punch_hole(disk_file, byte_offset, byte_len) {
+                log::error!("VirtIO Block DISCARD failed at {byte_offset}+{byte_len}: {e}");
+                return VIRTIO_BLK_S_IOERR;
+            }
+        }
+
+        VIRTIO_BLK_S_OK
+    }
+
+    #[cfg(target_os = "linux")]
+    fn punch_hole(file: &File, offset: u64, len: u64) -> std::io::Result<()> {
+        let Ok(off_t) = libc::off_t::try_from(offset) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "discard offset overflow",
+            ));
+        };
+        let Ok(len_t) = libc::off_t::try_from(len) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "discard length overflow",
+            ));
+        };
+        let rc = unsafe {
+            libc::fallocate(
+                file.as_raw_fd(),
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                off_t,
+                len_t,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::EOPNOTSUPP | libc::ENOSYS)
+        ) {
+            return Ok(());
+        }
+        Err(err)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn punch_hole(_file: &File, _offset: u64, _len: u64) -> std::io::Result<()> {
+        // Haiku BFS does not expose FALLOC_FL_PUNCH_HOLE; acknowledge DISCARD cleanly.
+        Ok(())
     }
 }
 
@@ -488,6 +619,7 @@ mod tests {
                 addr: GuestAddress(0x1000),
                 len: 512,
             }],
+            read_error: false,
         };
         let (used, status) = BlockDevice::<MockBackend>::process_parsed_request(&mut backing, &read_req, &mem);
         assert_eq!(status, VIRTIO_BLK_S_OK as u8);
@@ -505,6 +637,7 @@ mod tests {
                 addr: GuestAddress(0x2000),
                 len: 512,
             }],
+            read_error: false,
         };
         let (_, oob_status) = BlockDevice::<MockBackend>::process_parsed_request(&mut backing, &oob_req, &mem);
         assert_eq!(oob_status, VIRTIO_BLK_S_IOERR as u8);
@@ -518,6 +651,7 @@ mod tests {
                 addr: GuestAddress(0x3000),
                 len: 512,
             }],
+            read_error: false,
         };
         let (_, ovf_status) = BlockDevice::<MockBackend>::process_parsed_request(&mut backing, &overflow_req, &mem);
         assert_eq!(ovf_status, VIRTIO_BLK_S_IOERR as u8);
@@ -528,8 +662,145 @@ mod tests {
             sector: 0,
             status_addr: GuestAddress(0x102),
             data_segments: vec![DataSegment::Write { data: vec![0xAA; 512] }],
+            read_error: false,
         };
         let (_, w_status) = BlockDevice::<MockBackend>::process_parsed_request(&mut backing, &write_req, &mem);
         assert_eq!(w_status, VIRTIO_BLK_S_IOERR as u8);
+    }
+
+    #[test]
+    fn test_block_device_discard_features_punch_hole_and_bounds() {
+        use std::io::Write;
+        use virtio_bindings::virtio_blk::{VIRTIO_BLK_F_DISCARD, VIRTIO_BLK_S_UNSUPP};
+
+        let mut file = tempfile().expect("tempfile");
+        let payload = vec![0x5Au8; 64 * 1024];
+        file.write_all(&payload).unwrap();
+        file.sync_all().unwrap();
+
+        let dev = BlockDevice::<MockBackend>::new(file).unwrap();
+        {
+            let state = dev.state.lock().unwrap();
+            assert_ne!(
+                state.config.device_features & (1 << VIRTIO_BLK_F_DISCARD),
+                0,
+                "RW file disk must advertise VIRTIO_BLK_F_DISCARD"
+            );
+            let cfg: virtio_blk_config = unsafe {
+                std::ptr::read_unaligned(state.config.config_space.as_ptr().cast())
+            };
+            assert!(u32::from_le(cfg.max_discard_sectors) >= 1024);
+            assert!(u32::from_le(cfg.max_discard_seg) >= 1);
+            assert!(u32::from_le(cfg.discard_sector_alignment) >= 1);
+        }
+
+        // RO memory disk must NOT advertise VIRTIO_BLK_F_DISCARD
+        let ro_dev = BlockDevice::<MockBackend>::new_read_only_memory(vec![0u8; 4096]).unwrap();
+        assert_eq!(
+            ro_dev.state.lock().unwrap().config.device_features & (1 << VIRTIO_BLK_F_DISCARD),
+            0
+        );
+
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 65536)]).unwrap();
+        let make_discard = |sector: u64, num_sectors: u32, flags: u32| -> Vec<u8> {
+            let mut b = Vec::with_capacity(16);
+            b.extend_from_slice(&sector.to_le_bytes());
+            b.extend_from_slice(&num_sectors.to_le_bytes());
+            b.extend_from_slice(&flags.to_le_bytes());
+            b
+        };
+
+        let mut backing = dev.backing.lock().unwrap();
+
+        // 1. Valid discard of 8 sectors (4 KiB) at sector 8 (offset 4096)
+        let ok_req = ParsedRequest {
+            request_type: RequestType::Discard,
+            sector: 0,
+            status_addr: GuestAddress(0x100),
+            data_segments: vec![DataSegment::Write {
+                data: make_discard(8, 8, 0),
+            }],
+            read_error: false,
+        };
+        let (used, st) =
+            BlockDevice::<MockBackend>::process_parsed_request(&mut backing, &ok_req, &mem);
+        assert_eq!(used, 1);
+        assert_eq!(st, VIRTIO_BLK_S_OK as u8);
+
+        // On Linux, FALLOC_FL_PUNCH_HOLE zeroes the punched 4 KiB range while preserving neighbors.
+        #[cfg(target_os = "linux")]
+        {
+            if let BlockBacking::File(ref f) = *backing {
+                let mut before = [0u8; 4096];
+                let mut punched = [0u8; 4096];
+                let mut after = [0u8; 4096];
+                f.read_exact_at(&mut before, 0).unwrap();
+                f.read_exact_at(&mut punched, 4096).unwrap();
+                f.read_exact_at(&mut after, 8192).unwrap();
+                assert!(before.iter().all(|&b| b == 0x5A));
+                assert!(punched.iter().all(|&b| b == 0x00));
+                assert!(after.iter().all(|&b| b == 0x5A));
+            }
+        }
+
+        // 2. Out-of-bounds discard -> IOERR
+        let oob_req = ParsedRequest {
+            request_type: RequestType::Discard,
+            sector: 0,
+            status_addr: GuestAddress(0x101),
+            data_segments: vec![DataSegment::Write {
+                data: make_discard(120, 32, 0),
+            }],
+            read_error: false,
+        };
+        let (_, st) =
+            BlockDevice::<MockBackend>::process_parsed_request(&mut backing, &oob_req, &mem);
+        assert_eq!(st, VIRTIO_BLK_S_IOERR as u8);
+
+        // 3. Sector overflow (1 << 55) -> IOERR
+        let ovf_req = ParsedRequest {
+            request_type: RequestType::Discard,
+            sector: 0,
+            status_addr: GuestAddress(0x102),
+            data_segments: vec![DataSegment::Write {
+                data: make_discard(1u64 << 55, 8, 0),
+            }],
+            read_error: false,
+        };
+        let (_, st) =
+            BlockDevice::<MockBackend>::process_parsed_request(&mut backing, &ovf_req, &mem);
+        assert_eq!(st, VIRTIO_BLK_S_IOERR as u8);
+
+        // 4. Non-zero flags -> UNSUPP per VirtIO spec 5.2.6.2
+        let flags_req = ParsedRequest {
+            request_type: RequestType::Discard,
+            sector: 0,
+            status_addr: GuestAddress(0x103),
+            data_segments: vec![DataSegment::Write {
+                data: make_discard(0, 8, 1),
+            }],
+            read_error: false,
+        };
+        let (_, st) =
+            BlockDevice::<MockBackend>::process_parsed_request(&mut backing, &flags_req, &mem);
+        assert_eq!(st, VIRTIO_BLK_S_UNSUPP as u8);
+
+        // 5. Malformed payload length (not multiple of 16) -> IOERR
+        let bad_len_req = ParsedRequest {
+            request_type: RequestType::Discard,
+            sector: 0,
+            status_addr: GuestAddress(0x104),
+            data_segments: vec![DataSegment::Write { data: vec![0u8; 12] }],
+            read_error: false,
+        };
+        let (_, st) =
+            BlockDevice::<MockBackend>::process_parsed_request(&mut backing, &bad_len_req, &mem);
+        assert_eq!(st, VIRTIO_BLK_S_IOERR as u8);
+
+        // 6. Discard on RO device -> IOERR
+        let mut ro_backing = ro_dev.backing.lock().unwrap();
+        let (_, st) =
+            BlockDevice::<MockBackend>::process_parsed_request(&mut ro_backing, &ok_req, &mem);
+        assert_eq!(st, VIRTIO_BLK_S_IOERR as u8);
     }
 }

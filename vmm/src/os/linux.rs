@@ -36,12 +36,15 @@ use crate::devices::serial::{AsyncStdout, SerialConsole};
 use crate::devices::virtio::cidata::CloudInitSeed;
 use crate::devices::virtio::net_backend::NetConfig;
 use crate::devices::virtio::virtio_9p::Virtio9pDevice;
+use crate::devices::virtio::virtio_balloon::VirtioBalloonDevice;
 use crate::devices::virtio::virtio_blk::BlockDevice;
 use crate::devices::virtio::virtio_net::VirtioNetDevice;
 use crate::devices::virtio::virtio_pci::VirtioPciDevice;
+use crate::devices::virtio::virtio_pci_modern::{MODERN_BAR_SIZE, VirtioPciModernDevice};
 use crate::os::acpi::{
-    PCI_IRQ_BLK, PCI_IRQ_CIDATA, PCI_IRQ_CONSOLE, PCI_IRQ_NET, PCI_IRQ_P9, PCI_IRQ_RNG,
-    PCI_SLOT_BLK, PCI_SLOT_CIDATA, PCI_SLOT_CONSOLE, PCI_SLOT_NET, PCI_SLOT_P9, PCI_SLOT_RNG,
+    PCI_IRQ_BALLOON, PCI_IRQ_BLK, PCI_IRQ_CIDATA, PCI_IRQ_CONSOLE, PCI_IRQ_NET, PCI_IRQ_P9,
+    PCI_IRQ_RNG, PCI_SLOT_BALLOON, PCI_SLOT_BLK, PCI_SLOT_CIDATA, PCI_SLOT_CONSOLE, PCI_SLOT_NET,
+    PCI_SLOT_P9, PCI_SLOT_RNG,
 };
 use crate::utils::translate_gva;
 
@@ -89,6 +92,9 @@ const VIRTIO_NET_IRQ: u8 = PCI_IRQ_NET;
 const VIRTIO_NET_SLOT: u8 = PCI_SLOT_NET;
 const VIRTIO_CIDATA_IRQ: u8 = PCI_IRQ_CIDATA;
 const VIRTIO_CIDATA_SLOT: u8 = PCI_SLOT_CIDATA;
+const VIRTIO_BALLOON_IRQ: u8 = PCI_IRQ_BALLOON;
+const VIRTIO_BALLOON_SLOT: u8 = PCI_SLOT_BALLOON;
+const VIRTIO_BALLOON_MMIO_BAR0: u32 = 0xE000_0000;
 
 pub struct Linux64Guest {
     pub kernel_path: PathBuf,
@@ -99,6 +105,7 @@ pub struct Linux64Guest {
     pub shared_dir: Option<(String, PathBuf)>,
     pub net_config: Option<NetConfig>,
     pub cloud_init: Option<CloudInitSeed>,
+    pub enable_balloon: bool,
 }
 
 impl Linux64Guest {
@@ -119,6 +126,7 @@ impl Linux64Guest {
             shared_dir: None,
             net_config: None,
             cloud_init: None,
+            enable_balloon: false,
         }
     }
 
@@ -137,6 +145,12 @@ impl Linux64Guest {
     #[must_use]
     pub fn with_cloud_init(mut self, seed: CloudInitSeed) -> Self {
         self.cloud_init = Some(seed);
+        self
+    }
+
+    #[must_use]
+    pub fn with_balloon(mut self, enabled: bool) -> Self {
+        self.enable_balloon = enabled;
         self
     }
 
@@ -930,6 +944,55 @@ impl Linux64Guest {
                         virtio_pci_cidata,
                     )
                     .context("VirtIO-Blk CIDATA PCI IO")?;
+            }
+
+            // Initialize VirtIO-Balloon (Modern PCI 1.0, Slot 8, IRQ 9, MMIO BAR0 0xE000_0000)
+            if self.enable_balloon {
+                anyhow::ensure!(
+                    self.memory_size_mib.saturating_mul(1024 * 1024)
+                        <= u64::from(VIRTIO_BALLOON_MMIO_BAR0),
+                    "Guest RAM ({} MiB) overlaps Modern PCI MMIO window at {VIRTIO_BALLOON_MMIO_BAR0:#x}",
+                    self.memory_size_mib
+                );
+                info!(
+                    "Initializing VirtIO-Balloon (Modern PCI 1.0, Slot {VIRTIO_BALLOON_SLOT}, IRQ {VIRTIO_BALLOON_IRQ}, BAR0 {VIRTIO_BALLOON_MMIO_BAR0:#x})"
+                );
+                let mut balloon_dev = VirtioBalloonDevice::<B>::new()?;
+                balloon_dev.set_memory(guest_mem.clone());
+                balloon_dev.set_injector(vcpu.injector(), pic.clone(), VIRTIO_BALLOON_IRQ);
+                balloon_dev.set_level_trigger(true);
+
+                let pic_clone = pic.clone();
+                let params_irq = VIRTIO_BALLOON_IRQ;
+                let ack_handler = Box::new(move || {
+                    debug!("Acking IRQ {params_irq} (VirtIO-Balloon)");
+                    if let Ok(mut p) = pic_clone.lock() {
+                        p.set_irq(params_irq, false);
+                    }
+                });
+
+                let virtio_pci_balloon = Arc::new(Mutex::new(VirtioPciModernDevice::new(
+                    balloon_dev,
+                    VIRTIO_BALLOON_IRQ,
+                    VIRTIO_BALLOON_MMIO_BAR0,
+                    ack_handler,
+                )));
+
+                pci_host
+                    .lock()
+                    .map_err(|_| anyhow!("Poisoned PCI host lock"))?
+                    .add_device(VIRTIO_BALLOON_SLOT, virtio_pci_balloon.clone());
+
+                device_mgr
+                    .register_mmio(
+                        MmioRange::new(
+                            MmioAddress(u64::from(VIRTIO_BALLOON_MMIO_BAR0)),
+                            u64::from(MODERN_BAR_SIZE),
+                        )
+                        .map_err(|e| anyhow!("Invalid MMIO Range: {e:?}"))?,
+                        virtio_pci_balloon,
+                    )
+                    .context("VirtIO-Balloon Modern PCI MMIO")?;
             }
 
             // Add IOAPIC (Always)
