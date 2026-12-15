@@ -56,6 +56,10 @@ struct Args {
     #[arg(long)]
     balloon: bool,
 
+    /// Optional Unix socket path for live dynamic VirtIO-Balloon control (`SET <mib>` / `SET_PAGES <n>` / `STATS`; implies `--balloon`)
+    #[arg(long)]
+    balloon_ctl: Option<PathBuf>,
+
     /// Attach Modern VirtIO-Vsock (CID=3) bridged to a host Unix socket (`CONNECT <port>\n`)
     #[arg(long)]
     vsock: Option<PathBuf>,
@@ -219,7 +223,13 @@ fn main() -> anyhow::Result<()> {
         );
         guest = guest.with_cloud_init(seed);
     }
-    if args.balloon {
+    if let Some(ctl_path) = args.balloon_ctl {
+        println!(
+            "VirtIO-Balloon: enabled (Modern PCI 1.0, free-page reporting, ctl='{}')",
+            ctl_path.display()
+        );
+        guest = guest.with_balloon_ctl(ctl_path);
+    } else if args.balloon {
         println!("VirtIO-Balloon: enabled (Modern PCI 1.0, free-page reporting)");
         guest = guest.with_balloon(true);
     }

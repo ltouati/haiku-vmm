@@ -4,8 +4,15 @@
 //! (`VIRTIO_BALLOON_F_DEFLATE_ON_OOM`).
 
 use std::borrow::{Borrow, BorrowMut};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::io::{ErrorKind, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use virtio_bindings::virtio_config::VIRTIO_F_VERSION_1;
 use virtio_device::{VirtioConfig, VirtioDeviceActions, VirtioDeviceType, VirtioMmioDevice};
@@ -13,8 +20,11 @@ use virtio_queue::{Queue, QueueT};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
 
 use crate::devices::pic::Pic;
+use crate::devices::virtio::net_backend::{WakeHandle, WakePipe};
 use crate::devices::virtio::virtio_pci::VirtioConfigAccess;
-use crate::devices::virtio::{DeviceType, default_signal_interrupt, signal_level_interrupt};
+use crate::devices::virtio::{
+    DeviceType, default_signal_interrupt, signal_config_change_interrupt, signal_level_interrupt,
+};
 use crate::system::backend::HypervisorBackend;
 use crate::system::vmachine::vcpu::VcpuInjector;
 
@@ -30,20 +40,51 @@ pub const BALLOON_PAGE_SIZE: u64 = 4096;
 const BALLOON_QUEUE_SIZE: u16 = 128;
 /// Cap a single PFN descriptor read to 1 MiB (262,144 PFNs = 1 GiB) to prevent guest OOM DoS.
 const MAX_PFN_DESC_BYTES: usize = 1024 * 1024;
+/// Cap a single control-socket command line to prevent memory abuse.
+const MAX_CTL_CMD_BYTES: usize = 256;
+const CTL_IO_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BalloonStats {
+    pub num_pages: u32,
+    pub actual_pages: u32,
+    pub reclaimed_pages: u64,
+    pub reported_bytes: u64,
+}
 
 struct SharedState<B: HypervisorBackend> {
     config: VirtioConfig<Queue>,
     pic: Option<Arc<Mutex<Pic<B>>>>,
+    injector: Option<VcpuInjector<B>>,
     irq_line: u8,
     level_trigger: bool,
     guest_mem: Option<GuestMemoryMmap>,
 }
 
+struct CtlWorker {
+    stop: Arc<AtomicBool>,
+    waker: WakeHandle,
+    join: Option<JoinHandle<()>>,
+    socket_path: PathBuf,
+}
+
+impl Drop for CtlWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.waker.wake();
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
 pub struct VirtioBalloonDevice<B: HypervisorBackend> {
     state: Arc<Mutex<SharedState<B>>>,
-    injector: Option<VcpuInjector<B>>,
-    reclaimed_pages: AtomicU64,
-    reported_bytes: AtomicU64,
+    config_generation: Arc<AtomicU8>,
+    reclaimed_pages: Arc<AtomicU64>,
+    reported_bytes: Arc<AtomicU64>,
+    ctl_worker: Option<CtlWorker>,
 }
 
 impl<B: HypervisorBackend> VirtioBalloonDevice<B> {
@@ -67,6 +108,7 @@ impl<B: HypervisorBackend> VirtioBalloonDevice<B> {
         let state = SharedState {
             config: VirtioConfig::new(device_features, queues, config_space),
             pic: None,
+            injector: None,
             irq_line: 0,
             level_trigger: false,
             guest_mem: None,
@@ -74,9 +116,10 @@ impl<B: HypervisorBackend> VirtioBalloonDevice<B> {
 
         Ok(Self {
             state: Arc::new(Mutex::new(state)),
-            injector: None,
-            reclaimed_pages: AtomicU64::new(0),
-            reported_bytes: AtomicU64::new(0),
+            config_generation: Arc::new(AtomicU8::new(0)),
+            reclaimed_pages: Arc::new(AtomicU64::new(0)),
+            reported_bytes: Arc::new(AtomicU64::new(0)),
+            ctl_worker: None,
         })
     }
 
@@ -85,8 +128,8 @@ impl<B: HypervisorBackend> VirtioBalloonDevice<B> {
     }
 
     pub fn set_injector(&mut self, injector: VcpuInjector<B>, pic: Arc<Mutex<Pic<B>>>, line: u8) {
-        self.injector = Some(injector);
         let mut state = self.state.lock().expect("Poisoned balloon lock");
+        state.injector = Some(injector);
         state.pic = Some(pic);
         state.irq_line = line;
     }
@@ -104,6 +147,83 @@ impl<B: HypervisorBackend> VirtioBalloonDevice<B> {
 
     pub fn reported_bytes(&self) -> u64 {
         self.reported_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn stats(&self) -> BalloonStats {
+        read_stats(&self.state, &self.reclaimed_pages, &self.reported_bytes)
+    }
+
+    pub fn set_num_pages(&self, num_pages: u32) {
+        apply_num_pages(&self.state, &self.config_generation, num_pages);
+    }
+
+    /// Bind a Unix domain control socket (`0600`) for live dynamic balloon target adjustments
+    /// (`SET <mib>`, `SET_PAGES <pages>`, `STATS`).
+    pub fn start_control_socket(&mut self, path: PathBuf) -> anyhow::Result<()>
+    where
+        B: 'static,
+    {
+        if self.ctl_worker.is_some() {
+            anyhow::bail!("VirtIO-Balloon control socket is already active");
+        }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        if path.exists() {
+            if UnixStream::connect(&path).is_ok() {
+                anyhow::bail!(
+                    "VirtIO-Balloon control socket '{}' is already in use by another process",
+                    path.display()
+                );
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+
+        let listener = UnixListener::bind(&path).map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to bind --balloon-ctl '{}': {e}",
+                path.display()
+            )
+        })?;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        listener.set_nonblocking(true)?;
+
+        let wake_pipe = WakePipe::new()?;
+        let waker = wake_pipe.handle();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_t = Arc::clone(&stop);
+        let state_t = Arc::clone(&self.state);
+        let gen_t = Arc::clone(&self.config_generation);
+        let reclaimed_t = Arc::clone(&self.reclaimed_pages);
+        let reported_t = Arc::clone(&self.reported_bytes);
+
+        let join = thread::Builder::new()
+            .name("vmm-balloon-ctl".to_string())
+            .spawn(move || {
+                run_ctl_worker(
+                    listener,
+                    wake_pipe,
+                    &stop_t,
+                    &state_t,
+                    &gen_t,
+                    &reclaimed_t,
+                    &reported_t,
+                );
+            })?;
+
+        log::info!(
+            "VirtIO-Balloon control socket listening on {}",
+            path.display()
+        );
+        self.ctl_worker = Some(CtlWorker {
+            stop,
+            waker,
+            join: Some(join),
+            socket_path: path,
+        });
+        Ok(())
     }
 
     fn reclaim_guest_range(mem: &GuestMemoryMmap, gpa: u64, len: u64) -> bool {
@@ -199,6 +319,10 @@ impl<B: HypervisorBackend> VirtioDeviceActions for VirtioBalloonDevice<B> {
 
     fn reset(&mut self) -> anyhow::Result<()> {
         log::debug!("VirtIO Balloon reset");
+        let mut state = self.state.lock().expect("Poisoned balloon lock");
+        if state.config.config_space.len() >= 8 {
+            state.config.config_space[4..8].fill(0);
+        }
         Ok(())
     }
 }
@@ -223,6 +347,10 @@ impl<B: HypervisorBackend> VirtioConfigAccess for VirtioBalloonDevice<B> {
         let mut guard = self.state.lock().expect("Poisoned balloon lock");
         f(&mut guard.config)
     }
+
+    fn device_config_generation(&self) -> u8 {
+        self.config_generation.load(Ordering::SeqCst)
+    }
 }
 
 impl<B: HypervisorBackend> VirtioMmioDevice for VirtioBalloonDevice<B> {
@@ -233,6 +361,7 @@ impl<B: HypervisorBackend> VirtioMmioDevice for VirtioBalloonDevice<B> {
             return;
         };
         let pic = state.pic.clone();
+        let injector = state.injector.clone();
         let irq_line = state.irq_line;
         let use_level = state.level_trigger;
 
@@ -260,8 +389,227 @@ impl<B: HypervisorBackend> VirtioMmioDevice for VirtioBalloonDevice<B> {
                 default_signal_interrupt(&mut state.config, pic.as_ref(), irq_line);
             }
             drop(state);
-            if let Some(inj) = self.injector.as_ref() {
+            if let Some(inj) = injector.as_ref() {
                 let _ = inj.kick();
+            }
+        }
+    }
+}
+
+fn read_stats<B: HypervisorBackend>(
+    state: &Mutex<SharedState<B>>,
+    reclaimed_pages: &AtomicU64,
+    reported_bytes: &AtomicU64,
+) -> BalloonStats {
+    let guard = state.lock().expect("Poisoned balloon lock");
+    let cfg = &guard.config.config_space;
+    let num_pages = cfg
+        .get(0..4)
+        .and_then(|s| s.try_into().ok())
+        .map_or(0, u32::from_le_bytes);
+    let actual_pages = cfg
+        .get(4..8)
+        .and_then(|s| s.try_into().ok())
+        .map_or(0, u32::from_le_bytes);
+    BalloonStats {
+        num_pages,
+        actual_pages,
+        reclaimed_pages: reclaimed_pages.load(Ordering::Relaxed),
+        reported_bytes: reported_bytes.load(Ordering::Relaxed),
+    }
+}
+
+const VIRTIO_STATUS_DRIVER_OK: u8 = 0x04;
+
+fn apply_num_pages<B: HypervisorBackend>(
+    state: &Mutex<SharedState<B>>,
+    config_generation: &AtomicU8,
+    num_pages: u32,
+) {
+    let mut guard = state.lock().expect("Poisoned balloon lock");
+    if guard.config.config_space.len() >= 4 {
+        guard.config.config_space[0..4].copy_from_slice(&num_pages.to_le_bytes());
+    }
+    config_generation.fetch_add(1, Ordering::SeqCst);
+    if (guard.config.device_status & VIRTIO_STATUS_DRIVER_OK) == 0 {
+        return;
+    }
+    let pic = guard.pic.clone();
+    let injector = guard.injector.clone();
+    let irq_line = guard.irq_line;
+    let level_trigger = guard.level_trigger;
+    signal_config_change_interrupt(&mut guard.config, pic.as_ref(), irq_line, level_trigger);
+    drop(guard);
+    if let Some(inj) = injector.as_ref() {
+        let _ = inj.kick();
+    }
+}
+
+fn handle_ctl_command<B: HypervisorBackend>(
+    line: &str,
+    state: &Mutex<SharedState<B>>,
+    config_generation: &AtomicU8,
+    reclaimed_pages: &AtomicU64,
+    reported_bytes: &AtomicU64,
+) -> String {
+    let mut parts = line.split_whitespace();
+    let Some(cmd) = parts.next() else {
+        return "ERR empty command\n".to_string();
+    };
+    match cmd {
+        "STATS" => {
+            if parts.next().is_some() {
+                return "ERR usage: STATS\n".to_string();
+            }
+            let s = read_stats(state, reclaimed_pages, reported_bytes);
+            format!(
+                "OK num_pages={} actual_pages={} reclaimed_pages={} reported_bytes={}\n",
+                s.num_pages, s.actual_pages, s.reclaimed_pages, s.reported_bytes
+            )
+        }
+        "SET" => {
+            let Some(mib_str) = parts.next() else {
+                return "ERR usage: SET <mib>\n".to_string();
+            };
+            if parts.next().is_some() {
+                return "ERR usage: SET <mib>\n".to_string();
+            }
+            let Ok(mib) = mib_str.parse::<u64>() else {
+                return "ERR invalid MiB value\n".to_string();
+            };
+            let Some(pages_u64) = mib.checked_mul(256) else {
+                return "ERR target out of range\n".to_string();
+            };
+            let Ok(pages) = u32::try_from(pages_u64) else {
+                return "ERR target out of range\n".to_string();
+            };
+            apply_num_pages(state, config_generation, pages);
+            format!("OK {pages}\n")
+        }
+        "SET_PAGES" => {
+            let Some(pages_str) = parts.next() else {
+                return "ERR usage: SET_PAGES <pages>\n".to_string();
+            };
+            if parts.next().is_some() {
+                return "ERR usage: SET_PAGES <pages>\n".to_string();
+            }
+            let Ok(pages) = pages_str.parse::<u32>() else {
+                return "ERR invalid page count\n".to_string();
+            };
+            apply_num_pages(state, config_generation, pages);
+            format!("OK {pages}\n")
+        }
+        _ => format!("ERR unknown command '{cmd}'\n"),
+    }
+}
+
+fn handle_ctl_client<B: HypervisorBackend>(
+    mut stream: UnixStream,
+    state: &Mutex<SharedState<B>>,
+    config_generation: &AtomicU8,
+    reclaimed_pages: &AtomicU64,
+    reported_bytes: &AtomicU64,
+) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(CTL_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(CTL_IO_TIMEOUT));
+
+    let mut buf = Vec::with_capacity(64);
+    let mut byte = [0u8; 1];
+    let mut saw_newline = false;
+    while buf.len() <= MAX_CTL_CMD_BYTES {
+        match stream.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    saw_newline = true;
+                    break;
+                }
+                if buf.len() == MAX_CTL_CMD_BYTES {
+                    let _ = stream.write_all(b"ERR command too long\n");
+                    return;
+                }
+                buf.push(byte[0]);
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        }
+    }
+    if buf.is_empty() && !saw_newline {
+        return;
+    }
+    let reply = match std::str::from_utf8(&buf) {
+        Ok(line) => handle_ctl_command(
+            line.trim(),
+            state,
+            config_generation,
+            reclaimed_pages,
+            reported_bytes,
+        ),
+        Err(_) => "ERR invalid UTF-8\n".to_string(),
+    };
+    let _ = stream.write_all(reply.as_bytes());
+}
+
+fn run_ctl_worker<B: HypervisorBackend>(
+    listener: UnixListener,
+    wake_pipe: WakePipe,
+    stop: &AtomicBool,
+    state: &Mutex<SharedState<B>>,
+    config_generation: &AtomicU8,
+    reclaimed_pages: &AtomicU64,
+    reported_bytes: &AtomicU64,
+) {
+    let mut pollfds = [
+        libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wake_pipe.rx_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+
+    while !stop.load(Ordering::Acquire) {
+        pollfds[0].revents = 0;
+        pollfds[1].revents = 0;
+
+        // SAFETY: `pollfds` is a valid stack array of 2 initialized `pollfd` entries.
+        let rc = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, -1) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            log::error!("VirtIO-Balloon ctl poll error: {err}");
+            break;
+        }
+        if (pollfds[1].revents & libc::POLLIN) != 0 {
+            wake_pipe.drain();
+        }
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        if (pollfds[0].revents & libc::POLLIN) != 0 {
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => handle_ctl_client(
+                        stream,
+                        state,
+                        config_generation,
+                        reclaimed_pages,
+                        reported_bytes,
+                    ),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        log::warn!("VirtIO-Balloon ctl accept error: {e}");
+                        break;
+                    }
+                }
             }
         }
     }
@@ -415,5 +763,68 @@ mod tests {
                 "free page reporting must reclaim guest range"
             );
         }
+    }
+
+    #[test]
+    fn test_balloon_dynamic_set_target_config_irq_and_ctl_socket() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+        use std::sync::atomic::Ordering;
+
+        let sock_path = std::env::temp_dir().join(format!(
+            "vmm-balloon-ctl-test-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+
+        let mut dev = VirtioBalloonDevice::<MockBackend>::new().unwrap();
+        dev.set_level_trigger(true);
+        dev.with_config(|cfg| cfg.device_status = VIRTIO_STATUS_DRIVER_OK);
+        dev.start_control_socket(sock_path.clone()).unwrap();
+
+        // 1. Direct set_num_pages updates config_space[0..4], bumps config_generation, and sets ISR bit 1 (0x2).
+        assert_eq!(dev.device_config_generation(), 0);
+        dev.set_num_pages(1024);
+        assert_eq!(dev.device_config_generation(), 1);
+        dev.with_config(|cfg| {
+            let num_pages = u32::from_le_bytes(cfg.config_space[0..4].try_into().unwrap());
+            assert_eq!(num_pages, 1024);
+            assert_eq!(cfg.interrupt_status.load(Ordering::SeqCst) & 0x2, 0x2);
+            // Simulate guest writing `actual = 512` to config_space[4..8]
+            cfg.config_space[4..8].copy_from_slice(&512u32.to_le_bytes());
+        });
+
+        // 2. Control socket: STATS, SET 64, SET_PAGES 2048, and invalid command handling
+        let send_cmd = |cmd: &str| -> String {
+            let mut stream = UnixStream::connect(&sock_path).unwrap();
+            stream.write_all(cmd.as_bytes()).unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            line
+        };
+
+        let stats = send_cmd("STATS\n");
+        assert!(
+            stats.starts_with("OK num_pages=1024 actual_pages=512 "),
+            "unexpected STATS reply: {stats:?}"
+        );
+
+        let set_mib = send_cmd("SET 64\n");
+        assert_eq!(set_mib.trim(), "OK 16384");
+        assert_eq!(dev.device_config_generation(), 2);
+        assert_eq!(dev.stats().num_pages, 16384);
+
+        let set_pages = send_cmd("SET_PAGES 2048\n");
+        assert_eq!(set_pages.trim(), "OK 2048");
+        assert_eq!(dev.device_config_generation(), 3);
+        assert_eq!(dev.stats().num_pages, 2048);
+
+        let bad = send_cmd("BOGUS\n");
+        assert!(bad.starts_with("ERR "), "expected ERR, got {bad:?}");
+
+        // 3. Dropping the device stops the ctl thread and unlinks the socket
+        drop(dev);
+        assert!(!sock_path.exists(), "control socket must be unlinked on Drop");
     }
 }

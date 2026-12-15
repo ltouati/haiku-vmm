@@ -55,6 +55,10 @@ pub trait VirtioConfigAccess {
     fn with_config<F, R>(&self, f: F) -> R
     where
         F: FnOnce(&mut VirtioConfig<Queue>) -> R;
+
+    fn device_config_generation(&self) -> u8 {
+        0
+    }
 }
 
 // Implement PciDevice for Config Space Access

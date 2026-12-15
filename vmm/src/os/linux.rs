@@ -115,6 +115,7 @@ pub struct Linux64Guest {
     pub net_config: Option<NetConfig>,
     pub cloud_init: Option<CloudInitSeed>,
     pub enable_balloon: bool,
+    pub balloon_ctl_socket: Option<PathBuf>,
     pub vsock_uds_path: Option<PathBuf>,
 }
 
@@ -138,6 +139,7 @@ impl Linux64Guest {
             net_config: None,
             cloud_init: None,
             enable_balloon: false,
+            balloon_ctl_socket: None,
             vsock_uds_path: None,
         }
     }
@@ -169,6 +171,13 @@ impl Linux64Guest {
     #[must_use]
     pub fn with_balloon(mut self, enabled: bool) -> Self {
         self.enable_balloon = enabled;
+        self
+    }
+
+    #[must_use]
+    pub fn with_balloon_ctl(mut self, path: PathBuf) -> Self {
+        self.enable_balloon = true;
+        self.balloon_ctl_socket = Some(path);
         self
     }
 
@@ -985,6 +994,9 @@ impl Linux64Guest {
                 balloon_dev.set_memory(guest_mem.clone());
                 balloon_dev.set_injector(vcpu.injector(), pic.clone(), VIRTIO_BALLOON_IRQ);
                 balloon_dev.set_level_trigger(true);
+                if let Some(ctl_path) = self.balloon_ctl_socket.as_ref() {
+                    balloon_dev.start_control_socket(ctl_path.clone())?;
+                }
 
                 let pic_clone = pic.clone();
                 let params_irq = VIRTIO_BALLOON_IRQ;

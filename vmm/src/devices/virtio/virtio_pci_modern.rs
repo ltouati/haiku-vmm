@@ -303,7 +303,9 @@ where
             }
             0x15 => {
                 if !data.is_empty() {
-                    data[0] = self.config_generation;
+                    data[0] = self
+                        .config_generation
+                        .wrapping_add(self.device.device_config_generation());
                     data[1..].fill(0);
                 }
             }

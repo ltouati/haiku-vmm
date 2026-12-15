@@ -210,21 +210,32 @@ pub fn signal_guest_interrupt<B: HypervisorBackend>(
     irq_line: u8,
     level_trigger: bool,
 ) {
-    if level_trigger {
-        config
-            .interrupt_status
-            .store(1, std::sync::atomic::Ordering::SeqCst);
-        if let Some(pic) = &pic {
-            let mut p = pic.lock().unwrap();
-            p.set_irq(irq_line, true);
+    config
+        .interrupt_status
+        .fetch_or(INTERRUPT_STATUS_USED_RING as u8, std::sync::atomic::Ordering::SeqCst);
+    if let Some(pic) = &pic {
+        let mut p = pic.lock().unwrap();
+        p.set_irq(irq_line, true);
+        if !level_trigger {
+            p.set_irq(irq_line, false);
         }
-    } else {
-        config
-            .interrupt_status
-            .store(1, std::sync::atomic::Ordering::SeqCst);
-        if let Some(pic) = &pic {
-            let mut p = pic.lock().unwrap();
-            p.set_irq(irq_line, true);
+    }
+}
+
+pub fn signal_config_change_interrupt<B: HypervisorBackend>(
+    config: &mut VirtioConfig<Queue>,
+    pic: Option<&Arc<Mutex<Pic<B>>>>,
+    irq_line: u8,
+    level_trigger: bool,
+) {
+    config.interrupt_status.fetch_or(
+        INTERRUPT_STATUS_CONFIG_CHANGED as u8,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    if let Some(pic) = &pic {
+        let mut p = pic.lock().unwrap();
+        p.set_irq(irq_line, true);
+        if !level_trigger {
             p.set_irq(irq_line, false);
         }
     }
