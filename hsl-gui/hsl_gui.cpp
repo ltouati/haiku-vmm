@@ -107,6 +107,9 @@ public:
     }
 
     ~HslGuestView() override {
+        if (bitmap_ != nullptr && Window() != nullptr) {
+            Sync();
+        }
         delete bitmap_;
         bitmap_ = nullptr;
     }
@@ -143,7 +146,7 @@ public:
         BRect dirty(static_cast<float>(dx), static_cast<float>(dy),
                     static_cast<float>(dx + dw - 1), static_cast<float>(dy + dh - 1));
         DrawBitmapAsync(bitmap_, dirty, dirty);
-        Sync();
+        Flush();
     }
 
     void Draw(BRect updateRect) override {
@@ -217,6 +220,14 @@ public:
             case B_KEY_UP:
             case B_UNMAPPED_KEY_DOWN:
             case B_UNMAPPED_KEY_UP: {
+                // Per Wayland spec, do not send duplicate key-press events on OS repeat;
+                // Wayland clients handle key repeat smoothly via wl_keyboard.repeat_info.
+                int32 repeat_count = 0;
+                if ((msg->what == B_KEY_DOWN || msg->what == B_UNMAPPED_KEY_DOWN)
+                    && msg->FindInt32("be:key_repeat", &repeat_count) == B_OK
+                    && repeat_count > 0) {
+                    return;
+                }
                 int32 raw_key = 0;
                 int32 raw_mods = 0;
                 msg->FindInt32("key", &raw_key);
@@ -245,6 +256,9 @@ public:
 
 private:
     void AllocateBitmap(uint32_t w, uint32_t h) {
+        if (bitmap_ != nullptr && Window() != nullptr) {
+            Sync();
+        }
         delete bitmap_;
         bitmap_ = nullptr;
         bmp_w_ = 0;
@@ -579,6 +593,8 @@ private:
 
             int client_fd = ::accept(listen_fd_, nullptr, nullptr);
             if (client_fd < 0) continue;
+            int rcvbuf = 262144;
+            ::setsockopt(client_fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
             HandleConnection(client_fd, self);
             sender_->ClearFd(client_fd);
             ::close(client_fd);

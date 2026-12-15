@@ -52,7 +52,7 @@ pub const VIRTIO_VSOCK_SHUTDOWN_SEND: u32 = 2;
 
 const VSOCK_HDR_LEN: usize = 44;
 const VSOCK_QUEUE_SIZE: u16 = 128;
-const HOST_BUF_ALLOC: u32 = 65536;
+const HOST_BUF_ALLOC: u32 = 262_144;
 const MAX_RX_PAYLOAD: usize = 4096;
 const MAX_TX_PACKET_BYTES: usize = VSOCK_HDR_LEN + 65536;
 const MAX_PENDING_TX_PKTS: usize = 256;
@@ -496,6 +496,23 @@ impl<B: HypervisorBackend> VirtioVsockDevice<B> {
                     let target = PathBuf::from(format!("{}_{}", uds_path.display(), dst_port));
                     if let Ok(stream) = UnixStream::connect(&target) {
                         let _ = stream.set_nonblocking(true);
+                        let sock_buf: libc::c_int = HOST_BUF_ALLOC as libc::c_int;
+                        unsafe {
+                            let _ = libc::setsockopt(
+                                stream.as_raw_fd(),
+                                libc::SOL_SOCKET,
+                                libc::SO_SNDBUF,
+                                (&raw const sock_buf).cast(),
+                                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                            );
+                            let _ = libc::setsockopt(
+                                stream.as_raw_fd(),
+                                libc::SOL_SOCKET,
+                                libc::SO_RCVBUF,
+                                (&raw const sock_buf).cast(),
+                                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                            );
+                        }
                         conns.insert(
                             key,
                             VsockConn::new(

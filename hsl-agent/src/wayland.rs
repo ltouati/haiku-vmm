@@ -13,7 +13,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,7 @@ const AF_VSOCK: libc::c_int = 40;
 const VMADDR_CID_HOST: u32 = 2;
 const MAX_SHM_POOL_SIZE: usize = 256 * 1024 * 1024;
 const MAX_FRAME_STRIP_BYTES: usize = 4 * 1024 * 1024;
+const MAX_QUEUED_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MFD_NOEXEC_SEAL: libc::c_uint = 0x0008;
 const MAX_WL_MSG_SIZE: usize = 4096;
 const MAX_PENDING_FDS: usize = 64;
@@ -328,10 +329,28 @@ impl ClientEventQueue {
     }
 }
 
+struct OutboundQueue {
+    msgs: VecDeque<GuiGuestMsg>,
+    queued_frame_bytes: usize,
+    writer_active: bool,
+}
+
+fn msg_frame_bytes(msg: &GuiGuestMsg) -> usize {
+    match msg {
+        GuiGuestMsg::WindowFrame { pixels, .. } => pixels.len(),
+        _ => 0,
+    }
+}
+
 /// Shared link between all Wayland clients and the single Haiku host GUI renderer connection.
+/// Uses a dedicated async writer thread (`hsl-gui-tx`) so multi-hundred-KiB frame transfers over
+/// VirtIO-Vsock never block `WaylandClient::run` from forwarding keyboard/mouse input events.
 struct SharedHostBridge {
     endpoint: GuiHostEndpoint,
-    writer: Mutex<Option<HostStream>>,
+    connect_lock: Mutex<()>,
+    tx: Mutex<OutboundQueue>,
+    tx_data_cv: Condvar,
+    tx_space_cv: Condvar,
     screen_size: Mutex<(u32, u32)>,
     next_window_id: AtomicU32,
     window_routes: Mutex<HashMap<u32, Arc<ClientEventQueue>>>,
@@ -342,12 +361,24 @@ impl SharedHostBridge {
     fn new(endpoint: GuiHostEndpoint, stop: Arc<AtomicBool>) -> Arc<Self> {
         Arc::new(Self {
             endpoint,
-            writer: Mutex::new(None),
+            connect_lock: Mutex::new(()),
+            tx: Mutex::new(OutboundQueue {
+                msgs: VecDeque::new(),
+                queued_frame_bytes: 0,
+                writer_active: false,
+            }),
+            tx_data_cv: Condvar::new(),
+            tx_space_cv: Condvar::new(),
             screen_size: Mutex::new((1920, 1080)),
             next_window_id: AtomicU32::new(1),
             window_routes: Mutex::new(HashMap::new()),
             stop,
         })
+    }
+
+    fn notify_stop(&self) {
+        self.tx_data_cv.notify_all();
+        self.tx_space_cv.notify_all();
     }
 
     fn alloc_window_id(&self) -> u32 {
@@ -371,13 +402,16 @@ impl SharedHostBridge {
     }
 
     /// Lazily establish the host GUI connection (with `Hello` / `HelloAck` handshake)
-    /// and spawn the host-event reader thread if not already connected.
+    /// and spawn dedicated `hsl-gui-rx` and `hsl-gui-tx` I/O threads if not already connected.
     fn ensure_connected(self: &Arc<Self>) -> io::Result<()> {
-        let mut guard = self
-            .writer
+        if self.tx.lock().is_ok_and(|q| q.writer_active) {
+            return Ok(());
+        }
+        let _connect_guard = self
+            .connect_lock
             .lock()
-            .map_err(|_| io::Error::other("poisoned host writer lock"))?;
-        if guard.is_some() {
+            .map_err(|_| io::Error::other("poisoned host connect lock"))?;
+        if self.tx.lock().is_ok_and(|q| q.writer_active) {
             return Ok(());
         }
 
@@ -414,15 +448,62 @@ impl SharedHostBridge {
         }
 
         let reader_stream = stream.try_clone()?;
-        *guard = Some(stream);
-        drop(guard);
+        {
+            let mut q = self
+                .tx
+                .lock()
+                .map_err(|_| io::Error::other("poisoned host tx lock"))?;
+            q.writer_active = true;
+        }
 
-        let bridge = Arc::clone(self);
+        let rx_bridge = Arc::clone(self);
         thread::Builder::new()
             .name("hsl-gui-rx".into())
-            .spawn(move || bridge.host_reader_loop(reader_stream))
+            .spawn(move || rx_bridge.host_reader_loop(reader_stream))
+            .map_err(io::Error::other)?;
+
+        let tx_bridge = Arc::clone(self);
+        thread::Builder::new()
+            .name("hsl-gui-tx".into())
+            .spawn(move || tx_bridge.host_writer_loop(stream))
             .map_err(io::Error::other)?;
         Ok(())
+    }
+
+    fn host_writer_loop(&self, mut writer: HostStream) {
+        loop {
+            let next = {
+                let Ok(mut q) = self.tx.lock() else {
+                    return;
+                };
+                while q.msgs.is_empty() && q.writer_active && !self.stop.load(Ordering::SeqCst) {
+                    let Ok(guard) = self.tx_data_cv.wait(q) else {
+                        return;
+                    };
+                    q = guard;
+                }
+                if let Some(msg) = q.msgs.pop_front() {
+                    q.queued_frame_bytes =
+                        q.queued_frame_bytes.saturating_sub(msg_frame_bytes(&msg));
+                    self.tx_space_cv.notify_all();
+                    Some(msg)
+                } else {
+                    None
+                }
+            };
+            let Some(msg) = next else {
+                break;
+            };
+            if write_gui_guest_msg(&mut writer, &msg).is_err() {
+                break;
+            }
+        }
+        if let Ok(mut q) = self.tx.lock() {
+            q.writer_active = false;
+            q.msgs.clear();
+            q.queued_frame_bytes = 0;
+            self.tx_space_cv.notify_all();
+        }
     }
 
     fn host_reader_loop(&self, mut reader: HostStream) {
@@ -454,29 +535,85 @@ impl SharedHostBridge {
                 Err(_) => break,
             }
         }
-        // Drop broken writer so subsequent windows can reconnect cleanly if host restarts.
-        if let Ok(mut w) = self.writer.lock() {
-            *w = None;
+        // Mark writer inactive so subsequent windows can reconnect cleanly if host restarts.
+        if let Ok(mut q) = self.tx.lock() {
+            q.writer_active = false;
+            self.tx_data_cv.notify_all();
+            self.tx_space_cv.notify_all();
         }
     }
 
-    fn send(self: &Arc<Self>, msg: &GuiGuestMsg) -> io::Result<()> {
+    fn send(self: &Arc<Self>, msg: GuiGuestMsg) -> io::Result<()> {
         self.ensure_connected()?;
-        let mut guard = self
-            .writer
+        let msg_bytes = msg_frame_bytes(&msg);
+        let mut q = self
+            .tx
             .lock()
-            .map_err(|_| io::Error::other("poisoned host writer lock"))?;
-        let Some(stream) = guard.as_mut() else {
+            .map_err(|_| io::Error::other("poisoned host tx lock"))?;
+
+        // Coalesce back-to-back identical-rect frames in-place so rapid cursor/omnibox
+        // redraws never build up frame latency while an earlier frame is draining.
+        if msg_bytes > 0
+            && let (
+                Some(GuiGuestMsg::WindowFrame {
+                    window_id: prev_wid,
+                    buf_width: prev_bw,
+                    buf_height: prev_bh,
+                    damage_x: prev_dx,
+                    damage_y: prev_dy,
+                    damage_w: prev_dw,
+                    damage_h: prev_dh,
+                    stride: prev_stride,
+                    pixels: prev_pixels,
+                }),
+                GuiGuestMsg::WindowFrame {
+                    window_id,
+                    buf_width,
+                    buf_height,
+                    damage_x,
+                    damage_y,
+                    damage_w,
+                    damage_h,
+                    stride,
+                    pixels,
+                },
+            ) = (q.msgs.back_mut(), &msg)
+            && *prev_wid == *window_id
+            && *prev_bw == *buf_width
+            && *prev_bh == *buf_height
+            && *prev_dx == *damage_x
+            && *prev_dy == *damage_y
+            && *prev_dw == *damage_w
+            && *prev_dh == *damage_h
+            && *prev_stride == *stride
+            && prev_pixels.len() == pixels.len()
+        {
+            prev_pixels.copy_from_slice(pixels);
+            return Ok(());
+        }
+
+        if msg_bytes > 0 {
+            while q.writer_active
+                && !q.msgs.is_empty()
+                && q.queued_frame_bytes.saturating_add(msg_bytes) > MAX_QUEUED_FRAME_BYTES
+                && !self.stop.load(Ordering::SeqCst)
+            {
+                q = self
+                    .tx_space_cv
+                    .wait(q)
+                    .map_err(|_| io::Error::other("poisoned host tx lock"))?;
+            }
+        }
+        if !q.writer_active {
             return Err(io::Error::new(
                 ErrorKind::NotConnected,
                 "GUI host disconnected",
             ));
-        };
-        let res = write_gui_guest_msg(stream, msg);
-        if res.is_err() {
-            *guard = None;
         }
-        res
+        q.queued_frame_bytes = q.queued_frame_bytes.saturating_add(msg_bytes);
+        q.msgs.push_back(msg);
+        self.tx_data_cv.notify_one();
+        Ok(())
     }
 }
 
@@ -624,6 +761,8 @@ struct XdgToplevelState {
     surface_id: u32,
     window_id: u32,
     created_on_host: bool,
+    last_sent_size: (u32, u32),
+    last_crop: (i32, i32),
     title: String,
     app_id: String,
 }
@@ -1084,7 +1223,7 @@ impl WaylandClient {
             self.bridge.unregister_window(wid);
             let _ = self
                 .bridge
-                .send(&GuiGuestMsg::WindowDestroy { window_id: wid });
+                .send(GuiGuestMsg::WindowDestroy { window_id: wid });
         }
         self.window_to_toplevel.clear();
         self.toplevels.clear();
@@ -1485,6 +1624,8 @@ impl WaylandClient {
                         surface_id: surf_id,
                         window_id: wid,
                         created_on_host: false,
+                        last_sent_size: (0, 0),
+                        last_crop: (0, 0),
                         title: String::from("Linux App"),
                         app_id: String::new(),
                     },
@@ -1554,7 +1695,7 @@ impl WaylandClient {
                     self.window_to_toplevel.remove(&tl.window_id);
                     self.bridge.unregister_window(tl.window_id);
                     if tl.created_on_host {
-                        let _ = self.bridge.send(&GuiGuestMsg::WindowDestroy {
+                        let _ = self.bridge.send(GuiGuestMsg::WindowDestroy {
                             window_id: tl.window_id,
                         });
                     }
@@ -1578,7 +1719,7 @@ impl WaylandClient {
                 if let Some(window_id) = notify {
                     let _ = self
                         .bridge
-                        .send(&GuiGuestMsg::WindowTitle { window_id, title });
+                        .send(GuiGuestMsg::WindowTitle { window_id, title });
                 }
             }
             (ObjKind::XdgToplevel, 3) => {
@@ -1591,14 +1732,20 @@ impl WaylandClient {
 
             // xdg_popup destroy
             (ObjKind::XdgPopup, 0) => {
-                let parent_tl = self
-                    .popups
-                    .remove(&obj_id)
+                let removed = self.popups.remove(&obj_id);
+                let parent_tl = removed
+                    .as_ref()
                     .and_then(|p| self.find_toplevel_for_xdg_surface(p.parent_xdg_surface_id));
+                let dirty = removed.and_then(|p| {
+                    let f = self.surfaces.get(&p.surface_id)?.last_frame.as_ref()?;
+                    Some((p.x, p.y, f.width as i32, f.height as i32))
+                });
                 self.objects.remove(&obj_id);
                 self.send_delete_id(obj_id)?;
                 if let Some(tl_id) = parent_tl {
-                    let _ = self.present_toplevel(tl_id, &[]);
+                    let dirty_slice = dirty.map(|r| [r]);
+                    let _ =
+                        self.present_toplevel(tl_id, dirty_slice.as_ref().map(|a| a.as_slice()));
                 }
             }
 
@@ -1692,7 +1839,17 @@ impl WaylandClient {
                 }
             }
             (ObjKind::Subsurface, 0) => {
-                // destroy
+                // destroy: compute old bounding rect before removing so the host cleanly erases it.
+                let parent_tl = self
+                    .subsurfaces
+                    .get(&obj_id)
+                    .and_then(|s| self.find_owning_toplevel(s.parent_id));
+                let dirty = parent_tl.and_then(|tl_id| {
+                    let sub = self.subsurfaces.get(&obj_id)?;
+                    let f = self.surfaces.get(&sub.surface_id)?.last_frame.as_ref()?;
+                    let rects = [(0, 0, f.width as i32, f.height as i32)];
+                    self.translate_surface_damage(tl_id, sub.surface_id, &rects)
+                });
                 if let Some(sub) = self.subsurfaces.remove(&obj_id) {
                     self.surface_to_subsurface.remove(&sub.surface_id);
                     if let Some(ch) = self.surface_children.get_mut(&sub.parent_id) {
@@ -1701,6 +1858,11 @@ impl WaylandClient {
                 }
                 self.objects.remove(&obj_id);
                 self.send_delete_id(obj_id)?;
+                if let Some(tl_id) = parent_tl
+                    && let Some(rects) = dirty
+                {
+                    let _ = self.present_toplevel(tl_id, Some(&rects));
+                }
             }
             (ObjKind::Subsurface, 1) => {
                 // set_position(x, y)
@@ -1760,33 +1922,79 @@ impl WaylandClient {
         Ok(())
     }
 
-    fn snapshot_buffer(&self, buf_id: u32) -> Option<SurfaceFrame> {
-        let info = self.buffers.get(&buf_id)?;
-        let pool = info.pool.borrow();
+    /// Copy only the damaged sub-rectangle from `buf_id` into `surf_id`'s cached frame when
+    /// dimensions match (avoiding multi-megabyte allocations/copies on small typing updates).
+    fn update_surface_frame(&mut self, surf_id: u32, buf_id: u32, damage: &[(i32, i32, i32, i32)]) {
+        let Some(info) = self.buffers.get(&buf_id) else {
+            return;
+        };
+        let (bw, bh, stride, offset, format) = (
+            info.width,
+            info.height,
+            info.stride as usize,
+            info.offset,
+            info.format,
+        );
+        let pool_rc = Rc::clone(&info.pool);
+        let pool = pool_rc.borrow();
         let src = pool.slice();
-        let row_bytes = (info.width as usize).checked_mul(4)?;
-        let total_bytes = row_bytes.checked_mul(info.height as usize)?;
-        let src_stride = info.stride as usize;
-        let mut pixels = vec![0u8; total_bytes];
-        for row in 0..(info.height as usize) {
-            let src_off = info.offset + row * src_stride;
-            let dst_off = row * row_bytes;
-            if src_off + row_bytes <= src.len() {
-                pixels[dst_off..dst_off + row_bytes]
-                    .copy_from_slice(&src[src_off..src_off + row_bytes]);
-                if info.format == WL_SHM_FORMAT_XRGB8888 {
-                    for px in pixels[dst_off..dst_off + row_bytes].as_chunks_mut::<4>().0 {
+        let Some(dst_stride) = (bw as usize).checked_mul(4) else {
+            return;
+        };
+        let Some(total_bytes) = dst_stride.checked_mul(bh as usize) else {
+            return;
+        };
+
+        let Some(surf) = self.surfaces.get_mut(&surf_id) else {
+            return;
+        };
+
+        let can_reuse = surf
+            .last_frame
+            .as_ref()
+            .is_some_and(|f| f.width == bw && f.height == bh && f.pixels.len() == total_bytes);
+
+        let (dx, dy, dw, dh) = if can_reuse && !damage.is_empty() {
+            compute_clipped_damage(bw, bh, damage)
+        } else {
+            (0, 0, bw, bh)
+        };
+        if dw == 0 || dh == 0 {
+            return;
+        }
+
+        let frame = if can_reuse {
+            let f = surf.last_frame.as_mut().unwrap();
+            f.format = format;
+            f
+        } else {
+            surf.last_frame = Some(SurfaceFrame {
+                width: bw,
+                height: bh,
+                format,
+                pixels: vec![0u8; total_bytes],
+            });
+            surf.last_frame.as_mut().unwrap()
+        };
+
+        let copy_bytes = (dw as usize) * 4;
+        for row in 0..(dh as usize) {
+            let y = (dy as usize) + row;
+            let src_off = offset + y * stride + (dx as usize) * 4;
+            let dst_off = y * dst_stride + (dx as usize) * 4;
+            if src_off + copy_bytes <= src.len() && dst_off + copy_bytes <= frame.pixels.len() {
+                frame.pixels[dst_off..dst_off + copy_bytes]
+                    .copy_from_slice(&src[src_off..src_off + copy_bytes]);
+                if format == WL_SHM_FORMAT_XRGB8888 {
+                    for px in frame.pixels[dst_off..dst_off + copy_bytes]
+                        .as_chunks_mut::<4>()
+                        .0
+                    {
                         px[3] = 0xFF;
                     }
                 }
             }
         }
-        Some(SurfaceFrame {
-            width: info.width,
-            height: info.height,
-            format: info.format,
-            pixels,
-        })
     }
 
     fn find_toplevel_for_xdg_surface(&self, mut xs_id: u32) -> Option<u32> {
@@ -1852,11 +2060,13 @@ impl WaylandClient {
         wid: u32,
         buf_size: (u32, u32),
         damage: (u32, u32, u32, u32),
+        src_origin: (u32, u32),
         src_pixels: &[u8],
         src_stride: usize,
     ) {
         let (buf_w, buf_h) = buf_size;
         let (dx, dy, dw, dh) = damage;
+        let (src_x, src_y) = src_origin;
         if dw == 0 || dh == 0 {
             return;
         }
@@ -1867,14 +2077,14 @@ impl WaylandClient {
             let strip_h = (dh - y_off).min(max_rows_per_strip);
             let mut pixels = vec![0u8; row_bytes * (strip_h as usize)];
             for row in 0..(strip_h as usize) {
-                let src_off = ((dy + y_off) as usize + row) * src_stride + (dx as usize) * 4;
+                let src_off = ((src_y + y_off) as usize + row) * src_stride + (src_x as usize) * 4;
                 let dst_off = row * row_bytes;
                 if src_off + row_bytes <= src_pixels.len() {
                     pixels[dst_off..dst_off + row_bytes]
                         .copy_from_slice(&src_pixels[src_off..src_off + row_bytes]);
                 }
             }
-            let _ = self.bridge.send(&GuiGuestMsg::WindowFrame {
+            let _ = self.bridge.send(GuiGuestMsg::WindowFrame {
                 window_id: wid,
                 buf_width: buf_w,
                 buf_height: buf_h,
@@ -1892,12 +2102,19 @@ impl WaylandClient {
     fn present_toplevel(
         &mut self,
         tl_id: u32,
-        root_damage: &[(i32, i32, i32, i32)],
+        window_damage: Option<&[(i32, i32, i32, i32)]>,
     ) -> io::Result<()> {
-        let Some((root_surf_id, root_xs_id, wid)) = self
-            .toplevels
-            .get(&tl_id)
-            .map(|t| (t.surface_id, t.xdg_surface_id, t.window_id))
+        let Some((root_surf_id, root_xs_id, wid, created, last_size, last_crop)) =
+            self.toplevels.get(&tl_id).map(|t| {
+                (
+                    t.surface_id,
+                    t.xdg_surface_id,
+                    t.window_id,
+                    t.created_on_host,
+                    t.last_sent_size,
+                    t.last_crop,
+                )
+            })
         else {
             return Ok(());
         };
@@ -1958,58 +2175,80 @@ impl WaylandClient {
             _ => (0, 0, base_w, base_h),
         };
 
-        // Fast path: single root surface with no subsurfaces, no popups, and no CSD crop.
-        if !has_sub_frames
-            && !has_popup_frames
-            && crop_x == 0
-            && crop_y == 0
-            && out_w == base_w
-            && out_h == base_h
-        {
-            self.ensure_host_window_created(tl_id, out_w, out_h);
+        let force_full = !created || last_size != (out_w, out_h) || last_crop != (crop_x, crop_y);
+        let (dx, dy, dw, dh) = if force_full {
+            (0, 0, out_w, out_h)
+        } else if let Some(rects) = window_damage {
+            compute_clipped_damage(out_w, out_h, rects)
+        } else {
+            (0, 0, out_w, out_h)
+        };
+        if dw == 0 || dh == 0 {
+            return Ok(());
+        }
+
+        self.ensure_host_window_created(tl_id, out_w, out_h);
+        if let Some(tl) = self.toplevels.get_mut(&tl_id) {
+            tl.last_sent_size = (out_w, out_h);
+            tl.last_crop = (crop_x, crop_y);
+        }
+
+        // Fast zero-allocation partial-damage path: single root surface (even with CSD crop!).
+        if !has_sub_frames && !has_popup_frames {
             if let Some(frame) = self
                 .surfaces
                 .get(&root_surf_id)
                 .and_then(|s| s.last_frame.as_ref())
             {
-                let damage = compute_clipped_damage(out_w, out_h, root_damage);
+                let src_x = (crop_x as u32).saturating_add(dx);
+                let src_y = (crop_y as u32).saturating_add(dy);
                 self.send_frame_strips(
                     wid,
                     (out_w, out_h),
-                    damage,
+                    (dx, dy, dw, dh),
+                    (src_x, src_y),
                     &frame.pixels,
-                    (out_w as usize) * 4,
+                    (frame.width as usize) * 4,
                 );
             }
             return Ok(());
         }
 
-        self.ensure_host_window_created(tl_id, out_w, out_h);
-
-        let canvas_stride = (out_w as usize) * 4;
-        let mut canvas = vec![0u8; canvas_stride * (out_h as usize)];
-        for px in canvas.as_chunks_mut::<4>().0 {
+        // Composite ONLY the dirty rectangle `(dx, dy, dw, dh)` into a minimal region buffer.
+        let region_stride = (dw as usize) * 4;
+        let mut region = vec![0u8; region_stride * (dh as usize)];
+        for px in region.as_chunks_mut::<4>().0 {
             *px = [0xFF, 0xFF, 0xFF, 0xFF];
         }
 
+        let dx_i = dx as i32;
+        let dy_i = dy as i32;
         if let Some(root_f) = self
             .surfaces
             .get(&root_surf_id)
             .and_then(|s| s.last_frame.as_ref())
             && (root_f.width > 1 || root_f.height > 1)
         {
-            blit_frame_into_canvas(&mut canvas, out_w, out_h, root_f, -crop_x, -crop_y, false);
+            blit_frame_into_canvas(
+                &mut region,
+                dw,
+                dh,
+                root_f,
+                -crop_x - dx_i,
+                -crop_y - dy_i,
+                false,
+            );
         }
         for &(sid, ox, oy) in &sub_layers {
             if let Some(f) = self.surfaces.get(&sid).and_then(|s| s.last_frame.as_ref()) {
                 let blend = f.format == WL_SHM_FORMAT_ARGB8888;
                 blit_frame_into_canvas(
-                    &mut canvas,
-                    out_w,
-                    out_h,
+                    &mut region,
+                    dw,
+                    dh,
                     f,
-                    ox.saturating_sub(crop_x),
-                    oy.saturating_sub(crop_y),
+                    ox.saturating_sub(crop_x).saturating_sub(dx_i),
+                    oy.saturating_sub(crop_y).saturating_sub(dy_i),
                     blend,
                 );
             }
@@ -2018,16 +2257,25 @@ impl WaylandClient {
         for &(sid, ox, oy) in &popup_layers {
             if let Some(f) = self.surfaces.get(&sid).and_then(|s| s.last_frame.as_ref()) {
                 let blend = f.format == WL_SHM_FORMAT_ARGB8888;
-                blit_frame_into_canvas(&mut canvas, out_w, out_h, f, ox, oy, blend);
+                blit_frame_into_canvas(
+                    &mut region,
+                    dw,
+                    dh,
+                    f,
+                    ox.saturating_sub(dx_i),
+                    oy.saturating_sub(dy_i),
+                    blend,
+                );
             }
         }
 
         self.send_frame_strips(
             wid,
             (out_w, out_h),
-            (0, 0, out_w, out_h),
-            &canvas,
-            canvas_stride,
+            (dx, dy, dw, dh),
+            (0, 0),
+            &region,
+            region_stride,
         );
         Ok(())
     }
@@ -2069,8 +2317,76 @@ impl WaylandClient {
             None
         };
         if let Some(msg) = create_msg {
-            let _ = self.bridge.send(&msg);
+            let _ = self.bridge.send(msg);
         }
+    }
+
+    /// Translate `damage_rects` from `surf_id` local coordinates into the cropped
+    /// toplevel window coordinate space (`None` means full-window repaint).
+    fn translate_surface_damage(
+        &self,
+        tl_id: u32,
+        surf_id: u32,
+        damage_rects: &[(i32, i32, i32, i32)],
+    ) -> Option<Vec<(i32, i32, i32, i32)>> {
+        let tl = self.toplevels.get(&tl_id)?;
+        let (crop_x, crop_y) = match self
+            .xdg_surfaces
+            .get(&tl.xdg_surface_id)
+            .and_then(|xs| xs.window_geometry)
+        {
+            Some((gx, gy, gw, gh)) if gx >= 0 && gy >= 0 && gw >= 2 && gh >= 2 => (gx, gy),
+            _ => (0, 0),
+        };
+
+        let (off_x, off_y) = if surf_id == tl.surface_id {
+            (-crop_x, -crop_y)
+        } else if let Some(pop) = self.popups.values().find(|p| p.surface_id == surf_id) {
+            (pop.x, pop.y)
+        } else {
+            let mut cur = surf_id;
+            let mut ox = 0i32;
+            let mut oy = 0i32;
+            for _ in 0..16 {
+                let Some(&sub_id) = self.surface_to_subsurface.get(&cur) else {
+                    break;
+                };
+                let Some(sub) = self.subsurfaces.get(&sub_id) else {
+                    break;
+                };
+                ox = ox.saturating_add(sub.x);
+                oy = oy.saturating_add(sub.y);
+                cur = sub.parent_id;
+                if cur == tl.surface_id {
+                    break;
+                }
+            }
+            if cur == tl.surface_id {
+                (ox.saturating_sub(crop_x), oy.saturating_sub(crop_y))
+            } else {
+                let pop = self.popups.values().find(|p| p.surface_id == cur)?;
+                (ox.saturating_add(pop.x), oy.saturating_add(pop.y))
+            }
+        };
+
+        if damage_rects.is_empty() {
+            if surf_id != tl.surface_id
+                && let Some(f) = self
+                    .surfaces
+                    .get(&surf_id)
+                    .and_then(|s| s.last_frame.as_ref())
+            {
+                return Some(vec![(off_x, off_y, f.width as i32, f.height as i32)]);
+            }
+            return None;
+        }
+
+        Some(
+            damage_rects
+                .iter()
+                .map(|&(x, y, w, h)| (x.saturating_add(off_x), y.saturating_add(off_y), w, h))
+                .collect(),
+        )
     }
 
     fn handle_surface_commit(&mut self, surf_id: u32) -> io::Result<()> {
@@ -2084,24 +2400,35 @@ impl WaylandClient {
             (pb, dmg, cbs, surf.xdg_surface_id)
         };
 
-        // Commit pending positions for any direct child subsurfaces (per Wayland spec).
+        // Commit pending positions for any direct child subsurfaces (per Wayland spec),
+        // tracking whether any subsurface moved so its previous location is also repainted.
+        let mut subsurface_moved = false;
         if let Some(children) = self.surface_children.get(&surf_id).cloned() {
             for sub_id in children {
-                if let Some(sub) = self.subsurfaces.get_mut(&sub_id) {
+                if let Some(sub) = self.subsurfaces.get_mut(&sub_id)
+                    && (sub.x != sub.pending_x || sub.y != sub.pending_y)
+                {
                     sub.x = sub.pending_x;
                     sub.y = sub.pending_y;
+                    subsurface_moved = true;
                 }
             }
         }
 
-        // Snapshot committed buffer and immediately release it to the client.
+        // Snapshot committed buffer (partial copy when dimensions match!) and immediately release.
+        // Record previous frame dimensions so shrinking/unmapping a popup or subsurface also
+        // repaints the newly exposed pixels underneath it.
+        let old_dims = self
+            .surfaces
+            .get(&surf_id)
+            .and_then(|s| s.last_frame.as_ref())
+            .map(|f| (f.width, f.height));
+        let mut committed_new_frame = false;
         if let Some(opt_buf) = pending_buf {
             match opt_buf {
                 Some(buf_id) => {
-                    let frame = self.snapshot_buffer(buf_id);
-                    if let Some(surf) = self.surfaces.get_mut(&surf_id) {
-                        surf.last_frame = frame;
-                    }
+                    self.update_surface_frame(surf_id, buf_id, &damage_rects);
+                    committed_new_frame = true;
                     let rel = WlMsgWriter::new(buf_id, 0);
                     self.send_wl(rel.finish())?;
                 }
@@ -2109,9 +2436,15 @@ impl WaylandClient {
                     if let Some(surf) = self.surfaces.get_mut(&surf_id) {
                         surf.last_frame = None;
                     }
+                    committed_new_frame = true;
                 }
             }
         }
+        let new_dims = self
+            .surfaces
+            .get(&surf_id)
+            .and_then(|s| s.last_frame.as_ref())
+            .map(|f| (f.width, f.height));
 
         // Send initial xdg_toplevel.configure + wl_surface.enter(output) on first commit.
         if let Some(xs_id) = xdg_surface_id {
@@ -2141,18 +2474,25 @@ impl WaylandClient {
             }
         }
 
-        // Present owning toplevel (whether this commit was on the root, a subsurface, or a popup).
-        if let Some(tl_id) = self.find_owning_toplevel(surf_id) {
-            let dmg = if self
-                .toplevels
-                .get(&tl_id)
-                .is_some_and(|t| t.surface_id == surf_id)
-            {
-                damage_rects.as_slice()
+        // Present owning toplevel using ONLY the translated dirty rectangle for sub-ms updates!
+        if (committed_new_frame || !damage_rects.is_empty() || subsurface_moved)
+            && let Some(tl_id) = self.find_owning_toplevel(surf_id)
+        {
+            let translated_damage = if subsurface_moved {
+                None
+            } else if old_dims != new_dims {
+                let mut combined = damage_rects;
+                if let Some((ow, oh)) = old_dims {
+                    combined.push((0, 0, ow as i32, oh as i32));
+                }
+                if let Some((nw, nh)) = new_dims {
+                    combined.push((0, 0, nw as i32, nh as i32));
+                }
+                self.translate_surface_damage(tl_id, surf_id, &combined)
             } else {
-                &[]
+                self.translate_surface_damage(tl_id, surf_id, &damage_rects)
             };
-            self.present_toplevel(tl_id, dmg)?;
+            self.present_toplevel(tl_id, translated_damage.as_deref())?;
         }
 
         // Fire any pending wl_surface.frame callbacks so smooth animations continue.
@@ -2492,6 +2832,7 @@ fn compute_clipped_damage(
 pub struct WaylandBridge {
     socket_path: PathBuf,
     stop: Arc<AtomicBool>,
+    bridge: Arc<SharedHostBridge>,
     accept_thread: Option<JoinHandle<()>>,
 }
 
@@ -2511,6 +2852,7 @@ impl WaylandBridge {
 
         let stop = Arc::new(AtomicBool::new(false));
         let bridge = SharedHostBridge::new(host_endpoint, Arc::clone(&stop));
+        let bridge_bg = Arc::clone(&bridge);
         let stop_bg = Arc::clone(&stop);
 
         let accept_thread = thread::Builder::new()
@@ -2520,7 +2862,7 @@ impl WaylandBridge {
                     match listener.accept() {
                         Ok((stream, _)) => {
                             let _ = stream.set_nonblocking(true);
-                            let b = Arc::clone(&bridge);
+                            let b = Arc::clone(&bridge_bg);
                             let s = Arc::clone(&stop_bg);
                             let _ = thread::Builder::new().name("hsl-wl-client".into()).spawn(
                                 move || {
@@ -2542,6 +2884,7 @@ impl WaylandBridge {
         Ok(Self {
             socket_path,
             stop,
+            bridge,
             accept_thread: Some(accept_thread),
         })
     }
@@ -2555,6 +2898,7 @@ impl WaylandBridge {
 impl Drop for WaylandBridge {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.bridge.notify_stop();
         if let Some(h) = self.accept_thread.take() {
             let _ = h.join();
         }
@@ -2658,8 +3002,33 @@ mod tests {
                 other => panic!("expected WindowCreate, got {other:?}"),
             };
 
-            let frame = read_gui_guest_msg(&mut conn).unwrap();
-            match frame {
+            // First commit populates the entire freshly created host bitmap (4x4).
+            let frame1 = read_gui_guest_msg(&mut conn).unwrap();
+            match frame1 {
+                GuiGuestMsg::WindowFrame {
+                    window_id,
+                    buf_width,
+                    buf_height,
+                    damage_x,
+                    damage_y,
+                    damage_w,
+                    damage_h,
+                    stride,
+                    pixels,
+                } => {
+                    assert_eq!(window_id, wid);
+                    assert_eq!((buf_width, buf_height), (4, 4));
+                    assert_eq!((damage_x, damage_y, damage_w, damage_h), (0, 0, 4, 4));
+                    assert_eq!(stride, 16);
+                    // XRGB8888 input had alpha=0x00; bridge must force alpha=0xFF.
+                    assert_eq!(pixels, [0xAA, 0xBB, 0xCC, 0xFF].repeat(16));
+                }
+                other => panic!("expected initial full WindowFrame, got {other:?}"),
+            }
+
+            // Second commit with damage_buffer(1, 1, 2, 2) must ship ONLY the 2x2 patch.
+            let frame2 = read_gui_guest_msg(&mut conn).unwrap();
+            match frame2 {
                 GuiGuestMsg::WindowFrame {
                     window_id,
                     buf_width,
@@ -2675,10 +3044,9 @@ mod tests {
                     assert_eq!((buf_width, buf_height), (4, 4));
                     assert_eq!((damage_x, damage_y, damage_w, damage_h), (1, 1, 2, 2));
                     assert_eq!(stride, 8);
-                    // XRGB8888 input had alpha=0x00; bridge must force alpha=0xFF.
                     assert_eq!(pixels, [0xAA, 0xBB, 0xCC, 0xFF].repeat(4));
                 }
-                other => panic!("expected WindowFrame, got {other:?}"),
+                other => panic!("expected partial WindowFrame, got {other:?}"),
             }
 
             // Send host resize, click, key press, and close back to the Linux Wayland client.
@@ -2849,16 +3217,22 @@ mod tests {
             .u32(WL_SHM_FORMAT_XRGB8888);
         send_with_opt_fd(cfd, &cb.finish(), None).unwrap();
 
-        // attach(31, 0, 0) + damage_buffer(1, 1, 2, 2) + frame(32) + commit
+        // First commit: attach(31, 0, 0) + frame(32) + commit (full initial frame).
         let mut att = WlMsgWriter::new(20, 1);
         att.u32(31).i32(0).i32(0);
         send_with_opt_fd(cfd, &att.finish(), None).unwrap();
-        let mut dmg = WlMsgWriter::new(20, 9);
-        dmg.i32(1).i32(1).i32(2).i32(2);
-        send_with_opt_fd(cfd, &dmg.finish(), None).unwrap();
         let mut frm = WlMsgWriter::new(20, 3);
         frm.u32(32);
         send_with_opt_fd(cfd, &frm.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(20, 6).finish(), None).unwrap();
+
+        // Second commit: attach(31, 0, 0) + damage_buffer(1, 1, 2, 2) + commit (partial 2x2 patch).
+        let mut att2 = WlMsgWriter::new(20, 1);
+        att2.u32(31).i32(0).i32(0);
+        send_with_opt_fd(cfd, &att2.finish(), None).unwrap();
+        let mut dmg = WlMsgWriter::new(20, 9);
+        dmg.i32(1).i32(1).i32(2).i32(2);
+        send_with_opt_fd(cfd, &dmg.finish(), None).unwrap();
         send_with_opt_fd(cfd, &WlMsgWriter::new(20, 6).finish(), None).unwrap();
 
         // 4. Verify client receives buffer.release, frame.done, configure(640x480), pointer click, key 30, close
@@ -3143,6 +3517,25 @@ mod tests {
                         },
                     )
                     .unwrap();
+                    // Second commit carries a small 3x2 damage rect at raw (6, 4) -> cropped (4, 3)!
+                    let partial = read_gui_guest_msg(&mut s).unwrap();
+                    match partial {
+                        GuiGuestMsg::WindowFrame {
+                            buf_width,
+                            buf_height,
+                            damage_x,
+                            damage_y,
+                            damage_w,
+                            damage_h,
+                            pixels,
+                            ..
+                        } => {
+                            assert_eq!((buf_width, buf_height), (10, 8));
+                            assert_eq!((damage_x, damage_y, damage_w, damage_h), (4, 3, 3, 2));
+                            assert_eq!(pixels.len(), 3 * 2 * 4);
+                        }
+                        other => panic!("expected partial WindowFrame, got {other:?}"),
+                    }
                 }
                 other => panic!("expected WindowCreate(10,8), got {other:?}"),
             }
@@ -3281,9 +3674,349 @@ mod tests {
         }
         assert!(saw_shifted_motion);
 
+        // Second commit with small damage_buffer(6, 4, 3, 2) -> must ship ONLY a 3x2 patch at (4, 3)!
+        let mut ar2 = WlMsgWriter::new(20, 1);
+        ar2.u32(32).i32(0).i32(0);
+        send_with_opt_fd(cfd, &ar2.finish(), None).unwrap();
+        let mut dmg2 = WlMsgWriter::new(20, 9);
+        dmg2.i32(6).i32(4).i32(3).i32(2);
+        send_with_opt_fd(cfd, &dmg2.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(20, 6).finish(), None).unwrap();
+        let mut saw_release2 = false;
+        for _ in 0..8 {
+            let (oid, op, _, _) = wl_recv_one(cfd);
+            if oid == 32 && op == 0 {
+                saw_release2 = true;
+                break;
+            }
+        }
+        assert!(saw_release2);
+
         drop(client);
         host_thread.join().unwrap();
         drop(bridge);
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_wayland_popup_shrink_and_destroy_partial_damage() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "hsl-wl-popshrink-test-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let host_sock = tmp_dir.join("host-gui.sock");
+        let wl_sock = tmp_dir.join("wayland-0");
+
+        let host_listener = UnixListener::bind(&host_sock).unwrap();
+        let bridge =
+            WaylandBridge::start(wl_sock.clone(), GuiHostEndpoint::Unix(host_sock.clone()))
+                .expect("start WaylandBridge");
+
+        let host_thread = thread::spawn(move || {
+            let (mut conn, _) = host_listener.accept().unwrap();
+            let _ = read_gui_guest_msg(&mut conn).unwrap();
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::HelloAck {
+                    version: GUI_PROTOCOL_VERSION,
+                    ok: true,
+                    screen_width: 1920,
+                    screen_height: 1080,
+                },
+            )
+            .unwrap();
+
+            // 1. WindowCreate 20x16 + initial full root frame (blue: B=0xFF, G=0, R=0, A=0xFF).
+            let _ = read_gui_guest_msg(&mut conn).unwrap();
+            let f1 = read_gui_guest_msg(&mut conn).unwrap();
+            match f1 {
+                GuiGuestMsg::WindowFrame {
+                    damage_x,
+                    damage_y,
+                    damage_w,
+                    damage_h,
+                    ..
+                } => assert_eq!((damage_x, damage_y, damage_w, damage_h), (0, 0, 20, 16)),
+                other => panic!("expected initial root WindowFrame, got {other:?}"),
+            }
+
+            // 2. Popup opens at (4, 3) with size 6x6 (green) -> ONLY (4, 3, 6, 6) shipped!
+            let f2 = read_gui_guest_msg(&mut conn).unwrap();
+            match f2 {
+                GuiGuestMsg::WindowFrame {
+                    damage_x,
+                    damage_y,
+                    damage_w,
+                    damage_h,
+                    pixels,
+                    ..
+                } => {
+                    assert_eq!((damage_x, damage_y, damage_w, damage_h), (4, 3, 6, 6));
+                    assert_eq!(&pixels[0..4], &[0x00, 0xFF, 0x00, 0xFF]);
+                }
+                other => panic!("expected popup open partial WindowFrame, got {other:?}"),
+            }
+
+            // 3. Popup shrinks to 6x2 (red) -> dirty rect MUST cover old 6x6 at (4, 3) so rows 2..6
+            //    revert to blue root pixels while rows 0..2 are red!
+            let f3 = read_gui_guest_msg(&mut conn).unwrap();
+            match f3 {
+                GuiGuestMsg::WindowFrame {
+                    damage_x,
+                    damage_y,
+                    damage_w,
+                    damage_h,
+                    pixels,
+                    ..
+                } => {
+                    assert_eq!((damage_x, damage_y, damage_w, damage_h), (4, 3, 6, 6));
+                    // Row 0 of patch (popup red)
+                    assert_eq!(&pixels[0..4], &[0x00, 0x00, 0xFF, 0xFF]);
+                    // Row 3 of patch (exposed root blue)
+                    let row3 = 3 * 6 * 4;
+                    assert_eq!(&pixels[row3..row3 + 4], &[0xFF, 0x00, 0x00, 0xFF]);
+                }
+                other => panic!("expected popup shrink partial WindowFrame, got {other:?}"),
+            }
+
+            // 4. Popup destroyed -> dirty rect MUST cover ONLY (4, 3, 6, 2) restored to blue!
+            let f4 = read_gui_guest_msg(&mut conn).unwrap();
+            match f4 {
+                GuiGuestMsg::WindowFrame {
+                    damage_x,
+                    damage_y,
+                    damage_w,
+                    damage_h,
+                    pixels,
+                    ..
+                } => {
+                    assert_eq!((damage_x, damage_y, damage_w, damage_h), (4, 3, 6, 2));
+                    assert_eq!(pixels, [0xFF, 0x00, 0x00, 0xFF].repeat(12));
+                }
+                other => panic!("expected popup destroy partial WindowFrame, got {other:?}"),
+            }
+
+            let _ = read_gui_guest_msg(&mut conn);
+        });
+
+        let client = UnixStream::connect(&wl_sock).unwrap();
+        let cfd = client.as_raw_fd();
+
+        // Bind compositor(10), shm(11), xdg_wm_base(12)
+        for (name, iface, ver, id) in [
+            (1u32, "wl_compositor", 4u32, 10u32),
+            (2, "wl_shm", 1, 11),
+            (3, "xdg_wm_base", 2, 12),
+        ] {
+            let mut b = WlMsgWriter::new(2, 0);
+            b.u32(name).string(iface).u32(ver).u32(id);
+            if name == 1 {
+                let mut gr = WlMsgWriter::new(1, 1);
+                gr.u32(2);
+                send_with_opt_fd(cfd, &gr.finish(), None).unwrap();
+            }
+            send_with_opt_fd(cfd, &b.finish(), None).unwrap();
+        }
+        let mut sync = WlMsgWriter::new(1, 0);
+        sync.u32(3);
+        send_with_opt_fd(cfd, &sync.finish(), None).unwrap();
+        loop {
+            let (oid, _, _, _) = wl_recv_one(cfd);
+            if oid == 3 {
+                break;
+            }
+        }
+
+        // Root toplevel surface 20 (20x16)
+        let mut cs = WlMsgWriter::new(10, 0);
+        cs.u32(20);
+        send_with_opt_fd(cfd, &cs.finish(), None).unwrap();
+        let mut gxs = WlMsgWriter::new(12, 2);
+        gxs.u32(21).u32(20);
+        send_with_opt_fd(cfd, &gxs.finish(), None).unwrap();
+        let mut gtl = WlMsgWriter::new(21, 1);
+        gtl.u32(22);
+        send_with_opt_fd(cfd, &gtl.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(20, 6).finish(), None).unwrap();
+        let init_serial = loop {
+            let (oid, op, payload, _) = wl_recv_one(cfd);
+            if oid == 21 && op == 0 {
+                break WlArgReader::new(&payload).u32().unwrap();
+            }
+        };
+        let mut ack = WlMsgWriter::new(21, 4);
+        ack.u32(init_serial);
+        send_with_opt_fd(cfd, &ack.finish(), None).unwrap();
+
+        // Pool with root (20x16 blue), pop_big (6x6 green), pop_small (6x2 red)
+        let root_bytes = 20 * 16 * 4;
+        let big_bytes = 6 * 6 * 4;
+        let small_bytes = 6 * 2 * 4;
+        let mut pool_data: Vec<u8> = Vec::with_capacity(root_bytes + big_bytes + small_bytes);
+        pool_data.extend_from_slice(&[0xFF, 0x00, 0x00, 0xFF].repeat(20 * 16));
+        pool_data.extend_from_slice(&[0x00, 0xFF, 0x00, 0xFF].repeat(6 * 6));
+        pool_data.extend_from_slice(&[0x00, 0x00, 0xFF, 0xFF].repeat(6 * 2));
+        let memfd_raw = unsafe {
+            libc::syscall(
+                libc::SYS_memfd_create,
+                c"wl-popshrink-buf".as_ptr(),
+                libc::MFD_CLOEXEC,
+            ) as RawFd
+        };
+        let memfd = unsafe { OwnedFd::from_raw_fd(memfd_raw) };
+        unsafe {
+            libc::write(
+                memfd.as_raw_fd(),
+                pool_data.as_ptr().cast(),
+                pool_data.len(),
+            )
+        };
+
+        let mut cp = WlMsgWriter::new(11, 0);
+        cp.u32(30).i32(pool_data.len() as i32);
+        send_with_opt_fd(cfd, &cp.finish(), Some(memfd.as_raw_fd())).unwrap();
+        for (bid, off, w, h) in [
+            (31u32, 0usize, 20i32, 16i32),
+            (32, root_bytes, 6, 6),
+            (33, root_bytes + big_bytes, 6, 2),
+        ] {
+            let mut b = WlMsgWriter::new(30, 0);
+            b.u32(bid)
+                .i32(off as i32)
+                .i32(w)
+                .i32(h)
+                .i32(w * 4)
+                .u32(WL_SHM_FORMAT_ARGB8888);
+            send_with_opt_fd(cfd, &b.finish(), None).unwrap();
+        }
+
+        // Commit root surface
+        let mut ar = WlMsgWriter::new(20, 1);
+        ar.u32(31).i32(0).i32(0);
+        send_with_opt_fd(cfd, &ar.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(20, 6).finish(), None).unwrap();
+        assert_eq!(wl_recv_one(cfd).0, 31);
+
+        // Create popup at (4, 3)
+        let mut pcs = WlMsgWriter::new(10, 0);
+        pcs.u32(23);
+        send_with_opt_fd(cfd, &pcs.finish(), None).unwrap();
+        let mut pxs = WlMsgWriter::new(12, 2);
+        pxs.u32(24).u32(23);
+        send_with_opt_fd(cfd, &pxs.finish(), None).unwrap();
+        let mut gpos = WlMsgWriter::new(12, 1);
+        gpos.u32(25);
+        send_with_opt_fd(cfd, &gpos.finish(), None).unwrap();
+        let mut ps = WlMsgWriter::new(25, 1);
+        ps.i32(6).i32(6);
+        send_with_opt_fd(cfd, &ps.finish(), None).unwrap();
+        let mut pa = WlMsgWriter::new(25, 2);
+        pa.i32(4).i32(3).i32(0).i32(0);
+        send_with_opt_fd(cfd, &pa.finish(), None).unwrap();
+        let mut gp = WlMsgWriter::new(24, 2);
+        gp.u32(26).u32(21).u32(25);
+        send_with_opt_fd(cfd, &gp.finish(), None).unwrap();
+        let _ = wl_recv_one(cfd); // popup configure
+        let _ = wl_recv_one(cfd); // xdg_surface configure
+
+        // Commit 6x6 popup
+        let mut ap1 = WlMsgWriter::new(23, 1);
+        ap1.u32(32).i32(0).i32(0);
+        send_with_opt_fd(cfd, &ap1.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(23, 6).finish(), None).unwrap();
+        assert_eq!(wl_recv_one(cfd).0, 32);
+
+        // Shrink popup to 6x2 with damage only on the new 6x2 area
+        let mut ap2 = WlMsgWriter::new(23, 1);
+        ap2.u32(33).i32(0).i32(0);
+        send_with_opt_fd(cfd, &ap2.finish(), None).unwrap();
+        let mut pdmg = WlMsgWriter::new(23, 9);
+        pdmg.i32(0).i32(0).i32(6).i32(2);
+        send_with_opt_fd(cfd, &pdmg.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(23, 6).finish(), None).unwrap();
+        assert_eq!(wl_recv_one(cfd).0, 33);
+
+        // Destroy popup
+        send_with_opt_fd(cfd, &WlMsgWriter::new(26, 0).finish(), None).unwrap();
+        let _ = wl_recv_one(cfd); // delete_id(26)
+
+        drop(client);
+        host_thread.join().unwrap();
+        drop(bridge);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_shared_host_bridge_coalesces_identical_rect_frames() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let bridge = SharedHostBridge::new(
+            GuiHostEndpoint::Unix(PathBuf::from("/nonexistent")),
+            Arc::clone(&stop),
+        );
+        // Simulate an active writer whose socket is momentarily busy so messages queue up.
+        {
+            let mut q = bridge.tx.lock().unwrap();
+            q.writer_active = true;
+        }
+        bridge
+            .send(GuiGuestMsg::WindowFrame {
+                window_id: 1,
+                buf_width: 100,
+                buf_height: 100,
+                damage_x: 10,
+                damage_y: 20,
+                damage_w: 2,
+                damage_h: 2,
+                stride: 8,
+                pixels: vec![0x11; 16],
+            })
+            .unwrap();
+        // Same rect: must coalesce in-place with latest pixel bytes.
+        bridge
+            .send(GuiGuestMsg::WindowFrame {
+                window_id: 1,
+                buf_width: 100,
+                buf_height: 100,
+                damage_x: 10,
+                damage_y: 20,
+                damage_w: 2,
+                damage_h: 2,
+                stride: 8,
+                pixels: vec![0x22; 16],
+            })
+            .unwrap();
+        // Different rect: must NOT coalesce.
+        bridge
+            .send(GuiGuestMsg::WindowFrame {
+                window_id: 1,
+                buf_width: 100,
+                buf_height: 100,
+                damage_x: 30,
+                damage_y: 40,
+                damage_w: 2,
+                damage_h: 2,
+                stride: 8,
+                pixels: vec![0x33; 16],
+            })
+            .unwrap();
+
+        let q = bridge.tx.lock().unwrap();
+        assert_eq!(q.msgs.len(), 2);
+        assert_eq!(q.queued_frame_bytes, 32);
+        match &q.msgs[0] {
+            GuiGuestMsg::WindowFrame { pixels, .. } => assert_eq!(pixels, &vec![0x22; 16]),
+            other => panic!("expected coalesced frame, got {other:?}"),
+        }
+        match &q.msgs[1] {
+            GuiGuestMsg::WindowFrame {
+                damage_x, pixels, ..
+            } => {
+                assert_eq!(*damage_x, 30);
+                assert_eq!(pixels, &vec![0x33; 16]);
+            }
+            other => panic!("expected second frame, got {other:?}"),
+        }
     }
 }
