@@ -7,9 +7,21 @@ use std::time::Duration;
 
 use clap::Parser;
 use hsl::launcher::{VmmCliConfig, VmmCliLauncher};
+use hsl::shortcuts::{DEFAULT_DAEMON_AUTOSTART_SCRIPT, write_daemon_autostart_script};
 use hsl::{DEFAULT_SOCKET_PATH, DaemonConfig, HslDaemon};
 use hsl_proto::DEFAULT_AGENT_PORT;
 use hsl_proto::gui::DEFAULT_GUI_PORT;
+
+fn absolutize(p: &PathBuf) -> PathBuf {
+    let abs = if p.is_absolute() {
+        p.clone()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(p))
+            .unwrap_or_else(|_| p.clone())
+    };
+    std::fs::canonicalize(&abs).unwrap_or(abs)
+}
 
 #[derive(Parser, Debug)]
 #[command(name = "hsld", about = "Haiku Subsystem for Linux background daemon")]
@@ -93,6 +105,10 @@ struct Args {
     /// VirtIO-Vsock port used by the Linux GUI Wayland bridge
     #[arg(long, default_value_t = DEFAULT_GUI_PORT)]
     gui_port: u16,
+
+    /// Do not update `/boot/home/config/settings/hsl/start-hsld.sh` for Deskbar auto-start
+    #[arg(long)]
+    no_save_autostart: bool,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -106,6 +122,72 @@ fn main() -> anyhow::Result<()> {
         anyhow::bail!("--cpus must be between 1 and 15");
     }
 
+    let vmm_cli_abs = absolutize(&args.vmm_cli);
+    let kernel_abs = absolutize(&args.kernel);
+    let disk_abs = absolutize(&args.disk);
+    let share_abs = absolutize(&args.share);
+    let hsl_gui_abs = absolutize(&args.hsl_gui);
+    let cloud_init_abs = args.cloud_init.as_ref().map(absolutize);
+
+    if !args.no_save_autostart {
+        let mut saved_args = vec![
+            "--vmm-cli".into(),
+            vmm_cli_abs.to_string_lossy().into_owned(),
+            "--kernel".into(),
+            kernel_abs.to_string_lossy().into_owned(),
+            "--disk".into(),
+            disk_abs.to_string_lossy().into_owned(),
+            "--memory".into(),
+            args.memory.to_string(),
+            "--cpus".into(),
+            args.cpus.to_string(),
+            "--init".into(),
+            args.init.clone(),
+            "--agent-port".into(),
+            args.agent_port.to_string(),
+            "--socket".into(),
+            args.socket.to_string_lossy().into_owned(),
+            "--idle-timeout".into(),
+            args.idle_timeout.to_string(),
+            "--boot-timeout".into(),
+            args.boot_timeout.to_string(),
+            "--no-save-autostart".into(),
+        ];
+        if args.no_share {
+            saved_args.push("--no-share".into());
+        } else {
+            saved_args.push("--share".into());
+            saved_args.push(share_abs.to_string_lossy().into_owned());
+        }
+        if let Some(ci) = cloud_init_abs.as_ref() {
+            saved_args.push("--cloud-init".into());
+            saved_args.push(ci.to_string_lossy().into_owned());
+        }
+        if use_vsock {
+            saved_args.push("--vsock".into());
+        }
+        if args.no_net {
+            saved_args.push("--no-net".into());
+        }
+        if args.balloon {
+            saved_args.push("--balloon".into());
+        }
+        if args.gui {
+            saved_args.push("--gui".into());
+            saved_args.push("--hsl-gui".into());
+            saved_args.push(hsl_gui_abs.to_string_lossy().into_owned());
+            saved_args.push("--gui-port".into());
+            saved_args.push(args.gui_port.to_string());
+        }
+        if let Ok(self_exe) = std::env::current_exe().and_then(std::fs::canonicalize) {
+            let _ = write_daemon_autostart_script(
+                std::path::Path::new(DEFAULT_DAEMON_AUTOSTART_SCRIPT),
+                &self_exe,
+                &saved_args,
+            );
+        }
+    }
+
     let net_ctl_socket = if args.no_net {
         None
     } else {
@@ -117,17 +199,13 @@ fn main() -> anyhow::Result<()> {
         None
     };
     let launcher = Arc::new(VmmCliLauncher::new(VmmCliConfig {
-        vmm_cli: args.vmm_cli,
-        kernel: args.kernel,
-        disk: args.disk,
+        vmm_cli: vmm_cli_abs,
+        kernel: kernel_abs,
+        disk: disk_abs,
         memory_mib: args.memory,
         num_cpus: args.cpus,
-        share_dir: if args.no_share {
-            None
-        } else {
-            Some(args.share)
-        },
-        cloud_init: args.cloud_init,
+        share_dir: if args.no_share { None } else { Some(share_abs) },
+        cloud_init: cloud_init_abs,
         init_path: args.init,
         host_agent_port: args.agent_port,
         guest_agent_port: DEFAULT_AGENT_PORT,
@@ -135,7 +213,7 @@ fn main() -> anyhow::Result<()> {
         vsock_socket,
         enable_net: !args.no_net,
         enable_balloon: args.balloon,
-        gui_binary: if args.gui { Some(args.hsl_gui) } else { None },
+        gui_binary: if args.gui { Some(hsl_gui_abs) } else { None },
         gui_port: args.gui_port,
         log_file: args.vmm_log,
     }));

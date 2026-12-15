@@ -4,6 +4,7 @@
 pub mod client;
 pub mod daemon;
 pub mod launcher;
+pub mod shortcuts;
 pub mod terminal;
 
 use std::net::SocketAddr;
@@ -28,7 +29,10 @@ pub enum AgentEndpoint {
     /// TCP connection (e.g. `UserNetBackend` hostfwd `127.0.0.1:19999`).
     Tcp(SocketAddr),
     /// Firecracker-compatible host Unix socket bridged to guest `VirtIO-Vsock`.
-    VsockUnix { socket_path: PathBuf, guest_port: u32 },
+    VsockUnix {
+        socket_path: PathBuf,
+        guest_port: u32,
+    },
 }
 
 /// Running VM instance owned by `HslDaemon`.
