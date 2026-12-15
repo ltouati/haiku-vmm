@@ -49,6 +49,7 @@ pub const NOTIFY_OFF_MULTIPLIER: u32 = 4;
 
 pub struct VirtioPciModernDevice<T> {
     device: T,
+    num_queues: u32,
     bar0: u32,
     command: u16,
     status: u16,
@@ -61,13 +62,14 @@ pub struct VirtioPciModernDevice<T> {
     cap_space: [u8; 256],
 }
 
-impl<T> VirtioPciModernDevice<T> {
+impl<T: VirtioConfigAccess> VirtioPciModernDevice<T> {
     pub fn new(
         device: T,
         interrupt_line: u8,
         bar0: u32,
         irq_ack: Box<dyn Fn() + Send + Sync>,
     ) -> Self {
+        let num_queues = device.with_config(|cfg| cfg.queues.len() as u32);
         let mut cap_space = [0u8; 256];
         write_virtio_cap(
             &mut cap_space,
@@ -112,6 +114,7 @@ impl<T> VirtioPciModernDevice<T> {
 
         Self {
             device,
+            num_queues,
             bar0: bar0 & !(MODERN_BAR_SIZE - 1),
             command: PCI_COMMAND_MEMORY,
             status: PCI_STATUS_CAP_LIST,
@@ -415,6 +418,30 @@ where
             }
             0x14 => {
                 let mut new_status = data[0];
+                if new_status == 0 {
+                    // Stop any device worker thread BEFORE clearing queues and ISR state so
+                    // no in-flight worker completion can re-assert an IRQ after reset.
+                    if VirtioDeviceActions::reset(&mut self.device).is_err() {
+                        log::error!(
+                            "VirtIO Modern PCI reset failed (dev_type={})",
+                            self.device.device_type()
+                        );
+                    }
+                    self.device.with_config(|config| {
+                        config.device_status = 0;
+                        config.driver_features = 0;
+                        config.interrupt_status.store(0, Ordering::SeqCst);
+                        for q in &mut config.queues {
+                            q.reset();
+                        }
+                    });
+                    self.device_feature_select = 0;
+                    self.driver_feature_select = 0;
+                    self.selected_queue = 0;
+                    (self.irq_ack)();
+                    return;
+                }
+
                 let prev_status = self.device.with_config(|config| {
                     let prev = config.device_status;
                     if (new_status & VIRTIO_STATUS_FEATURES_OK) != 0
@@ -423,28 +450,10 @@ where
                         new_status &= !VIRTIO_STATUS_FEATURES_OK;
                     }
                     config.device_status = new_status;
-                    if new_status == 0 {
-                        config.driver_features = 0;
-                        config.interrupt_status.store(0, Ordering::SeqCst);
-                        for q in &mut config.queues {
-                            q.reset();
-                        }
-                    }
                     prev
                 });
 
-                if new_status == 0 {
-                    self.device_feature_select = 0;
-                    self.driver_feature_select = 0;
-                    self.selected_queue = 0;
-                    if VirtioDeviceActions::reset(&mut self.device).is_err() {
-                        log::error!(
-                            "VirtIO Modern PCI reset failed (dev_type={})",
-                            self.device.device_type()
-                        );
-                    }
-                    (self.irq_ack)();
-                } else if (prev_status & VIRTIO_STATUS_DRIVER_OK) == 0
+                if (prev_status & VIRTIO_STATUS_DRIVER_OK) == 0
                     && (new_status & VIRTIO_STATUS_DRIVER_OK) != 0
                     && VirtioDeviceActions::activate(&mut self.device).is_err()
                 {
@@ -600,8 +609,7 @@ where
             } else {
                 ((offset - NOTIFY_CFG_OFFSET) / u64::from(NOTIFY_OFF_MULTIPLIER)) as u32
             };
-            let num_queues = self.device.with_config(|config| config.queues.len() as u32);
-            if q_idx < num_queues {
+            if q_idx < self.num_queues {
                 self.device.queue_notify(q_idx);
             }
         } else if offset < DEVICE_CFG_OFFSET {

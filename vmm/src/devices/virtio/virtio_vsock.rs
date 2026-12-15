@@ -10,7 +10,7 @@ use std::net::Shutdown;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -54,10 +54,12 @@ const VSOCK_QUEUE_SIZE: u16 = 128;
 const HOST_BUF_ALLOC: u32 = 65536;
 const MAX_RX_PAYLOAD: usize = 4096;
 const MAX_TX_PACKET_BYTES: usize = VSOCK_HDR_LEN + 65536;
-const MAX_PENDING_PKTS: usize = 256;
+const MAX_PENDING_TX_PKTS: usize = 256;
+const MAX_PENDING_RX_DATA_PKTS: usize = 128;
 const MAX_VSOCK_CONNS: usize = 64;
 const MAX_PENDING_HANDSHAKES: usize = 16;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HANDSHAKE_LINE: usize = 64;
 
 #[repr(C, packed)]
@@ -131,6 +133,8 @@ struct SharedVsockState<B: HypervisorBackend> {
     level_trigger: bool,
     tx_pending: VecDeque<VsockPacket>,
     rx_pending: VecDeque<VsockPacket>,
+    tx_scratch: Vec<u8>,
+    tx_completions: Vec<u16>,
 }
 
 struct WorkerHandle {
@@ -156,6 +160,7 @@ struct VsockConn {
     host_port: u32,
     guest_port: u32,
     state: ConnState,
+    created_at: Instant,
     to_host: VecDeque<u8>,
     ok_prefix_remaining: usize,
     tx_cnt: u32,
@@ -170,6 +175,34 @@ struct VsockConn {
 }
 
 impl VsockConn {
+    fn new(
+        stream: UnixStream,
+        host_port: u32,
+        guest_port: u32,
+        state: ConnState,
+        peer_buf_alloc: u32,
+        peer_fwd_cnt: u32,
+    ) -> Self {
+        Self {
+            stream,
+            host_port,
+            guest_port,
+            state,
+            created_at: Instant::now(),
+            to_host: VecDeque::new(),
+            ok_prefix_remaining: 0,
+            tx_cnt: 0,
+            peer_buf_alloc,
+            peer_fwd_cnt,
+            credit_requested: false,
+            fwd_cnt: 0,
+            last_sent_fwd_cnt: 0,
+            host_eof_sent: false,
+            guest_shutdown_send: false,
+            host_write_closed: false,
+        }
+    }
+
     fn peer_free_credit(&self) -> u32 {
         let in_flight = self.tx_cnt.wrapping_sub(self.peer_fwd_cnt);
         self.peer_buf_alloc.saturating_sub(in_flight)
@@ -230,6 +263,8 @@ impl<B: HypervisorBackend> VirtioVsockDevice<B> {
             level_trigger: true,
             tx_pending: VecDeque::with_capacity(64),
             rx_pending: VecDeque::with_capacity(64),
+            tx_scratch: Vec::with_capacity(VSOCK_HDR_LEN + MAX_RX_PAYLOAD),
+            tx_completions: Vec::with_capacity(64),
         };
 
         Ok(Self {
@@ -271,6 +306,63 @@ impl<B: HypervisorBackend> VirtioVsockDevice<B> {
                 *self.listener.lock().expect("Poisoned vsock listener lock") = Some(listener);
             }
         }
+    }
+
+    /// Drain guest TX chains into `state.tx_pending` without exceeding `MAX_PENDING_TX_PKTS`.
+    /// Leaves remaining descriptors in the virtqueue for backpressure (zero silent drops).
+    /// Returns `true` if at least one TX descriptor was completed.
+    fn drain_tx_locked(state: &mut SharedVsockState<B>, mem: &GuestMemoryMmap) -> bool {
+        let SharedVsockState {
+            config,
+            tx_pending,
+            tx_scratch,
+            tx_completions,
+            ..
+        } = state;
+
+        tx_completions.clear();
+        let Some(queue) = config.queues.get_mut(VSOCK_VQ_TX) else {
+            return false;
+        };
+        if !queue.ready() {
+            return false;
+        }
+
+        while tx_pending.len() < MAX_PENDING_TX_PKTS {
+            let Some(chain) = queue.pop_descriptor_chain(mem) else {
+                break;
+            };
+            let head_index = chain.head_index();
+            tx_scratch.clear();
+            for desc in chain {
+                if (desc.flags() & VRING_DESC_F_WRITE as u16) != 0 {
+                    continue;
+                }
+                let remain = MAX_TX_PACKET_BYTES.saturating_sub(tx_scratch.len());
+                let to_read = (desc.len() as usize).min(remain);
+                if to_read == 0 {
+                    break;
+                }
+                let start = tx_scratch.len();
+                tx_scratch.resize(start + to_read, 0);
+                if mem.read_slice(&mut tx_scratch[start..], desc.addr()).is_err() {
+                    tx_scratch.truncate(start);
+                    break;
+                }
+            }
+            if let Some(hdr) = VirtioVsockHdr::from_bytes(tx_scratch) {
+                let pay_len = ({ hdr.len } as usize)
+                    .min(tx_scratch.len().saturating_sub(VSOCK_HDR_LEN));
+                let payload = tx_scratch[VSOCK_HDR_LEN..VSOCK_HDR_LEN + pay_len].to_vec();
+                tx_pending.push_back(VsockPacket { hdr, payload });
+            }
+            tx_completions.push(head_index);
+        }
+
+        for &head_index in tx_completions.iter() {
+            let _ = queue.add_used(mem, head_index, 0);
+        }
+        !tx_completions.is_empty()
     }
 
     fn deliver_rx_locked(state: &mut SharedVsockState<B>, mem: &GuestMemoryMmap) -> bool {
@@ -368,356 +460,417 @@ impl<B: HypervisorBackend> VirtioVsockDevice<B> {
         }
     }
 
-    fn run_worker(
-        state: Arc<Mutex<SharedVsockState<B>>>,
-        listener: UnixListener,
-        uds_path: PathBuf,
-        wake_pipe: WakePipe,
-        stop: Arc<AtomicBool>,
-    ) -> UnixListener {
-        let guest_cid = state.lock().expect("Poisoned vsock lock").guest_cid;
-        let mut pending: Vec<PendingHandshake> = Vec::new();
-        let mut conns: HashMap<(u32, u32), VsockConn> = HashMap::new();
-        let mut next_host_port: u32 = 10000;
-        let mut local_tx: Vec<VsockPacket> = Vec::with_capacity(32);
-        let mut out_rx: Vec<VsockPacket> = Vec::with_capacity(32);
-        let mut read_buf = [0u8; MAX_RX_PAYLOAD];
+    fn handle_guest_tx_packet(
+        guest_cid: u64,
+        uds_path: &Path,
+        conns: &mut HashMap<(u32, u32), VsockConn>,
+        out_rx: &mut Vec<VsockPacket>,
+        pkt: VsockPacket,
+    ) {
+        let src_port = { pkt.hdr.src_port };
+        let dst_port = { pkt.hdr.dst_port };
+        let op = { pkt.hdr.op };
+        let flags = { pkt.hdr.flags };
+        let peer_buf_alloc = { pkt.hdr.buf_alloc };
+        let peer_fwd_cnt = { pkt.hdr.fwd_cnt };
+        let key = (dst_port, src_port);
 
-        while !stop.load(Ordering::Acquire) {
-            wake_pipe.drain();
-
-            // 1. Drain guest TX packets under short lock.
-            {
-                let mut guard = state.lock().expect("Poisoned vsock lock");
-                while let Some(pkt) = guard.tx_pending.pop_front() {
-                    local_tx.push(pkt);
-                }
-            }
-
-            // 2. Process guest TX packets.
-            for pkt in local_tx.drain(..) {
-                let src_port = { pkt.hdr.src_port };
-                let dst_port = { pkt.hdr.dst_port };
-                let op = { pkt.hdr.op };
-                let flags = { pkt.hdr.flags };
-                let peer_buf_alloc = { pkt.hdr.buf_alloc };
-                let peer_fwd_cnt = { pkt.hdr.fwd_cnt };
-                let key = (dst_port, src_port);
-
-                match op {
-                    VIRTIO_VSOCK_OP_REQUEST => {
-                        // Guest -> Host connection attempt: try `<uds_path>_<dst_port>`, else RST.
-                        if conns.len() < MAX_VSOCK_CONNS && !conns.contains_key(&key) {
-                            let target = PathBuf::from(format!(
-                                "{}_{}",
-                                uds_path.display(),
-                                dst_port
-                            ));
-                            if let Ok(stream) = UnixStream::connect(&target) {
-                                let _ = stream.set_nonblocking(true);
-                                conns.insert(
-                                    key,
-                                    VsockConn {
-                                        stream,
-                                        host_port: dst_port,
-                                        guest_port: src_port,
-                                        state: ConnState::Established,
-                                        to_host: VecDeque::new(),
-                                        ok_prefix_remaining: 0,
-                                        tx_cnt: 0,
-                                        peer_buf_alloc,
-                                        peer_fwd_cnt,
-                                        credit_requested: false,
-                                        fwd_cnt: 0,
-                                        last_sent_fwd_cnt: 0,
-                                        host_eof_sent: false,
-                                        guest_shutdown_send: false,
-                                        host_write_closed: false,
-                                    },
-                                );
-                                out_rx.push(Self::make_ctrl_pkt(
-                                    guest_cid,
-                                    dst_port,
-                                    src_port,
-                                    VIRTIO_VSOCK_OP_RESPONSE,
-                                    0,
-                                    0,
-                                ));
-                                continue;
-                            }
-                        }
+        match op {
+            VIRTIO_VSOCK_OP_REQUEST => {
+                if conns.len() < MAX_VSOCK_CONNS && !conns.contains_key(&key) {
+                    let target = PathBuf::from(format!("{}_{}", uds_path.display(), dst_port));
+                    if let Ok(stream) = UnixStream::connect(&target) {
+                        let _ = stream.set_nonblocking(true);
+                        conns.insert(
+                            key,
+                            VsockConn::new(
+                                stream,
+                                dst_port,
+                                src_port,
+                                ConnState::Established,
+                                peer_buf_alloc,
+                                peer_fwd_cnt,
+                            ),
+                        );
                         out_rx.push(Self::make_ctrl_pkt(
                             guest_cid,
                             dst_port,
                             src_port,
-                            VIRTIO_VSOCK_OP_RST,
+                            VIRTIO_VSOCK_OP_RESPONSE,
+                            0,
+                            0,
+                        ));
+                        return;
+                    }
+                }
+                out_rx.push(Self::make_ctrl_pkt(
+                    guest_cid,
+                    dst_port,
+                    src_port,
+                    VIRTIO_VSOCK_OP_RST,
+                    0,
+                    0,
+                ));
+            }
+            VIRTIO_VSOCK_OP_RESPONSE => {
+                if let Some(conn) = conns.get_mut(&key) {
+                    conn.peer_buf_alloc = peer_buf_alloc;
+                    conn.peer_fwd_cnt = peer_fwd_cnt;
+                    if conn.state == ConnState::Connecting {
+                        conn.state = ConnState::Established;
+                        let ok_msg = format!("OK {}\n", conn.host_port);
+                        conn.ok_prefix_remaining = ok_msg.len();
+                        conn.to_host.extend(ok_msg.as_bytes());
+                    }
+                } else {
+                    out_rx.push(Self::make_ctrl_pkt(
+                        guest_cid,
+                        dst_port,
+                        src_port,
+                        VIRTIO_VSOCK_OP_RST,
+                        0,
+                        0,
+                    ));
+                }
+            }
+            VIRTIO_VSOCK_OP_RW => {
+                let mut reset_conn = false;
+                if let Some(conn) = conns.get_mut(&key) {
+                    if conn.state != ConnState::Established {
+                        reset_conn = true;
+                    } else {
+                        conn.peer_buf_alloc = peer_buf_alloc;
+                        conn.peer_fwd_cnt = peer_fwd_cnt;
+                        conn.credit_requested = false;
+                        let buffered_guest =
+                            conn.to_host.len().saturating_sub(conn.ok_prefix_remaining);
+                        if buffered_guest.saturating_add(pkt.payload.len())
+                            > HOST_BUF_ALLOC as usize
+                        {
+                            reset_conn = true;
+                        } else {
+                            conn.to_host.extend(pkt.payload);
+                        }
+                    }
+                } else {
+                    out_rx.push(Self::make_ctrl_pkt(
+                        guest_cid,
+                        dst_port,
+                        src_port,
+                        VIRTIO_VSOCK_OP_RST,
+                        0,
+                        0,
+                    ));
+                }
+                if reset_conn {
+                    conns.remove(&key);
+                    out_rx.push(Self::make_ctrl_pkt(
+                        guest_cid,
+                        dst_port,
+                        src_port,
+                        VIRTIO_VSOCK_OP_RST,
+                        0,
+                        0,
+                    ));
+                }
+            }
+            VIRTIO_VSOCK_OP_CREDIT_UPDATE => {
+                if let Some(conn) = conns.get_mut(&key) {
+                    conn.peer_buf_alloc = peer_buf_alloc;
+                    conn.peer_fwd_cnt = peer_fwd_cnt;
+                    conn.credit_requested = false;
+                }
+            }
+            VIRTIO_VSOCK_OP_CREDIT_REQUEST => {
+                if let Some(conn) = conns.get_mut(&key) {
+                    conn.peer_buf_alloc = peer_buf_alloc;
+                    conn.peer_fwd_cnt = peer_fwd_cnt;
+                    conn.last_sent_fwd_cnt = conn.fwd_cnt;
+                    out_rx.push(Self::make_ctrl_pkt(
+                        guest_cid,
+                        dst_port,
+                        src_port,
+                        VIRTIO_VSOCK_OP_CREDIT_UPDATE,
+                        0,
+                        conn.fwd_cnt,
+                    ));
+                }
+            }
+            VIRTIO_VSOCK_OP_SHUTDOWN => {
+                if let Some(conn) = conns.get_mut(&key) {
+                    if (flags & VIRTIO_VSOCK_SHUTDOWN_SEND) != 0 {
+                        conn.guest_shutdown_send = true;
+                    }
+                    if (flags & VIRTIO_VSOCK_SHUTDOWN_RCV) != 0 {
+                        conn.host_eof_sent = true;
+                    }
+                }
+            }
+            VIRTIO_VSOCK_OP_RST => {
+                conns.remove(&key);
+            }
+            _ => {}
+        }
+    }
+
+    fn accept_and_advance_handshakes(
+        guest_cid: u64,
+        listener: &UnixListener,
+        pending: &mut Vec<PendingHandshake>,
+        conns: &mut HashMap<(u32, u32), VsockConn>,
+        next_host_port: &mut u32,
+        out_rx: &mut Vec<VsockPacket>,
+    ) {
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    if pending.len() >= MAX_PENDING_HANDSHAKES {
+                        drop(stream);
+                        continue;
+                    }
+                    let _ = stream.set_nonblocking(true);
+                    pending.push(PendingHandshake {
+                        stream,
+                        buf: Vec::with_capacity(32),
+                        accepted_at: Instant::now(),
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+
+        let now = Instant::now();
+        let mut i = 0;
+        while i < pending.len() {
+            let mut remove = false;
+            let mut connect_port: Option<u32> = None;
+
+            if now.duration_since(pending[i].accepted_at) > HANDSHAKE_TIMEOUT {
+                remove = true;
+            } else {
+                // Read one byte at a time until '\n' so pipelined payload bytes after
+                // "CONNECT <port>\n" stay untouched in the kernel socket receive buffer.
+                let mut byte = [0u8; 1];
+                loop {
+                    match pending[i].stream.read(&mut byte) {
+                        Ok(0) => {
+                            remove = true;
+                            break;
+                        }
+                        Ok(_) => {
+                            if byte[0] == b'\n' {
+                                let line = String::from_utf8_lossy(&pending[i].buf);
+                                if let Some(port_str) = line.trim().strip_prefix("CONNECT ")
+                                    && let Ok(p) = port_str.trim().parse::<u32>()
+                                    && p != 0
+                                {
+                                    connect_port = Some(p);
+                                }
+                                remove = true;
+                                break;
+                            }
+                            pending[i].buf.push(byte[0]);
+                            if pending[i].buf.len() >= MAX_HANDSHAKE_LINE {
+                                remove = true;
+                                break;
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(_) => {
+                            remove = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if remove {
+                let ph = pending.swap_remove(i);
+                if let Some(guest_port) = connect_port
+                    && conns.len() < MAX_VSOCK_CONNS
+                {
+                    let mut host_port = *next_host_port;
+                    let mut found = false;
+                    for _ in 0..50000 {
+                        if !conns.contains_key(&(host_port, guest_port)) {
+                            found = true;
+                            break;
+                        }
+                        host_port = if host_port >= 60000 { 10000 } else { host_port + 1 };
+                    }
+                    if found {
+                        *next_host_port =
+                            if host_port >= 60000 { 10000 } else { host_port + 1 };
+                        conns.insert(
+                            (host_port, guest_port),
+                            VsockConn::new(
+                                ph.stream,
+                                host_port,
+                                guest_port,
+                                ConnState::Connecting,
+                                0,
+                                0,
+                            ),
+                        );
+                        out_rx.push(Self::make_ctrl_pkt(
+                            guest_cid,
+                            host_port,
+                            guest_port,
+                            VIRTIO_VSOCK_OP_REQUEST,
                             0,
                             0,
                         ));
                     }
-                    VIRTIO_VSOCK_OP_RESPONSE => {
-                        if let Some(conn) = conns.get_mut(&key) {
-                            conn.peer_buf_alloc = peer_buf_alloc;
-                            conn.peer_fwd_cnt = peer_fwd_cnt;
-                            if conn.state == ConnState::Connecting {
-                                conn.state = ConnState::Established;
-                                let ok_msg = format!("OK {}\n", conn.host_port);
-                                conn.ok_prefix_remaining = ok_msg.len();
-                                conn.to_host.extend(ok_msg.as_bytes());
-                            }
-                        } else {
-                            out_rx.push(Self::make_ctrl_pkt(
-                                guest_cid,
-                                dst_port,
-                                src_port,
-                                VIRTIO_VSOCK_OP_RST,
-                                0,
-                                0,
-                            ));
-                        }
-                    }
-                    VIRTIO_VSOCK_OP_RW => {
-                        let mut overflow = false;
-                        if let Some(conn) = conns.get_mut(&key) {
-                            if conn.state != ConnState::Established {
-                                overflow = true;
-                            } else {
-                                conn.peer_buf_alloc = peer_buf_alloc;
-                                conn.peer_fwd_cnt = peer_fwd_cnt;
-                                conn.credit_requested = false;
-                                let buffered_guest =
-                                    conn.to_host.len().saturating_sub(conn.ok_prefix_remaining);
-                                if buffered_guest.saturating_add(pkt.payload.len())
-                                    > HOST_BUF_ALLOC as usize
-                                {
-                                    overflow = true;
-                                } else {
-                                    conn.to_host.extend(pkt.payload);
-                                }
-                            }
-                        } else {
-                            out_rx.push(Self::make_ctrl_pkt(
-                                guest_cid,
-                                dst_port,
-                                src_port,
-                                VIRTIO_VSOCK_OP_RST,
-                                0,
-                                0,
-                            ));
-                        }
-                        if overflow {
-                            conns.remove(&key);
-                            out_rx.push(Self::make_ctrl_pkt(
-                                guest_cid,
-                                dst_port,
-                                src_port,
-                                VIRTIO_VSOCK_OP_RST,
-                                0,
-                                0,
-                            ));
-                        }
-                    }
-                    VIRTIO_VSOCK_OP_CREDIT_UPDATE => {
-                        if let Some(conn) = conns.get_mut(&key) {
-                            conn.peer_buf_alloc = peer_buf_alloc;
-                            conn.peer_fwd_cnt = peer_fwd_cnt;
-                            conn.credit_requested = false;
-                        }
-                    }
-                    VIRTIO_VSOCK_OP_CREDIT_REQUEST => {
-                        if let Some(conn) = conns.get_mut(&key) {
-                            conn.peer_buf_alloc = peer_buf_alloc;
-                            conn.peer_fwd_cnt = peer_fwd_cnt;
-                            conn.last_sent_fwd_cnt = conn.fwd_cnt;
-                            out_rx.push(Self::make_ctrl_pkt(
-                                guest_cid,
-                                dst_port,
-                                src_port,
-                                VIRTIO_VSOCK_OP_CREDIT_UPDATE,
-                                0,
-                                conn.fwd_cnt,
-                            ));
-                        }
-                    }
-                    VIRTIO_VSOCK_OP_SHUTDOWN => {
-                        if let Some(conn) = conns.get_mut(&key) {
-                            if (flags & VIRTIO_VSOCK_SHUTDOWN_SEND) != 0 {
-                                conn.guest_shutdown_send = true;
-                            }
-                            if (flags & VIRTIO_VSOCK_SHUTDOWN_RCV) != 0 {
-                                conn.host_eof_sent = true;
-                            }
-                        }
-                    }
-                    VIRTIO_VSOCK_OP_RST => {
-                        conns.remove(&key);
-                    }
-                    _ => {}
                 }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn pump_connections(
+        guest_cid: u64,
+        conns: &mut HashMap<(u32, u32), VsockConn>,
+        rx_data_budget: usize,
+        read_buf: &mut [u8; MAX_RX_PAYLOAD],
+        out_rx: &mut Vec<VsockPacket>,
+    ) {
+        let now = Instant::now();
+        let mut rx_data_emitted = 0usize;
+        let mut dead_keys: Vec<(u32, u32)> = Vec::new();
+
+        for (&key, conn) in conns.iter_mut() {
+            // Expire stalled Connecting sockets so repeated boot retries never exhaust slots.
+            if conn.state == ConnState::Connecting
+                && now.duration_since(conn.created_at) > CONNECT_TIMEOUT
+            {
+                dead_keys.push(key);
+                out_rx.push(Self::make_ctrl_pkt(
+                    guest_cid,
+                    conn.host_port,
+                    conn.guest_port,
+                    VIRTIO_VSOCK_OP_RST,
+                    0,
+                    conn.fwd_cnt,
+                ));
+                continue;
             }
 
-            // 3. Accept new host Unix connections (non-blocking).
-            loop {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        if pending.len() >= MAX_PENDING_HANDSHAKES {
-                            drop(stream);
-                            continue;
+            // 1. Flush guest -> host writes
+            while !conn.to_host.is_empty() {
+                let (front, _) = conn.to_host.as_slices();
+                match conn.stream.write(front) {
+                    Ok(0) => {
+                        dead_keys.push(key);
+                        out_rx.push(Self::make_ctrl_pkt(
+                            guest_cid,
+                            conn.host_port,
+                            conn.guest_port,
+                            VIRTIO_VSOCK_OP_RST,
+                            0,
+                            conn.fwd_cnt,
+                        ));
+                        break;
+                    }
+                    Ok(n) => {
+                        conn.to_host.drain(..n);
+                        let banner_used = n.min(conn.ok_prefix_remaining);
+                        conn.ok_prefix_remaining -= banner_used;
+                        let guest_bytes = n - banner_used;
+                        if guest_bytes > 0 {
+                            conn.fwd_cnt = conn.fwd_cnt.wrapping_add(guest_bytes as u32);
+                            if conn.fwd_cnt.wrapping_sub(conn.last_sent_fwd_cnt)
+                                >= HOST_BUF_ALLOC / 4
+                            {
+                                conn.last_sent_fwd_cnt = conn.fwd_cnt;
+                                out_rx.push(Self::make_ctrl_pkt(
+                                    guest_cid,
+                                    conn.host_port,
+                                    conn.guest_port,
+                                    VIRTIO_VSOCK_OP_CREDIT_UPDATE,
+                                    0,
+                                    conn.fwd_cnt,
+                                ));
+                            }
                         }
-                        let _ = stream.set_nonblocking(true);
-                        pending.push(PendingHandshake {
-                            stream,
-                            buf: Vec::with_capacity(32),
-                            accepted_at: Instant::now(),
-                        });
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(_) => break,
+                    Err(_) => {
+                        dead_keys.push(key);
+                        out_rx.push(Self::make_ctrl_pkt(
+                            guest_cid,
+                            conn.host_port,
+                            conn.guest_port,
+                            VIRTIO_VSOCK_OP_RST,
+                            0,
+                            conn.fwd_cnt,
+                        ));
+                        break;
+                    }
                 }
             }
 
-            // 4. Advance pending host "CONNECT <port>\n" handshakes.
-            let now = Instant::now();
-            let mut i = 0;
-            while i < pending.len() {
-                let mut remove = false;
-                let mut connect_port: Option<u32> = None;
-
-                if now.duration_since(pending[i].accepted_at) > HANDSHAKE_TIMEOUT {
-                    remove = true;
-                } else {
-                    let mut tmp = [0u8; 64];
-                    loop {
-                        match pending[i].stream.read(&mut tmp) {
-                            Ok(0) => {
-                                remove = true;
-                                break;
-                            }
-                            Ok(n) => {
-                                pending[i].buf.extend_from_slice(&tmp[..n]);
-                                if pending[i].buf.len() > MAX_HANDSHAKE_LINE {
-                                    remove = true;
-                                    break;
-                                }
-                                if let Some(nl) = pending[i].buf.iter().position(|&b| b == b'\n') {
-                                    let line = String::from_utf8_lossy(&pending[i].buf[..nl]);
-                                    if let Some(port_str) = line.trim().strip_prefix("CONNECT ")
-                                        && let Ok(p) = port_str.trim().parse::<u32>()
-                                        && p != 0
-                                    {
-                                        connect_port = Some(p);
-                                    }
-                                    remove = true;
-                                    break;
-                                }
-                            }
-                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                            Err(_) => {
-                                remove = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                if remove {
-                    let ph = pending.swap_remove(i);
-                    if let Some(guest_port) = connect_port
-                        && conns.len() < MAX_VSOCK_CONNS
-                    {
-                        let mut host_port = next_host_port;
-                        let mut found = false;
-                        for _ in 0..50000 {
-                            if !conns.contains_key(&(host_port, guest_port)) {
-                                found = true;
-                                break;
-                            }
-                            host_port = if host_port >= 60000 { 10000 } else { host_port + 1 };
-                        }
-                        if found {
-                            next_host_port =
-                                if host_port >= 60000 { 10000 } else { host_port + 1 };
-                            conns.insert(
-                                (host_port, guest_port),
-                                VsockConn {
-                                    stream: ph.stream,
-                                    host_port,
-                                    guest_port,
-                                    state: ConnState::Connecting,
-                                    to_host: VecDeque::new(),
-                                    ok_prefix_remaining: 0,
-                                    tx_cnt: 0,
-                                    peer_buf_alloc: 0,
-                                    peer_fwd_cnt: 0,
-                                    credit_requested: false,
-                                    fwd_cnt: 0,
-                                    last_sent_fwd_cnt: 0,
-                                    host_eof_sent: false,
-                                    guest_shutdown_send: false,
-                                    host_write_closed: false,
-                                },
-                            );
-                            out_rx.push(Self::make_ctrl_pkt(
-                                guest_cid,
-                                host_port,
-                                guest_port,
-                                VIRTIO_VSOCK_OP_REQUEST,
-                                0,
-                                0,
-                            ));
-                        }
-                    }
-                } else {
-                    i += 1;
-                }
+            if dead_keys.last() == Some(&key) {
+                continue;
             }
 
-            // 5. Flush guest->host buffers & read host->guest data for established connections.
-            let rx_budget = {
-                let guard = state.lock().expect("Poisoned vsock lock");
-                MAX_PENDING_PKTS.saturating_sub(guard.rx_pending.len() + out_rx.len())
-            };
-            let mut rx_emitted = 0usize;
-            let mut dead_keys: Vec<(u32, u32)> = Vec::new();
+            if conn.guest_shutdown_send && conn.to_host.is_empty() && !conn.host_write_closed {
+                let _ = conn.stream.shutdown(Shutdown::Write);
+                conn.host_write_closed = true;
+            }
 
-            for (&key, conn) in &mut conns {
-                // 5a. Flush guest -> host writes
-                while !conn.to_host.is_empty() {
-                    let (front, _) = conn.to_host.as_slices();
-                    match conn.stream.write(front) {
-                        Ok(0) => {
-                            dead_keys.push(key);
+            // 2. Read host -> guest data when established & peer has credit.
+            if conn.state == ConnState::Established && !conn.host_eof_sent {
+                while rx_data_emitted < rx_data_budget {
+                    let credit = conn.peer_free_credit() as usize;
+                    if credit == 0 {
+                        if !conn.credit_requested {
+                            conn.credit_requested = true;
                             out_rx.push(Self::make_ctrl_pkt(
                                 guest_cid,
                                 conn.host_port,
                                 conn.guest_port,
-                                VIRTIO_VSOCK_OP_RST,
+                                VIRTIO_VSOCK_OP_CREDIT_REQUEST,
                                 0,
+                                conn.fwd_cnt,
+                            ));
+                        }
+                        break;
+                    }
+                    let max_read = credit.min(MAX_RX_PAYLOAD);
+                    match conn.stream.read(&mut read_buf[..max_read]) {
+                        Ok(0) => {
+                            conn.host_eof_sent = true;
+                            out_rx.push(Self::make_ctrl_pkt(
+                                guest_cid,
+                                conn.host_port,
+                                conn.guest_port,
+                                VIRTIO_VSOCK_OP_SHUTDOWN,
+                                VIRTIO_VSOCK_SHUTDOWN_SEND,
                                 conn.fwd_cnt,
                             ));
                             break;
                         }
                         Ok(n) => {
-                            conn.to_host.drain(..n);
-                            let banner_used = n.min(conn.ok_prefix_remaining);
-                            conn.ok_prefix_remaining -= banner_used;
-                            let guest_bytes = n - banner_used;
-                            if guest_bytes > 0 {
-                                conn.fwd_cnt = conn.fwd_cnt.wrapping_add(guest_bytes as u32);
-                                if conn.fwd_cnt.wrapping_sub(conn.last_sent_fwd_cnt)
-                                    >= HOST_BUF_ALLOC / 4
-                                {
-                                    conn.last_sent_fwd_cnt = conn.fwd_cnt;
-                                    out_rx.push(Self::make_ctrl_pkt(
-                                        guest_cid,
-                                        conn.host_port,
-                                        conn.guest_port,
-                                        VIRTIO_VSOCK_OP_CREDIT_UPDATE,
-                                        0,
-                                        conn.fwd_cnt,
-                                    ));
-                                }
-                            }
+                            conn.tx_cnt = conn.tx_cnt.wrapping_add(n as u32);
+                            conn.last_sent_fwd_cnt = conn.fwd_cnt;
+                            out_rx.push(VsockPacket {
+                                hdr: VirtioVsockHdr {
+                                    src_cid: VMADDR_CID_HOST,
+                                    dst_cid: guest_cid,
+                                    src_port: conn.host_port,
+                                    dst_port: conn.guest_port,
+                                    len: n as u32,
+                                    r#type: VIRTIO_VSOCK_TYPE_STREAM,
+                                    op: VIRTIO_VSOCK_OP_RW,
+                                    flags: 0,
+                                    buf_alloc: HOST_BUF_ALLOC,
+                                    fwd_cnt: conn.fwd_cnt,
+                                },
+                                payload: read_buf[..n].to_vec(),
+                            });
+                            rx_data_emitted += 1;
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                         Err(_) => {
@@ -734,118 +887,151 @@ impl<B: HypervisorBackend> VirtioVsockDevice<B> {
                         }
                     }
                 }
+            }
 
-                if dead_keys.last() == Some(&key) {
-                    continue;
+            if conn.guest_shutdown_send && conn.host_eof_sent && conn.to_host.is_empty() {
+                dead_keys.push(key);
+                out_rx.push(Self::make_ctrl_pkt(
+                    guest_cid,
+                    conn.host_port,
+                    conn.guest_port,
+                    VIRTIO_VSOCK_OP_RST,
+                    0,
+                    conn.fwd_cnt,
+                ));
+            }
+        }
+
+        for key in dead_keys {
+            conns.remove(&key);
+        }
+    }
+
+    fn handle_poll_hangups(
+        guest_cid: u64,
+        pfds: &[libc::pollfd],
+        conn_keys: &[(u32, u32)],
+        conn_pfd_start: usize,
+        conns: &mut HashMap<(u32, u32), VsockConn>,
+        out_rx: &mut Vec<VsockPacket>,
+    ) {
+        for (idx, &key) in conn_keys.iter().enumerate() {
+            let revents = pfds[conn_pfd_start + idx].revents;
+            if (revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) == 0 {
+                continue;
+            }
+            let Some(conn) = conns.get_mut(&key) else {
+                continue;
+            };
+            if conn.state == ConnState::Connecting
+                || (revents & (libc::POLLERR | libc::POLLNVAL)) != 0
+            {
+                let host_port = conn.host_port;
+                let guest_port = conn.guest_port;
+                let fwd_cnt = conn.fwd_cnt;
+                conns.remove(&key);
+                out_rx.push(Self::make_ctrl_pkt(
+                    guest_cid,
+                    host_port,
+                    guest_port,
+                    VIRTIO_VSOCK_OP_RST,
+                    0,
+                    fwd_cnt,
+                ));
+            } else if !conn.host_eof_sent && conn.peer_free_credit() == 0 {
+                // Host disconnected while guest recv window is full: emit SHUTDOWN once and
+                // stop polling this fd for read/HUP to prevent a 100% CPU POLLHUP spin.
+                conn.host_eof_sent = true;
+                out_rx.push(Self::make_ctrl_pkt(
+                    guest_cid,
+                    conn.host_port,
+                    conn.guest_port,
+                    VIRTIO_VSOCK_OP_SHUTDOWN,
+                    VIRTIO_VSOCK_SHUTDOWN_SEND,
+                    conn.fwd_cnt,
+                ));
+            }
+        }
+    }
+
+    fn run_worker(
+        state: Arc<Mutex<SharedVsockState<B>>>,
+        listener: UnixListener,
+        uds_path: PathBuf,
+        wake_pipe: WakePipe,
+        stop: Arc<AtomicBool>,
+    ) -> UnixListener {
+        let guest_cid = state.lock().expect("Poisoned vsock lock").guest_cid;
+        let mut pending: Vec<PendingHandshake> = Vec::new();
+        let mut conns: HashMap<(u32, u32), VsockConn> = HashMap::new();
+        let mut next_host_port: u32 = 10000;
+        let mut local_tx: Vec<VsockPacket> = Vec::with_capacity(32);
+        let mut out_rx: Vec<VsockPacket> = Vec::with_capacity(32);
+        let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(64);
+        let mut conn_keys: Vec<(u32, u32)> = Vec::with_capacity(64);
+        let mut read_buf = [0u8; MAX_RX_PAYLOAD];
+
+        while !stop.load(Ordering::Acquire) {
+            wake_pipe.drain();
+
+            // 1. Drain pending guest TX packets and pull any backpressured descriptors from TX vq.
+            {
+                let mut guard = state.lock().expect("Poisoned vsock lock");
+                while let Some(pkt) = guard.tx_pending.pop_front() {
+                    local_tx.push(pkt);
                 }
-
-                // Close host write half once guest shut down send and buffer drained.
-                if conn.guest_shutdown_send && conn.to_host.is_empty() && !conn.host_write_closed {
-                    let _ = conn.stream.shutdown(Shutdown::Write);
-                    conn.host_write_closed = true;
-                }
-
-                // 5b. Read host -> guest data when established & peer has credit.
-                if conn.state == ConnState::Established && !conn.host_eof_sent {
-                    while rx_emitted < rx_budget {
-                        let credit = conn.peer_free_credit() as usize;
-                        if credit == 0 {
-                            if !conn.credit_requested {
-                                conn.credit_requested = true;
-                                out_rx.push(Self::make_ctrl_pkt(
-                                    guest_cid,
-                                    conn.host_port,
-                                    conn.guest_port,
-                                    VIRTIO_VSOCK_OP_CREDIT_REQUEST,
-                                    0,
-                                    conn.fwd_cnt,
-                                ));
-                                rx_emitted += 1;
-                            }
-                            break;
-                        }
-                        let max_read = credit.min(MAX_RX_PAYLOAD);
-                        match conn.stream.read(&mut read_buf[..max_read]) {
-                            Ok(0) => {
-                                conn.host_eof_sent = true;
-                                out_rx.push(Self::make_ctrl_pkt(
-                                    guest_cid,
-                                    conn.host_port,
-                                    conn.guest_port,
-                                    VIRTIO_VSOCK_OP_SHUTDOWN,
-                                    VIRTIO_VSOCK_SHUTDOWN_SEND,
-                                    conn.fwd_cnt,
-                                ));
-                                rx_emitted += 1;
-                                break;
-                            }
-                            Ok(n) => {
-                                conn.tx_cnt = conn.tx_cnt.wrapping_add(n as u32);
-                                conn.last_sent_fwd_cnt = conn.fwd_cnt;
-                                out_rx.push(VsockPacket {
-                                    hdr: VirtioVsockHdr {
-                                        src_cid: VMADDR_CID_HOST,
-                                        dst_cid: guest_cid,
-                                        src_port: conn.host_port,
-                                        dst_port: conn.guest_port,
-                                        len: n as u32,
-                                        r#type: VIRTIO_VSOCK_TYPE_STREAM,
-                                        op: VIRTIO_VSOCK_OP_RW,
-                                        flags: 0,
-                                        buf_alloc: HOST_BUF_ALLOC,
-                                        fwd_cnt: conn.fwd_cnt,
-                                    },
-                                    payload: read_buf[..n].to_vec(),
-                                });
-                                rx_emitted += 1;
-                            }
-                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                            Err(_) => {
-                                dead_keys.push(key);
-                                out_rx.push(Self::make_ctrl_pkt(
-                                    guest_cid,
-                                    conn.host_port,
-                                    conn.guest_port,
-                                    VIRTIO_VSOCK_OP_RST,
-                                    0,
-                                    conn.fwd_cnt,
-                                ));
-                                rx_emitted += 1;
-                                break;
-                            }
-                        }
+                if let Some(mem) = guard.guest_mem.clone()
+                    && Self::drain_tx_locked(&mut guard, &mem)
+                {
+                    Self::raise_irq_locked(&mut guard);
+                    while let Some(pkt) = guard.tx_pending.pop_front() {
+                        local_tx.push(pkt);
                     }
                 }
-
-                if conn.guest_shutdown_send && conn.host_eof_sent && conn.to_host.is_empty() {
-                    dead_keys.push(key);
-                    out_rx.push(Self::make_ctrl_pkt(
-                        guest_cid,
-                        conn.host_port,
-                        conn.guest_port,
-                        VIRTIO_VSOCK_OP_RST,
-                        0,
-                        conn.fwd_cnt,
-                    ));
-                }
             }
 
-            for key in dead_keys {
-                conns.remove(&key);
+            // 2. Process guest TX packets.
+            for pkt in local_tx.drain(..) {
+                Self::handle_guest_tx_packet(guest_cid, &uds_path, &mut conns, &mut out_rx, pkt);
             }
 
-            // 6. Push outgoing RX packets & deliver to guest RX virtqueue.
+            // 3. Accept and advance Firecracker "CONNECT <port>\n" handshakes.
+            Self::accept_and_advance_handshakes(
+                guest_cid,
+                &listener,
+                &mut pending,
+                &mut conns,
+                &mut next_host_port,
+                &mut out_rx,
+            );
+
+            // 4. Flush guest->host writes and read host->guest streams within RX data budget.
+            let rx_data_budget = {
+                let guard = state.lock().expect("Poisoned vsock lock");
+                MAX_PENDING_RX_DATA_PKTS.saturating_sub(guard.rx_pending.len())
+            };
+            Self::pump_connections(
+                guest_cid,
+                &mut conns,
+                rx_data_budget,
+                &mut read_buf,
+                &mut out_rx,
+            );
+
+            // 5. Commit all outgoing RX packets (never drop already-accounted packets) and deliver.
             let (has_undelivered_rx, more_tx) = {
                 let mut guard = state.lock().expect("Poisoned vsock lock");
                 for pkt in out_rx.drain(..) {
-                    if guard.rx_pending.len() < MAX_PENDING_PKTS {
-                        guard.rx_pending.push_back(pkt);
-                    }
+                    guard.rx_pending.push_back(pkt);
                 }
-                if let Some(mem) = guard.guest_mem.clone()
-                    && Self::deliver_rx_locked(&mut guard, &mem)
-                {
-                    Self::raise_irq_locked(&mut guard);
+                if let Some(mem) = guard.guest_mem.clone() {
+                    let mut irq = Self::deliver_rx_locked(&mut guard, &mem);
+                    if guard.tx_pending.len() < MAX_PENDING_TX_PKTS {
+                        irq |= Self::drain_tx_locked(&mut guard, &mem);
+                    }
+                    if irq {
+                        Self::raise_irq_locked(&mut guard);
+                    }
                 }
                 (!guard.rx_pending.is_empty(), !guard.tx_pending.is_empty())
             };
@@ -853,8 +1039,9 @@ impl<B: HypervisorBackend> VirtioVsockDevice<B> {
                 continue;
             }
 
-            // 7. Block in poll(2) with 0% idle CPU.
-            let mut pfds = Vec::with_capacity(2 + pending.len() + conns.len());
+            // 6. Block in poll(2) with 0% idle CPU.
+            pfds.clear();
+            conn_keys.clear();
             pfds.push(libc::pollfd {
                 fd: wake_pipe.rx_fd(),
                 events: libc::POLLIN,
@@ -872,7 +1059,12 @@ impl<B: HypervisorBackend> VirtioVsockDevice<B> {
                     revents: 0,
                 });
             }
-            for conn in conns.values() {
+            let conn_pfd_start = pfds.len();
+            let mut has_connecting = false;
+            for (&key, conn) in &conns {
+                if conn.state == ConnState::Connecting {
+                    has_connecting = true;
+                }
                 let mut ev: libc::c_short = 0;
                 if !conn.to_host.is_empty() {
                     ev |= libc::POLLOUT;
@@ -884,14 +1076,24 @@ impl<B: HypervisorBackend> VirtioVsockDevice<B> {
                 {
                     ev |= libc::POLLIN;
                 }
-                pfds.push(libc::pollfd {
-                    fd: conn.stream.as_raw_fd(),
-                    events: ev,
-                    revents: 0,
-                });
+                // Only poll active sockets that still care about read/write/hangup (skip already
+                // half-closed sockets with empty to_host so POLLHUP never spins).
+                let watch_hup = conn.state == ConnState::Connecting || !conn.host_eof_sent;
+                if ev != 0 || watch_hup {
+                    pfds.push(libc::pollfd {
+                        fd: conn.stream.as_raw_fd(),
+                        events: ev,
+                        revents: 0,
+                    });
+                    conn_keys.push(key);
+                }
             }
 
-            let timeout_ms: libc::c_int = if !pending.is_empty() { 250 } else { -1 };
+            let timeout_ms: libc::c_int = if !pending.is_empty() || has_connecting {
+                250
+            } else {
+                -1
+            };
             let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
             if rc < 0 {
                 let err = io::Error::last_os_error();
@@ -899,6 +1101,15 @@ impl<B: HypervisorBackend> VirtioVsockDevice<B> {
                     log::error!("VirtIO-Vsock worker poll error: {err}");
                     break;
                 }
+            } else if rc > 0 {
+                Self::handle_poll_hangups(
+                    guest_cid,
+                    &pfds,
+                    &conn_keys,
+                    conn_pfd_start,
+                    &mut conns,
+                    &mut out_rx,
+                );
             }
         }
 
@@ -1003,49 +1214,9 @@ impl<B: HypervisorBackend + 'static> VirtioMmioDevice for VirtioVsockDevice<B> {
                     wake_worker = true;
                 }
                 VSOCK_VQ_TX => {
-                    let mut completions = Vec::new();
-                    let mut parsed_pkts = Vec::new();
-                    if let Some(queue) = state.config.queues.get_mut(VSOCK_VQ_TX) {
-                        while let Some(chain) = queue.pop_descriptor_chain(&mem) {
-                            let head_index = chain.head_index();
-                            let mut raw = Vec::new();
-                            for desc in chain {
-                                if (desc.flags() & VRING_DESC_F_WRITE as u16) != 0 {
-                                    continue;
-                                }
-                                let remain = MAX_TX_PACKET_BYTES.saturating_sub(raw.len());
-                                let to_read = (desc.len() as usize).min(remain);
-                                if to_read == 0 {
-                                    break;
-                                }
-                                let start = raw.len();
-                                raw.resize(start + to_read, 0);
-                                if mem.read_slice(&mut raw[start..], desc.addr()).is_err() {
-                                    raw.truncate(start);
-                                    break;
-                                }
-                            }
-                            if let Some(hdr) = VirtioVsockHdr::from_bytes(&raw) {
-                                let pay_len = ({ hdr.len } as usize)
-                                    .min(raw.len().saturating_sub(VSOCK_HDR_LEN));
-                                let payload = raw[VSOCK_HDR_LEN..VSOCK_HDR_LEN + pay_len].to_vec();
-                                parsed_pkts.push(VsockPacket { hdr, payload });
-                            }
-                            completions.push(head_index);
-                        }
-                        for head_index in &completions {
-                            let _ = queue.add_used(&mem, *head_index, 0);
-                        }
-                    }
-
-                    for pkt in parsed_pkts {
-                        if state.tx_pending.len() < MAX_PENDING_PKTS {
-                            state.tx_pending.push_back(pkt);
-                            wake_worker = true;
-                        }
-                    }
-                    if !completions.is_empty() {
+                    if Self::drain_tx_locked(&mut state, &mem) {
                         Self::raise_irq_locked(&mut state);
+                        wake_worker = true;
                     }
                 }
                 VSOCK_VQ_EVENT => {}
@@ -1150,7 +1321,6 @@ mod tests {
         });
         dev.activate().unwrap();
 
-        // Pre-post 8 RX buffers (4096 + 44 bytes each)
         for i in 0..8u16 {
             let buf_addr = 0x10000 + u64::from(i) * 0x2000;
             write_desc(
@@ -1166,14 +1336,13 @@ mod tests {
         }
         dev.queue_notify(VSOCK_VQ_RX as u32);
 
-        // Host connects via Firecracker protocol: "CONNECT 19999\n"
         let mut host_stream = UnixStream::connect(&sock_path).unwrap();
         host_stream
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
         host_stream.write_all(b"CONNECT 19999\n").unwrap();
 
-        // 1. Guest must receive OP_REQUEST on RX queue
+        // 1. Guest receives OP_REQUEST
         let (rx_id0, rx_len0) = wait_used(&mem, 0x3000, 1);
         assert_eq!(rx_len0, 44);
         let mut raw_hdr = [0u8; 44];
@@ -1189,7 +1358,7 @@ mod tests {
         assert_eq!({ req_hdr.op }, VIRTIO_VSOCK_OP_REQUEST);
         let host_port = { req_hdr.src_port };
 
-        // 2. Guest replies with OP_RESPONSE on TX queue
+        // 2. Guest replies OP_RESPONSE
         let resp_hdr = VirtioVsockHdr {
             src_cid: DEFAULT_GUEST_CID,
             dst_cid: VMADDR_CID_HOST,
@@ -1209,13 +1378,12 @@ mod tests {
         dev.queue_notify(VSOCK_VQ_TX as u32);
         wait_used(&mem, 0x6000, 1);
 
-        // Host must receive "OK <host_port>\n"
         let mut reader = BufReader::new(host_stream.try_clone().unwrap());
         let mut ok_line = String::new();
         reader.read_line(&mut ok_line).unwrap();
         assert_eq!(ok_line, format!("OK {host_port}\n"));
 
-        // 3. Host writes payload -> guest receives OP_RW on RX queue
+        // 3. Host writes payload -> guest receives OP_RW
         host_stream.write_all(b"hello vsock!").unwrap();
         let (rx_id1, rx_len1) = wait_used(&mem, 0x3000, 2);
         assert_eq!(rx_len1, 44 + 12);
@@ -1230,7 +1398,7 @@ mod tests {
         assert_eq!({ rw_hdr.len }, 12);
         assert_eq!(&pkt[44..], b"hello vsock!");
 
-        // 4. Guest replies with OP_RW on TX queue -> host reads it back
+        // 4. Guest replies OP_RW -> host reads it back
         let reply_data = b"ack from guest";
         let tx_rw = VirtioVsockHdr {
             src_cid: DEFAULT_GUEST_CID,
@@ -1322,6 +1490,139 @@ mod tests {
         let rst_hdr = VirtioVsockHdr::from_bytes(&raw_hdr).unwrap();
         assert_eq!({ rst_hdr.op }, VIRTIO_VSOCK_OP_RST);
         assert_eq!({ rst_hdr.dst_port }, 50000);
+
+        dev.reset().unwrap();
+    }
+
+    #[test]
+    fn test_vsock_pipelined_connect_preserves_payload_and_hup_on_zero_credit_tears_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("vsock-pipe.sock");
+
+        let mut dev =
+            VirtioVsockDevice::<MockBackend>::new(DEFAULT_GUEST_CID, sock_path.clone()).unwrap();
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 512 * 1024)]).unwrap();
+        dev.set_memory(mem.clone());
+        dev.with_config(|cfg| {
+            setup_queue(&mem, &mut cfg.queues[VSOCK_VQ_RX], 0x1000, 0x2000, 0x3000);
+            setup_queue(&mem, &mut cfg.queues[VSOCK_VQ_TX], 0x4000, 0x5000, 0x6000);
+            setup_queue(&mem, &mut cfg.queues[VSOCK_VQ_EVENT], 0x7000, 0x8000, 0x9000);
+        });
+        dev.activate().unwrap();
+
+        for i in 0..8u16 {
+            let buf_addr = 0x10000 + u64::from(i) * 0x2000;
+            write_desc(
+                &mem,
+                0x1000,
+                i,
+                buf_addr,
+                4096 + 44,
+                VRING_DESC_F_WRITE as u16,
+                0,
+            );
+            push_avail(&mem, 0x2000, i, i);
+        }
+        dev.queue_notify(VSOCK_VQ_RX as u32);
+
+        // 1. Pipeline "CONNECT 20000\nPIPELINED" in ONE single write!
+        let mut s1 = UnixStream::connect(&sock_path).unwrap();
+        s1.write_all(b"CONNECT 20000\nPIPELINED").unwrap();
+
+        let (rx_id0, _) = wait_used(&mem, 0x3000, 1);
+        let mut raw_hdr = [0u8; 44];
+        mem.read_slice(
+            &mut raw_hdr,
+            GuestAddress(0x10000 + u64::from(rx_id0) * 0x2000),
+        )
+        .unwrap();
+        let req_hdr = VirtioVsockHdr::from_bytes(&raw_hdr).unwrap();
+        assert_eq!({ req_hdr.op }, VIRTIO_VSOCK_OP_REQUEST);
+        let host_port = { req_hdr.src_port };
+
+        // Guest replies with exact 9-byte window (matching "PIPELINED", leaving 0 credit after!)
+        let resp = VirtioVsockHdr {
+            src_cid: DEFAULT_GUEST_CID,
+            dst_cid: VMADDR_CID_HOST,
+            src_port: 20000,
+            dst_port: host_port,
+            len: 0,
+            r#type: VIRTIO_VSOCK_TYPE_STREAM,
+            op: VIRTIO_VSOCK_OP_RESPONSE,
+            flags: 0,
+            buf_alloc: 9,
+            fwd_cnt: 0,
+        };
+        mem.write_slice(&resp.to_bytes(), GuestAddress(0x40000))
+            .unwrap();
+        write_desc(&mem, 0x4000, 0, 0x40000, 44, 0, 0);
+        push_avail(&mem, 0x5000, 0, 0);
+        dev.queue_notify(VSOCK_VQ_TX as u32);
+        wait_used(&mem, 0x6000, 1);
+
+        // Guest MUST receive the pipelined "PIPELINED" payload intact!
+        let (rx_id1, rx_len1) = wait_used(&mem, 0x3000, 2);
+        assert_eq!(rx_len1, 44 + 9);
+        let mut pkt = vec![0u8; rx_len1 as usize];
+        mem.read_slice(
+            &mut pkt,
+            GuestAddress(0x10000 + u64::from(rx_id1) * 0x2000),
+        )
+        .unwrap();
+        assert_eq!(&pkt[44..], b"PIPELINED");
+
+        // After filling the 9-byte window, worker proactively requests credit (used_idx = 3).
+        let (rx_id_cr, rx_len_cr) = wait_used(&mem, 0x3000, 3);
+        assert_eq!(rx_len_cr, 44);
+        mem.read_slice(
+            &mut raw_hdr,
+            GuestAddress(0x10000 + u64::from(rx_id_cr) * 0x2000),
+        )
+        .unwrap();
+        assert_eq!(
+            { VirtioVsockHdr::from_bytes(&raw_hdr).unwrap().op },
+            VIRTIO_VSOCK_OP_CREDIT_REQUEST
+        );
+
+        // Drain "OK <host_port>\n" on host side so close(s1) is a clean FIN/POLLHUP (not RST/POLLERR).
+        {
+            let mut r = BufReader::new(s1.try_clone().unwrap());
+            let mut ok = String::new();
+            r.read_line(&mut ok).unwrap();
+            assert_eq!(ok, format!("OK {host_port}\n"));
+        }
+
+        // 2. Peer credit is now 0; host closes s1 -> worker must detect POLLHUP and emit SHUTDOWN
+        //    (without spinning).
+        drop(s1);
+        let (rx_id2, rx_len2) = wait_used(&mem, 0x3000, 4);
+        assert_eq!(rx_len2, 44);
+        mem.read_slice(
+            &mut raw_hdr,
+            GuestAddress(0x10000 + u64::from(rx_id2) * 0x2000),
+        )
+        .unwrap();
+        let hup_hdr = VirtioVsockHdr::from_bytes(&raw_hdr).unwrap();
+        assert_eq!({ hup_hdr.op }, VIRTIO_VSOCK_OP_SHUTDOWN);
+
+        // 3. Aborted Connecting socket -> host closes before OP_RESPONSE -> worker emits OP_RST
+        let mut s2 = UnixStream::connect(&sock_path).unwrap();
+        s2.write_all(b"CONNECT 20001\n").unwrap();
+        let (rx_id3, _) = wait_used(&mem, 0x3000, 5);
+        mem.read_slice(
+            &mut raw_hdr,
+            GuestAddress(0x10000 + u64::from(rx_id3) * 0x2000),
+        )
+        .unwrap();
+        assert_eq!({ VirtioVsockHdr::from_bytes(&raw_hdr).unwrap().op }, VIRTIO_VSOCK_OP_REQUEST);
+        drop(s2);
+        let (rx_id4, _) = wait_used(&mem, 0x3000, 6);
+        mem.read_slice(
+            &mut raw_hdr,
+            GuestAddress(0x10000 + u64::from(rx_id4) * 0x2000),
+        )
+        .unwrap();
+        assert_eq!({ VirtioVsockHdr::from_bytes(&raw_hdr).unwrap().op }, VIRTIO_VSOCK_OP_RST);
 
         dev.reset().unwrap();
     }
