@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: MIT
+//! `hsld` — Haiku Subsystem for Linux background VM daemon.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use clap::Parser;
+use hsl::launcher::{VmmCliConfig, VmmCliLauncher};
+use hsl::{DEFAULT_SOCKET_PATH, DaemonConfig, HslDaemon};
+use hsl_proto::DEFAULT_AGENT_PORT;
+
+#[derive(Parser, Debug)]
+#[command(name = "hsld", about = "Haiku Subsystem for Linux background daemon")]
+struct Args {
+    /// Path to the `vmm-cli` binary
+    #[arg(long, default_value = "./vmm-cli")]
+    vmm_cli: PathBuf,
+
+    /// Path to the Linux kernel image
+    #[arg(short, long)]
+    kernel: PathBuf,
+
+    /// Path to the Linux rootfs disk image
+    #[arg(short, long)]
+    disk: PathBuf,
+
+    /// Guest RAM in MiB
+    #[arg(long, default_value_t = 512)]
+    memory: u64,
+
+    /// Host directory to share via VirtIO-9P (mounted at `/mnt/boot` inside Linux)
+    #[arg(long, default_value = "/boot")]
+    share: PathBuf,
+
+    /// Disable host directory sharing
+    #[arg(long)]
+    no_share: bool,
+
+    /// Optional cloud-init seed file or directory
+    #[arg(long)]
+    cloud_init: Option<PathBuf>,
+
+    /// Linux init binary path
+    #[arg(long, default_value = "/sbin/hsl-agent")]
+    init: String,
+
+    /// Localhost TCP port forwarded to guest `hsl-agent`
+    #[arg(long, default_value_t = DEFAULT_AGENT_PORT)]
+    agent_port: u16,
+
+    /// Unix socket path for `hsl` clients
+    #[arg(long, default_value = DEFAULT_SOCKET_PATH)]
+    socket: PathBuf,
+
+    /// Idle timeout in seconds before auto-shutting down the Linux VM (0 = disable)
+    #[arg(long, default_value_t = 60)]
+    idle_timeout: u64,
+
+    /// Maximum seconds to wait for `hsl-agent` on cold boot
+    #[arg(long, default_value_t = 20)]
+    boot_timeout: u64,
+
+    /// Optional path to write `vmm-cli` console/log output
+    #[arg(long)]
+    vmm_log: Option<PathBuf>,
+}
+
+fn main() -> anyhow::Result<()> {
+    let args = Args::parse();
+
+    let launcher = Arc::new(VmmCliLauncher::new(VmmCliConfig {
+        vmm_cli: args.vmm_cli,
+        kernel: args.kernel,
+        disk: args.disk,
+        memory_mib: args.memory,
+        share_dir: if args.no_share { None } else { Some(args.share) },
+        cloud_init: args.cloud_init,
+        init_path: args.init,
+        host_agent_port: args.agent_port,
+        guest_agent_port: DEFAULT_AGENT_PORT,
+        log_file: args.vmm_log,
+    }));
+
+    let idle_timeout = if args.idle_timeout == 0 {
+        None
+    } else {
+        Some(Duration::from_secs(args.idle_timeout))
+    };
+
+    let daemon = HslDaemon::start(
+        DaemonConfig {
+            socket_path: args.socket.clone(),
+            idle_timeout,
+            boot_timeout: Duration::from_secs(args.boot_timeout),
+        },
+        launcher,
+    )?;
+
+    println!("hsld listening on {}", args.socket.display());
+
+    let mut signals = signal_hook::iterator::Signals::new([
+        signal_hook::consts::SIGINT,
+        signal_hook::consts::SIGTERM,
+    ])?;
+    if let Some(_sig) = signals.forever().next() {
+        println!("hsld shutting down...");
+    }
+
+    daemon.stop();
+    Ok(())
+}

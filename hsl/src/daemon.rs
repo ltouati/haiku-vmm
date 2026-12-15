@@ -1,0 +1,586 @@
+// SPDX-License-Identifier: MIT
+//! `hsld` background VM manager and Unix-socket session multiplexer.
+
+use std::collections::HashMap;
+use std::io;
+use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use hsl_proto::{Frame, PROTOCOL_VERSION, read_frame, write_frame};
+
+use crate::{DaemonConfig, RunningVm, VmLauncher};
+
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+const AGENT_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(25);
+
+type ClientWriter = Arc<Mutex<UnixStream>>;
+type SessionRouter = Arc<Mutex<HashMap<u32, ClientWriter>>>;
+
+struct ActiveVm {
+    vm: Box<dyn RunningVm>,
+    agent_writer: Arc<Mutex<TcpStream>>,
+    reader_join: Option<JoinHandle<()>>,
+}
+
+struct DaemonInner {
+    cfg: DaemonConfig,
+    launcher: Arc<dyn VmLauncher>,
+    vm_state: Mutex<Option<ActiveVm>>,
+    router: SessionRouter,
+    next_session_id: AtomicU32,
+    idle_since: Mutex<Option<Instant>>,
+    stop: AtomicBool,
+    wake_tx: OwnedFd,
+}
+
+impl DaemonInner {
+    fn wake(&self) {
+        let b = 1u8;
+        let _ = unsafe {
+            libc::write(
+                self.wake_tx.as_raw_fd(),
+                (&raw const b).cast::<libc::c_void>(),
+                1,
+            )
+        };
+    }
+
+    fn alloc_session_id(&self) -> u32 {
+        loop {
+            let id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+            if id != 0 {
+                return id;
+            }
+        }
+    }
+
+    fn mark_activity(&self) {
+        if let Ok(mut idle) = self.idle_since.lock() {
+            *idle = None;
+        }
+    }
+
+    fn check_mark_idle(&self) {
+        let empty = self.router.lock().is_ok_and(|r| r.is_empty());
+        if empty
+            && let Ok(mut idle) = self.idle_since.lock()
+            && idle.is_none()
+        {
+            *idle = Some(Instant::now());
+            self.wake();
+        }
+    }
+
+    /// Ensure the Linux VM is booted and the persistent `hsl-agent` control stream is connected.
+    fn ensure_agent_writer(self: &Arc<Self>) -> anyhow::Result<Arc<Mutex<TcpStream>>> {
+        let mut guard = self
+            .vm_state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("poisoned vm_state lock"))?;
+
+        if let Some(active) = guard.as_mut() {
+            if active.vm.is_alive() {
+                return Ok(Arc::clone(&active.agent_writer));
+            }
+            // Previous VM died unexpectedly; clean it up and re-launch.
+            if let Some(mut dead) = guard.take() {
+                dead.vm.kill();
+                if let Some(j) = dead.reader_join.take() {
+                    let _ = j.join();
+                }
+            }
+        }
+
+        let mut vm = self.launcher.launch()?;
+        let addr = vm.agent_addr();
+        let stream = match connect_and_handshake(addr, &mut *vm, self.cfg.boot_timeout) {
+            Ok(s) => s,
+            Err(e) => {
+                vm.kill();
+                return Err(e);
+            }
+        };
+
+        let reader_stream = stream.try_clone()?;
+        let agent_writer = Arc::new(Mutex::new(stream));
+        let daemon_clone = Arc::clone(self);
+
+        let reader_join = thread::Builder::new()
+            .name("hsld-agent-rx".to_string())
+            .spawn(move || {
+                run_agent_reader(reader_stream, daemon_clone);
+            })?;
+
+        *guard = Some(ActiveVm {
+            vm,
+            agent_writer: Arc::clone(&agent_writer),
+            reader_join: Some(reader_join),
+        });
+        self.mark_activity();
+        Ok(agent_writer)
+    }
+
+    fn shutdown_vm(&self) {
+        // Hold `vm_state` across the entire teardown so a concurrent `ensure_agent_writer()`
+        // cannot launch a new `vmm-cli` before the old one exits and releases `host_agent_port`.
+        if let Ok(mut guard) = self.vm_state.lock()
+            && let Some(mut active) = guard.take()
+        {
+            if let Ok(mut w) = active.agent_writer.lock() {
+                let _ = write_frame(&mut *w, &Frame::Shutdown);
+                let _ = w.shutdown(Shutdown::Both);
+            }
+            active.vm.wait_exit(SHUTDOWN_GRACE);
+            if active.vm.is_alive() {
+                active.vm.kill();
+            }
+            if let Some(j) = active.reader_join.take() {
+                let _ = j.join();
+            }
+        }
+        // Fail any lingering routed sessions cleanly.
+        if let Ok(mut map) = self.router.lock() {
+            for (_, client) in map.drain() {
+                if let Ok(mut cw) = client.lock() {
+                    let _ = write_frame(&mut *cw, &Frame::Exit { id: 1, code: 1 });
+                }
+            }
+        }
+        if let Ok(mut idle) = self.idle_since.lock() {
+            *idle = None;
+        }
+    }
+
+    fn maybe_idle_shutdown(&self) {
+        let Some(timeout) = self.cfg.idle_timeout else {
+            return;
+        };
+        let expired = {
+            let empty = self.router.lock().is_ok_and(|r| r.is_empty());
+            if !empty {
+                false
+            } else if let Ok(idle) = self.idle_since.lock() {
+                idle.is_some_and(|t| t.elapsed() >= timeout)
+            } else {
+                false
+            }
+        };
+        if expired {
+            self.shutdown_vm();
+        }
+    }
+
+    fn next_poll_timeout_ms(&self) -> libc::c_int {
+        let Some(timeout) = self.cfg.idle_timeout else {
+            return -1;
+        };
+        let vm_running = self.vm_state.lock().is_ok_and(|g| g.is_some());
+        if !vm_running {
+            return -1;
+        }
+        let empty = self.router.lock().is_ok_and(|r| r.is_empty());
+        if !empty {
+            return -1;
+        }
+        if let Ok(idle) = self.idle_since.lock()
+            && let Some(since) = *idle
+        {
+            let rem = timeout.saturating_sub(since.elapsed());
+            return rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+        }
+        -1
+    }
+}
+
+fn connect_and_handshake(
+    addr: SocketAddr,
+    vm: &mut dyn RunningVm,
+    timeout: Duration,
+) -> anyhow::Result<TcpStream> {
+    let deadline = Instant::now() + timeout;
+    let mut last_err: Option<io::Error> = None;
+
+    while Instant::now() < deadline {
+        if !vm.is_alive() {
+            anyhow::bail!("VM exited before hsl-agent became ready");
+        }
+        match TcpStream::connect_timeout(&addr, Duration::from_millis(250)) {
+            Ok(mut stream) => {
+                let _ = stream.set_nodelay(true);
+                // Keep handshake timeout short (300ms) because `UserNetBackend` accepts on
+                // hostfwd immediately before the guest kernel has finished booting `hsl-agent`.
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+                if write_frame(
+                    &mut stream,
+                    &Frame::Hello {
+                        version: PROTOCOL_VERSION,
+                    },
+                )
+                .is_ok()
+                    && let Ok(Some(Frame::HelloAck { ok: true, .. })) = read_frame(&mut stream)
+                {
+                    let _ = stream.set_read_timeout(None);
+                    let _ = stream.set_write_timeout(None);
+                    return Ok(stream);
+                }
+            }
+            Err(e) => last_err = Some(e),
+        }
+        thread::sleep(AGENT_CONNECT_RETRY_DELAY);
+    }
+
+    anyhow::bail!(
+        "Timed out waiting for hsl-agent at {addr} after {:?} (last err: {last_err:?})",
+        timeout
+    )
+}
+
+fn run_agent_reader(mut reader: TcpStream, daemon: Arc<DaemonInner>) {
+    while let Ok(Some(frame)) = read_frame(&mut reader) {
+        let (sid, rewritten, is_exit) = match frame {
+            Frame::SessionOpened { id, ok, error } => {
+                (id, Frame::SessionOpened { id: 1, ok, error }, !ok)
+            }
+            Frame::Stdout { id, data } => (id, Frame::Stdout { id: 1, data }, false),
+            Frame::Stderr { id, data } => (id, Frame::Stderr { id: 1, data }, false),
+            Frame::Exit { id, code } => (id, Frame::Exit { id: 1, code }, true),
+            Frame::Pong | Frame::PortUpdate { .. } => continue,
+            _ => continue,
+        };
+
+        let client_opt = if is_exit {
+            daemon.router.lock().ok().and_then(|mut r| r.remove(&sid))
+        } else {
+            daemon.router.lock().ok().and_then(|r| r.get(&sid).cloned())
+        };
+
+        if let Some(client) = client_opt
+            && let Ok(mut cw) = client.lock()
+        {
+            let _ = write_frame(&mut *cw, &rewritten);
+        }
+
+        if is_exit {
+            daemon.check_mark_idle();
+        }
+    }
+
+    // Agent disconnected: notify any still-attached clients with exit code 1.
+    if let Ok(mut map) = daemon.router.lock() {
+        for (_, client) in map.drain() {
+            if let Ok(mut cw) = client.lock() {
+                let _ = write_frame(&mut *cw, &Frame::Exit { id: 1, code: 1 });
+            }
+        }
+    }
+}
+
+fn handle_client(mut reader: UnixStream, daemon: Arc<DaemonInner>) {
+    let Ok(writer_clone) = reader.try_clone() else {
+        return;
+    };
+    let client_writer: ClientWriter = Arc::new(Mutex::new(writer_clone));
+
+    // Handshake with `hsl` client
+    match read_frame(&mut reader) {
+        Ok(Some(Frame::Hello { version })) if version == PROTOCOL_VERSION => {
+            if let Ok(mut w) = client_writer.lock() {
+                let _ = write_frame(
+                    &mut *w,
+                    &Frame::HelloAck {
+                        version: PROTOCOL_VERSION,
+                        ok: true,
+                    },
+                );
+            }
+        }
+        _ => return,
+    }
+
+    let mut owned_sid: Option<u32> = None;
+    let mut agent_writer_opt: Option<Arc<Mutex<TcpStream>>> = None;
+
+    while let Ok(Some(frame)) = read_frame(&mut reader) {
+        match frame {
+            Frame::Ping => {
+                if let Ok(mut w) = client_writer.lock() {
+                    let _ = write_frame(&mut *w, &Frame::Pong);
+                }
+            }
+            Frame::Shutdown => {
+                daemon.shutdown_vm();
+                if let Ok(mut w) = client_writer.lock() {
+                    let _ = write_frame(&mut *w, &Frame::Pong);
+                }
+                break;
+            }
+            Frame::OpenSession {
+                argv,
+                env,
+                cwd,
+                pty,
+                ..
+            } => {
+                daemon.mark_activity();
+                match daemon.ensure_agent_writer() {
+                    Ok(aw) => {
+                        let sid = daemon.alloc_session_id();
+                        if let Ok(mut router) = daemon.router.lock() {
+                            router.insert(sid, Arc::clone(&client_writer));
+                        }
+                        owned_sid = Some(sid);
+                        agent_writer_opt = Some(Arc::clone(&aw));
+                        let fwd = Frame::OpenSession {
+                            id: sid,
+                            argv,
+                            env,
+                            cwd,
+                            pty,
+                        };
+                        let send_res = aw
+                            .lock()
+                            .map_err(|_| io::Error::other("poisoned agent lock"))
+                            .and_then(|mut w| write_frame(&mut *w, &fwd));
+                        if let Err(e) = send_res {
+                            if let Ok(mut router) = daemon.router.lock() {
+                                router.remove(&sid);
+                            }
+                            if let Ok(mut w) = client_writer.lock() {
+                                let _ = write_frame(
+                                    &mut *w,
+                                    &Frame::SessionOpened {
+                                        id: 1,
+                                        ok: false,
+                                        error: e.to_string(),
+                                    },
+                                );
+                            }
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        if let Ok(mut w) = client_writer.lock() {
+                            let _ = write_frame(
+                                &mut *w,
+                                &Frame::SessionOpened {
+                                    id: 1,
+                                    ok: false,
+                                    error: e.to_string(),
+                                },
+                            );
+                        }
+                        break;
+                    }
+                }
+            }
+            Frame::Stdin { data, .. } => {
+                if let (Some(sid), Some(aw)) = (owned_sid, agent_writer_opt.as_ref())
+                    && let Ok(mut w) = aw.lock()
+                {
+                    let _ = write_frame(&mut *w, &Frame::Stdin { id: sid, data });
+                }
+            }
+            Frame::Resize { rows, cols, .. } => {
+                if let (Some(sid), Some(aw)) = (owned_sid, agent_writer_opt.as_ref())
+                    && let Ok(mut w) = aw.lock()
+                {
+                    let _ = write_frame(&mut *w, &Frame::Resize { id: sid, rows, cols });
+                }
+            }
+            Frame::Signal { sig, .. } => {
+                if let (Some(sid), Some(aw)) = (owned_sid, agent_writer_opt.as_ref())
+                    && let Ok(mut w) = aw.lock()
+                {
+                    let _ = write_frame(&mut *w, &Frame::Signal { id: sid, sig });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // If the client dropped while its session was still active, clean up and signal the child.
+    if let Some(sid) = owned_sid {
+        let was_active = daemon
+            .router
+            .lock()
+            .ok()
+            .and_then(|mut r| r.remove(&sid))
+            .is_some();
+        if was_active {
+            if let Some(aw) = agent_writer_opt.as_ref()
+                && let Ok(mut w) = aw.lock()
+            {
+                let _ = write_frame(
+                    &mut *w,
+                    &Frame::Signal {
+                        id: sid,
+                        sig: libc::SIGHUP,
+                    },
+                );
+            }
+            daemon.check_mark_idle();
+        }
+    }
+}
+
+fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Running `hsld` background daemon instance.
+pub struct HslDaemon {
+    inner: Arc<DaemonInner>,
+    socket_path: PathBuf,
+    accept_join: Option<JoinHandle<()>>,
+}
+
+impl HslDaemon {
+    pub fn start(cfg: DaemonConfig, launcher: Arc<dyn VmLauncher>) -> anyhow::Result<Self> {
+        if let Some(parent) = cfg.socket_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        if cfg.socket_path.exists() {
+            let _ = std::fs::remove_file(&cfg.socket_path);
+        }
+
+        let listener = UnixListener::bind(&cfg.socket_path)?;
+        // Restrict daemon socket to current user only (0600).
+        let _ = std::fs::set_permissions(&cfg.socket_path, std::fs::Permissions::from_mode(0o600));
+        listener.set_nonblocking(true)?;
+
+        let mut fds = [-1i32; 2];
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let wake_rx = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let wake_tx = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        set_nonblocking(wake_rx.as_raw_fd())?;
+        set_nonblocking(wake_tx.as_raw_fd())?;
+
+        let socket_path = cfg.socket_path.clone();
+        let inner = Arc::new(DaemonInner {
+            cfg,
+            launcher,
+            vm_state: Mutex::new(None),
+            router: Arc::new(Mutex::new(HashMap::new())),
+            next_session_id: AtomicU32::new(1),
+            idle_since: Mutex::new(None),
+            stop: AtomicBool::new(false),
+            wake_tx,
+        });
+
+        let inner_loop = Arc::clone(&inner);
+        let accept_join = thread::Builder::new()
+            .name("hsld-accept".to_string())
+            .spawn(move || {
+                run_accept_loop(listener, wake_rx, inner_loop);
+            })?;
+
+        Ok(Self {
+            inner,
+            socket_path,
+            accept_join: Some(accept_join),
+        })
+    }
+
+    pub fn stop(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
+        self.inner.stop.store(true, Ordering::Release);
+        self.inner.wake();
+        if let Some(j) = self.accept_join.take() {
+            let _ = j.join();
+        }
+        self.inner.shutdown_vm();
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+impl Drop for HslDaemon {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
+fn drain_pipe(fd: RawFd) {
+    let mut buf = [0u8; 64];
+    loop {
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
+        if n <= 0 {
+            break;
+        }
+    }
+}
+
+fn run_accept_loop(listener: UnixListener, wake_rx: OwnedFd, daemon: Arc<DaemonInner>) {
+    let mut pfds = [
+        libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wake_rx.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+
+    while !daemon.stop.load(Ordering::Acquire) {
+        daemon.maybe_idle_shutdown();
+        let timeout_ms = daemon.next_poll_timeout_ms();
+
+        pfds[0].revents = 0;
+        pfds[1].revents = 0;
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+
+        if (pfds[1].revents & libc::POLLIN) != 0 {
+            drain_pipe(wake_rx.as_raw_fd());
+        }
+        if daemon.stop.load(Ordering::Acquire) {
+            break;
+        }
+        if (pfds[0].revents & libc::POLLIN) != 0 {
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let d = Arc::clone(&daemon);
+                        let _ = thread::Builder::new()
+                            .name("hsld-client".to_string())
+                            .spawn(move || handle_client(stream, d));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+}
