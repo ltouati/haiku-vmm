@@ -20,6 +20,72 @@ pub fn gui_vsock_socket_path(vsock_socket: &Path, gui_port: u16) -> PathBuf {
     PathBuf::from(format!("{}_{gui_port}", vsock_socket.display()))
 }
 
+/// Non-root Linux guest user identity passed to `hsl-agent` via `hsl.user=<name>:<uid>:<gid>`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuestUserSpec {
+    pub name: String,
+    pub uid: u32,
+    pub gid: u32,
+    /// When `true` (e.g. Haiku/Renku where host uid/gid is `0:0`), pass
+    /// `--share-uid-gid <uid>:<gid>` so `/mnt/boot` is writable by the Linux user.
+    pub remap_share_root: bool,
+}
+
+fn sanitize_linux_username(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.trim().chars() {
+        let c = ch.to_ascii_lowercase();
+        if c.is_ascii_lowercase()
+            || c == '_'
+            || (!out.is_empty() && (c.is_ascii_digit() || c == '-'))
+        {
+            out.push(c);
+            if out.len() == 32 {
+                break;
+            }
+        }
+    }
+    if out.is_empty() || out == "root" {
+        "user".to_string()
+    } else {
+        out
+    }
+}
+
+/// Resolve the Linux guest user from host `(uid, gid)` and username.
+/// On Haiku/Renku (`host_uid == 0`), maps to Linux `uid=1000, gid=1000` with
+/// VirtIO-9P root remapping enabled so `/mnt/boot` stays seamlessly writable.
+#[must_use]
+pub fn resolve_guest_user_spec(
+    host_uid: u32,
+    host_gid: u32,
+    requested_name: &str,
+) -> Option<GuestUserSpec> {
+    let trimmed = requested_name.trim();
+    if trimmed.eq_ignore_ascii_case("root") || trimmed == "0" {
+        return None;
+    }
+    let name = sanitize_linux_username(trimmed);
+    let uid = if host_uid == 0 { 1000 } else { host_uid };
+    let gid = if host_gid == 0 { 1000 } else { host_gid };
+    Some(GuestUserSpec {
+        name,
+        uid,
+        gid,
+        remap_share_root: host_uid == 0 || host_gid == 0,
+    })
+}
+
+/// Detect the current host user and derive the corresponding non-root Linux guest user.
+#[must_use]
+pub fn detect_host_guest_user(override_name: Option<&str>) -> Option<GuestUserSpec> {
+    let host_uid = unsafe { libc::getuid() };
+    let host_gid = unsafe { libc::getgid() };
+    let env_user = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
+    let name = override_name.unwrap_or(&env_user);
+    resolve_guest_user_spec(host_uid, host_gid, name)
+}
+
 /// Configuration for launching a Linux VM via `vmm-cli`.
 #[derive(Clone, Debug)]
 pub struct VmmCliConfig {
@@ -41,6 +107,7 @@ pub struct VmmCliConfig {
     pub gui_port: u16,
     pub log_file: Option<PathBuf>,
     pub provision: Option<ProvisionConfig>,
+    pub guest_user: Option<GuestUserSpec>,
 }
 
 pub struct VmmCliLauncher {
@@ -182,6 +249,13 @@ impl VmLauncher for VmmCliLauncher {
             gui_child = Some(gchild);
             gui_socket = Some(gui_sock);
         }
+        let mut cmdline = format!(
+            "console=ttyS0 root=/dev/vda rw init={} reboot=k panic=1 pci=conf1",
+            self.cfg.init_path
+        );
+        if let Some(u) = self.cfg.guest_user.as_ref() {
+            cmdline.push_str(&format!(" hsl.user={}:{}:{}", u.name, u.uid, u.gid));
+        }
         let mut cmd = Command::new(&self.cfg.vmm_cli);
         cmd.arg("--kernel")
             .arg(&self.cfg.kernel)
@@ -192,10 +266,7 @@ impl VmLauncher for VmmCliLauncher {
             .arg("--cpus")
             .arg(self.cfg.num_cpus.clamp(1, 15).to_string())
             .arg("--cmdline")
-            .arg(format!(
-                "console=ttyS0 root=/dev/vda rw init={} reboot=k panic=1 pci=conf1",
-                self.cfg.init_path
-            ));
+            .arg(cmdline);
 
         if self.cfg.enable_net {
             cmd.arg("--net").arg(format!(
@@ -214,6 +285,12 @@ impl VmLauncher for VmmCliLauncher {
         }
         if let Some(share) = self.cfg.share_dir.as_ref() {
             cmd.arg("--share").arg(format!("host:{}", share.display()));
+            if let Some(u) = self.cfg.guest_user.as_ref()
+                && u.remap_share_root
+            {
+                cmd.arg("--share-uid-gid")
+                    .arg(format!("{}:{}", u.uid, u.gid));
+            }
         }
         if let Some(ci) = self.cfg.cloud_init.as_ref() {
             cmd.arg("--cloud-init").arg(ci);
@@ -286,5 +363,31 @@ mod tests {
     fn test_gui_vsock_socket_path_matches_virtio_vsock_convention() {
         let p = gui_vsock_socket_path(Path::new("/tmp/hsld.vsock.sock"), 20_000);
         assert_eq!(p, PathBuf::from("/tmp/hsld.vsock.sock_20000"));
+    }
+
+    #[test]
+    fn test_resolve_guest_user_spec_haiku_root_and_nonroot() {
+        // Haiku/Renku host user has uid=0, gid=0 -> Linux uid=1000, gid=1000 + 9P root remap.
+        assert_eq!(
+            resolve_guest_user_spec(0, 0, "user"),
+            Some(GuestUserSpec {
+                name: "user".into(),
+                uid: 1000,
+                gid: 1000,
+                remap_share_root: true,
+            })
+        );
+        // Non-zero host uid/gid is preserved verbatim without root remapping.
+        assert_eq!(
+            resolve_guest_user_spec(1042, 1042, "Alice"),
+            Some(GuestUserSpec {
+                name: "alice".into(),
+                uid: 1042,
+                gid: 1042,
+                remap_share_root: false,
+            })
+        );
+        // Explicit root disables non-root drop.
+        assert_eq!(resolve_guest_user_spec(0, 0, "root"), None);
     }
 }

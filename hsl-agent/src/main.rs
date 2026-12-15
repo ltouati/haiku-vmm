@@ -3,10 +3,11 @@
 
 use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use hsl_agent::AgentServer;
+use hsl_agent::user::{self, GuestUser};
 #[cfg(target_os = "linux")]
 use hsl_agent::wayland::{
     DEFAULT_WAYLAND_DISPLAY, DEFAULT_XDG_RUNTIME_DIR, GuiHostEndpoint, WaylandBridge,
@@ -138,9 +139,10 @@ fn configure_guest_network_native() {
 fn configure_guest_network_native() {}
 
 /// Minimal PID 1 Linux guest bootstrap: mount virtual filesystems, configure `eth0`
-/// for `UserNetBackend` (`10.0.2.15/24`, gw `10.0.2.2`, dns `10.0.2.3`), and mount
-/// the Haiku VirtIO-9P host drive at `/mnt/boot`.
-fn bootstrap_guest_init() {
+/// for `UserNetBackend` (`10.0.2.15/24`, gw `10.0.2.2`, dns `10.0.2.3`), mount
+/// the Haiku VirtIO-9P host drive at `/mnt/boot`, and ensure the configured non-root
+/// Linux user exists if `hsl.user=<name>:<uid>:<gid>` is present on `/proc/cmdline`.
+fn bootstrap_guest_init() -> Option<GuestUser> {
     let _ = fs::create_dir_all("/proc");
     let _ = fs::create_dir_all("/sys");
     let _ = fs::create_dir_all("/dev/pts");
@@ -176,6 +178,26 @@ fn bootstrap_guest_init() {
             DEFAULT_HOST_MOUNT,
         ],
     );
+
+    let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    if let Some(spec) = user::parse_cmdline_user(&cmdline) {
+        match user::ensure_user_in_root(Path::new("/"), &spec) {
+            Ok(resolved) => {
+                eprintln!(
+                    "hsl-agent: default user '{}' (uid={}, gid={}, home={})",
+                    resolved.name,
+                    resolved.uid,
+                    resolved.gid,
+                    resolved.home.display()
+                );
+                return Some(resolved);
+            }
+            Err(e) => {
+                eprintln!("hsl-agent: failed to ensure user '{}': {e}", spec.name);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -256,18 +278,39 @@ fn main() -> std::io::Result<()> {
         }
     }
 
-    if init_mode {
-        bootstrap_guest_init();
+    let default_user = if init_mode {
+        let u = bootstrap_guest_init();
         if run_pid1_reaper_if_needed() {
             return Ok(());
         }
-    }
+        u
+    } else {
+        None
+    };
+
+    #[cfg(target_os = "linux")]
+    let xdg_runtime_dir = default_user
+        .as_ref()
+        .map(|u| PathBuf::from(format!("/run/user/{}", u.uid)))
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_XDG_RUNTIME_DIR));
 
     #[cfg(target_os = "linux")]
     let _wayland_bridge: Option<WaylandBridge> = if enable_gui {
-        let sock_path = Path::new(DEFAULT_XDG_RUNTIME_DIR).join(DEFAULT_WAYLAND_DISPLAY);
+        let sock_path = xdg_runtime_dir.join(DEFAULT_WAYLAND_DISPLAY);
         match WaylandBridge::start(sock_path.clone(), GuiHostEndpoint::Vsock { port: gui_port }) {
             Ok(b) => {
+                if let Some(ref u) = default_user {
+                    use std::ffi::CString;
+                    use std::os::unix::ffi::OsStrExt;
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Ok(c) = CString::new(sock_path.as_os_str().as_bytes()) {
+                        unsafe {
+                            let _ =
+                                libc::chown(c.as_ptr(), u.uid as libc::uid_t, u.gid as libc::gid_t);
+                        }
+                    }
+                    let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o660));
+                }
                 eprintln!(
                     "hsl-agent Wayland bridge listening on {} -> AF_VSOCK port {gui_port}",
                     sock_path.display()
@@ -288,7 +331,7 @@ fn main() -> std::io::Result<()> {
         if _wayland_bridge.is_some() && Path::new("/usr/bin/Xwayland").exists() {
             Command::new("/usr/bin/Xwayland")
                 .args([":0", "-rootless", "-noreset"])
-                .env("XDG_RUNTIME_DIR", DEFAULT_XDG_RUNTIME_DIR)
+                .env("XDG_RUNTIME_DIR", &xdg_runtime_dir)
                 .env("WAYLAND_DISPLAY", DEFAULT_WAYLAND_DISPLAY)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -299,9 +342,18 @@ fn main() -> std::io::Result<()> {
             None
         };
 
+    #[cfg(target_os = "linux")]
     let server = AgentServer::bind(&listen_addr)?
         .with_vsock_port(u32::from(DEFAULT_AGENT_PORT))
-        .with_port_watcher(true);
+        .with_port_watcher(true)
+        .with_default_user(default_user)
+        .with_xdg_runtime_dir(xdg_runtime_dir);
+
+    #[cfg(not(target_os = "linux"))]
+    let server = AgentServer::bind(&listen_addr)?
+        .with_vsock_port(u32::from(DEFAULT_AGENT_PORT))
+        .with_port_watcher(true)
+        .with_default_user(default_user);
     let shutdown = server.shutdown_handle();
     if let Some(vp) = server.vsock_port() {
         eprintln!(

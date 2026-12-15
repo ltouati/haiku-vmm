@@ -116,12 +116,7 @@ fn path_to_cstring(path: &Path) -> Result<CString, u32> {
 }
 
 fn validate_child_name(name: &str) -> Result<&str, u32> {
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.contains('/')
-        || name.contains('\0')
-    {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
         return Err(LINUX_EINVAL);
     }
     Ok(name)
@@ -138,6 +133,7 @@ struct DescSeg {
 struct P9Server {
     root_dir: PathBuf,
     msize: u32,
+    remap_root_id: Option<(u32, u32)>,
     fids: HashMap<u32, FidEntry>,
     // Reusable scratch buffers to eliminate per-request heap allocations on the hot path
     out_segs: Vec<DescSeg>,
@@ -159,6 +155,7 @@ impl P9Server {
         Ok(Self {
             root_dir: canonical,
             msize: P9_MAX_MSIZE,
+            remap_root_id: None,
             fids: HashMap::with_capacity(256),
             out_segs: Vec::with_capacity(256),
             in_segs: Vec::with_capacity(256),
@@ -288,8 +285,8 @@ impl P9Server {
         let mut hdr = [0u8; P9_HDR_SIZE];
         if Self::read_out_bytes(mem, &self.out_segs, 0, &mut hdr).is_err() {
             let len = encode_rlerror(&mut self.resp_buf, 0, LINUX_EINVAL);
-            return Self::write_in_bytes(mem, &self.in_segs, 0, &self.resp_buf[..len])
-                .unwrap_or(0) as u32;
+            return Self::write_in_bytes(mem, &self.in_segs, 0, &self.resp_buf[..len]).unwrap_or(0)
+                as u32;
         }
 
         let msg_size = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
@@ -298,8 +295,8 @@ impl P9Server {
 
         if msg_size < P9_HDR_SIZE {
             let len = encode_rlerror(&mut self.resp_buf, tag, LINUX_EINVAL);
-            return Self::write_in_bytes(mem, &self.in_segs, 0, &self.resp_buf[..len])
-                .unwrap_or(0) as u32;
+            return Self::write_in_bytes(mem, &self.in_segs, 0, &self.resp_buf[..len]).unwrap_or(0)
+                as u32;
         }
 
         // Fast zero-copy paths for Tread (116) and Twrite (118)
@@ -314,15 +311,15 @@ impl P9Server {
         let max_req = (self.msize as usize).max(P9_MAX_MSIZE as usize);
         if payload_len > max_req {
             let len = encode_rlerror(&mut self.resp_buf, tag, LINUX_EINVAL);
-            return Self::write_in_bytes(mem, &self.in_segs, 0, &self.resp_buf[..len])
-                .unwrap_or(0) as u32;
+            return Self::write_in_bytes(mem, &self.in_segs, 0, &self.resp_buf[..len]).unwrap_or(0)
+                as u32;
         }
 
         self.req_buf.resize(payload_len, 0);
         if Self::read_out_bytes(mem, &self.out_segs, P9_HDR_SIZE, &mut self.req_buf).is_err() {
             let len = encode_rlerror(&mut self.resp_buf, tag, LINUX_EINVAL);
-            return Self::write_in_bytes(mem, &self.in_segs, 0, &self.resp_buf[..len])
-                .unwrap_or(0) as u32;
+            return Self::write_in_bytes(mem, &self.in_segs, 0, &self.resp_buf[..len]).unwrap_or(0)
+                as u32;
         }
 
         let in_cap = Self::total_len(&self.in_segs);
@@ -339,8 +336,8 @@ impl P9Server {
         let mut args = [0u8; 16];
         if Self::read_out_bytes(mem, &self.out_segs, P9_HDR_SIZE, &mut args).is_err() {
             let len = encode_rlerror(&mut self.resp_buf, tag, LINUX_EINVAL);
-            return Self::write_in_bytes(mem, &self.in_segs, 0, &self.resp_buf[..len])
-                .unwrap_or(0) as u32;
+            return Self::write_in_bytes(mem, &self.in_segs, 0, &self.resp_buf[..len]).unwrap_or(0)
+                as u32;
         }
 
         let fid = u32::from_le_bytes([args[0], args[1], args[2], args[3]]);
@@ -356,8 +353,8 @@ impl P9Server {
             .map(AsRawFd::as_raw_fd)
         else {
             let len = encode_rlerror(&mut self.resp_buf, tag, LINUX_EBADF);
-            return Self::write_in_bytes(mem, &self.in_segs, 0, &self.resp_buf[..len])
-                .unwrap_or(0) as u32;
+            return Self::write_in_bytes(mem, &self.in_segs, 0, &self.resp_buf[..len]).unwrap_or(0)
+                as u32;
         };
 
         // Rread header is 11 bytes: size[4] + type[1] + tag[2] + count[4]
@@ -490,8 +487,8 @@ impl P9Server {
         let mut args = [0u8; 16];
         if Self::read_out_bytes(mem, &self.out_segs, P9_HDR_SIZE, &mut args).is_err() {
             let len = encode_rlerror(&mut self.resp_buf, tag, LINUX_EINVAL);
-            return Self::write_in_bytes(mem, &self.in_segs, 0, &self.resp_buf[..len])
-                .unwrap_or(0) as u32;
+            return Self::write_in_bytes(mem, &self.in_segs, 0, &self.resp_buf[..len]).unwrap_or(0)
+                as u32;
         }
 
         let fid = u32::from_le_bytes([args[0], args[1], args[2], args[3]]);
@@ -507,8 +504,8 @@ impl P9Server {
             .map(AsRawFd::as_raw_fd)
         else {
             let len = encode_rlerror(&mut self.resp_buf, tag, LINUX_EBADF);
-            return Self::write_in_bytes(mem, &self.in_segs, 0, &self.resp_buf[..len])
-                .unwrap_or(0) as u32;
+            return Self::write_in_bytes(mem, &self.in_segs, 0, &self.resp_buf[..len]).unwrap_or(0)
+                as u32;
         };
 
         let out_avail = Self::total_len(&self.out_segs).saturating_sub(TWRITE_DATA_OFF);
@@ -658,7 +655,11 @@ impl P9Server {
 
         self.reset();
         self.msize = client_msize.clamp(P9_MIN_MSIZE, P9_MAX_MSIZE);
-        let reply_ver = if is_2000l { P9_VERSION_2000L } else { "unknown" };
+        let reply_ver = if is_2000l {
+            P9_VERSION_2000L
+        } else {
+            "unknown"
+        };
         log::info!(
             "VirtIO-9P: Negotiated version={reply_ver}, msize={} (client requested {client_msize})",
             self.msize
@@ -802,8 +803,7 @@ impl P9Server {
             return Err(LINUX_ENOTDIR);
         } else {
             let cpath = path_to_cstring(&entry.path)?;
-            let host_flags =
-                p9_flags_to_host_open(p9_flags) | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+            let host_flags = p9_flags_to_host_open(p9_flags) | libc::O_CLOEXEC | libc::O_NOFOLLOW;
             let fd = unsafe { libc::open(cpath.as_ptr(), host_flags, 0o644) };
             if fd < 0 {
                 return Err(io_error_to_linux_errno(&io::Error::last_os_error()));
@@ -869,13 +869,14 @@ impl P9Server {
         let entry = self.fids.get(&fid).ok_or(LINUX_ENOENT)?;
         let meta = entry.metadata()?;
         let qid = metadata_to_qid(&meta);
+        let (uid, gid) = self.map_host_ids(meta.uid(), meta.gid());
 
         let mut w = P9Writer::begin(&mut self.resp_buf, P9_RGETATTR, tag);
         w.write_u64(req_mask & P9_GETATTR_BASIC);
         w.write_qid(qid);
         w.write_u32(meta.mode());
-        w.write_u32(meta.uid());
-        w.write_u32(meta.gid());
+        w.write_u32(uid);
+        w.write_u32(gid);
         w.write_u64(meta.nlink());
         w.write_u64(meta.rdev());
         w.write_u64(meta.size());
@@ -906,6 +907,7 @@ impl P9Server {
         let atime_nsec = r.read_u64()?;
         let mtime_sec = r.read_u64()?;
         let mtime_nsec = r.read_u64()?;
+        let (mapped_uid, mapped_gid) = self.unmap_guest_ids(uid, gid);
 
         let entry = self.fids.get_mut(&fid).ok_or(LINUX_ENOENT)?;
         let cpath = path_to_cstring(&entry.path)?;
@@ -951,12 +953,12 @@ impl P9Server {
 
         if (valid & (P9_SETATTR_UID | P9_SETATTR_GID)) != 0 {
             let new_uid = if (valid & P9_SETATTR_UID) != 0 {
-                uid as libc::uid_t
+                mapped_uid as libc::uid_t
             } else {
                 u32::MAX as libc::uid_t
             };
             let new_gid = if (valid & P9_SETATTR_GID) != 0 {
-                gid as libc::gid_t
+                mapped_gid as libc::gid_t
             } else {
                 u32::MAX as libc::gid_t
             };
@@ -1368,6 +1370,28 @@ impl P9Server {
         w.write_str(&client_id);
         Ok(w.finish())
     }
+
+    fn map_host_ids(&self, host_uid: u32, host_gid: u32) -> (u32, u32) {
+        if let Some((gu, gg)) = self.remap_root_id {
+            (
+                if host_uid == 0 { gu } else { host_uid },
+                if host_gid == 0 { gg } else { host_gid },
+            )
+        } else {
+            (host_uid, host_gid)
+        }
+    }
+
+    fn unmap_guest_ids(&self, guest_uid: u32, guest_gid: u32) -> (u32, u32) {
+        if let Some((gu, gg)) = self.remap_root_id {
+            (
+                if guest_uid == gu { 0 } else { guest_uid },
+                if guest_gid == gg { 0 } else { guest_gid },
+            )
+        } else {
+            (guest_uid, guest_gid)
+        }
+    }
 }
 
 struct SharedState<B: HypervisorBackend> {
@@ -1439,6 +1463,14 @@ impl<B: HypervisorBackend> Virtio9pDevice<B> {
     pub fn set_level_trigger(&mut self, enabled: bool) {
         if let Ok(mut state) = self.state.lock() {
             state.level_trigger = enabled;
+        }
+    }
+
+    /// Remap host `uid=0, gid=0` (e.g. Haiku/Renku single-user account) to `(uid, gid)`
+    /// inside the Linux guest so a non-root Linux user can read and write `/mnt/boot`.
+    pub fn set_remap_root_id(&mut self, uid: u32, gid: u32) {
+        if let Ok(mut srv) = self.server.lock() {
+            srv.remap_root_id = Some((uid, gid));
         }
     }
 }
@@ -1569,10 +1601,7 @@ mod tests {
         assert_eq!(dev.device_type(), 9);
         dev.with_config(|cfg| {
             assert_ne!(cfg.device_features & (1 << VIRTIO_9P_F_MOUNT_TAG), 0);
-            assert_ne!(
-                cfg.device_features & (1 << VIRTIO_RING_F_INDIRECT_DESC),
-                0
-            );
+            assert_ne!(cfg.device_features & (1 << VIRTIO_RING_F_INDIRECT_DESC), 0);
             assert_eq!(&cfg.config_space[0..2], &4u16.to_le_bytes());
             assert_eq!(&cfg.config_space[2..], b"host");
         });
@@ -1719,7 +1748,10 @@ mod tests {
         assert_eq!(&read_back, payload_bytes);
 
         // Verify host filesystem actually holds the written data
-        assert_eq!(fs::read(dir.path().join("sub/hello.txt")).unwrap(), payload_bytes);
+        assert_eq!(
+            fs::read(dir.path().join("sub/hello.txt")).unwrap(),
+            payload_bytes
+        );
 
         // 7. Treaddir on root returns ".", "..", "sub"
         p.clear();
@@ -1889,7 +1921,10 @@ mod tests {
         p.extend_from_slice(&1234u64.to_le_bytes()); // size
         p.extend_from_slice(&[0u8; 32]); // times
         assert_eq!(exec_control(&mut srv, P9_TSETATTR, 8, &p).0, P9_RSETATTR);
-        assert_eq!(fs::metadata(dir.path().join("big.bin")).unwrap().len(), 1234);
+        assert_eq!(
+            fs::metadata(dir.path().join("big.bin")).unwrap().len(),
+            1234
+        );
 
         p.clear();
         p.extend_from_slice(&10u32.to_le_bytes());
@@ -1970,5 +2005,17 @@ mod tests {
         assert_eq!(rtype, P9_RLERROR);
         assert_eq!(P9Reader::new(&body).read_u32().unwrap(), LINUX_ELOOP);
         assert_eq!(fs::read(&secret).unwrap(), b"top-secret");
+    }
+
+    #[test]
+    fn test_p9_remap_root_id_maps_zero_and_preserves_other_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut srv = P9Server::new(dir.path().to_path_buf()).unwrap();
+        assert_eq!(srv.map_host_ids(0, 0), (0, 0));
+        srv.remap_root_id = Some((1000, 1000));
+        assert_eq!(srv.map_host_ids(0, 0), (1000, 1000));
+        assert_eq!(srv.map_host_ids(500, 0), (500, 1000));
+        assert_eq!(srv.unmap_guest_ids(1000, 1000), (0, 0));
+        assert_eq!(srv.unmap_guest_ids(2000, 1000), (2000, 0));
     }
 }

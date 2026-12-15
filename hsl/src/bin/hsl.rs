@@ -30,6 +30,10 @@ struct Args {
     #[arg(long)]
     cd: Option<String>,
 
+    /// Run inside Linux as a specific user (e.g. `-u root`)
+    #[arg(short = 'u', long)]
+    user: Option<String>,
+
     /// Force allocating a Linux PTY even when running a single command
     #[arg(long)]
     pty: bool,
@@ -328,6 +332,9 @@ fn main() -> ExitCode {
     };
 
     let mut env = Vec::new();
+    if let Some(run_user) = args.user {
+        env.push(("HSL_RUN_USER".to_string(), run_user));
+    }
     if let Ok(term) = std::env::var("TERM")
         && !term.is_empty()
     {

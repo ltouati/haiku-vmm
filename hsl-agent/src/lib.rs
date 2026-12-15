@@ -4,6 +4,7 @@
 pub mod ports;
 #[cfg(target_os = "linux")]
 pub mod pty;
+pub mod user;
 #[cfg(target_os = "linux")]
 pub mod wayland;
 
@@ -196,6 +197,12 @@ fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Default)]
+struct SessionDefaults {
+    default_user: Option<user::GuestUser>,
+    xdg_runtime_dir: Option<PathBuf>,
+}
+
 /// Event-driven TCP + optional AF_VSOCK server accepting multiplexed `hsl-proto` connections.
 pub struct AgentServer {
     listener: TcpListener,
@@ -206,6 +213,7 @@ pub struct AgentServer {
     wake_rx: OwnedFd,
     shutdown: ShutdownHandle,
     watch_ports: bool,
+    defaults: Arc<SessionDefaults>,
 }
 
 impl AgentServer {
@@ -235,6 +243,7 @@ impl AgentServer {
                 wake_tx: Arc::new(wake_tx),
             },
             watch_ports: false,
+            defaults: Arc::new(SessionDefaults::default()),
         })
     }
 
@@ -263,6 +272,24 @@ impl AgentServer {
     #[must_use]
     pub fn with_port_watcher(mut self, enabled: bool) -> Self {
         self.watch_ports = enabled;
+        self
+    }
+
+    /// Set the default non-root Linux user for incoming sessions (overridable via `hsl -u root`).
+    #[must_use]
+    pub fn with_default_user(mut self, default_user: Option<user::GuestUser>) -> Self {
+        let mut d = (*self.defaults).clone();
+        d.default_user = default_user;
+        self.defaults = Arc::new(d);
+        self
+    }
+
+    /// Override `XDG_RUNTIME_DIR` injected into Wayland-enabled guest sessions.
+    #[must_use]
+    pub fn with_xdg_runtime_dir(mut self, dir: PathBuf) -> Self {
+        let mut d = (*self.defaults).clone();
+        d.xdg_runtime_dir = Some(dir);
+        self.defaults = Arc::new(d);
         self
     }
 
@@ -323,6 +350,7 @@ impl AgentServer {
                             let sh = self.shutdown.clone();
                             let watch_ports = self.watch_ports;
                             let exclude_port = self.addr.port();
+                            let defaults = Arc::clone(&self.defaults);
                             let _ = thread::Builder::new()
                                 .name("hsl-agent-conn".to_string())
                                 .spawn(move || {
@@ -331,6 +359,7 @@ impl AgentServer {
                                         sh,
                                         watch_ports,
                                         exclude_port,
+                                        defaults,
                                     );
                                 });
                         }
@@ -359,6 +388,7 @@ impl AgentServer {
                         let sh = self.shutdown.clone();
                         let watch_ports = self.watch_ports;
                         let exclude_port = self.addr.port();
+                        let defaults = Arc::clone(&self.defaults);
                         let _ = thread::Builder::new()
                             .name("hsl-agent-vsock".to_string())
                             .spawn(move || {
@@ -367,6 +397,7 @@ impl AgentServer {
                                     sh,
                                     watch_ports,
                                     exclude_port,
+                                    defaults,
                                 );
                             });
                     } else {
@@ -413,6 +444,7 @@ pub fn handle_connection(reader: TcpStream, shutdown: ShutdownHandle) -> io::Res
         shutdown,
         false,
         hsl_proto::DEFAULT_AGENT_PORT,
+        Arc::new(SessionDefaults::default()),
     )
 }
 
@@ -421,6 +453,7 @@ fn handle_connection_with_options(
     shutdown: ShutdownHandle,
     watch_ports: bool,
     exclude_port: u16,
+    defaults: Arc<SessionDefaults>,
 ) -> io::Result<()> {
     let writer_stream = reader.try_clone()?;
     let writer: SharedWriter = Arc::new(Mutex::new(writer_stream));
@@ -508,6 +541,7 @@ fn handle_connection_with_options(
                         pty,
                         Arc::clone(&writer),
                         Arc::clone(&sessions),
+                        &defaults,
                     ) {
                         send_frame(
                             &writer,
@@ -555,12 +589,15 @@ fn dir_is_traversable(p: &Path) -> bool {
     p.is_dir() && std::fs::read_dir(p).is_ok()
 }
 
-fn resolve_cwd(requested: &str) -> PathBuf {
+fn resolve_cwd(requested: &str, default_home: &Path) -> PathBuf {
     if !requested.is_empty() {
         let p = Path::new(requested);
         if dir_is_traversable(p) {
             return p.to_path_buf();
         }
+    }
+    if dir_is_traversable(default_home) {
+        return default_home.to_path_buf();
     }
     if let Some(home) = std::env::var_os("HOME") {
         let p = PathBuf::from(home);
@@ -571,25 +608,96 @@ fn resolve_cwd(requested: &str) -> PathBuf {
     PathBuf::from("/")
 }
 
-fn build_base_command(argv: &[String], env: &[(String, String)], cwd: &str) -> io::Result<Command> {
+#[derive(Clone, Copy)]
+struct PreExecCreds {
+    uid: libc::uid_t,
+    gid: libc::gid_t,
+    gids: [libc::gid_t; 8],
+    ngroups: usize,
+}
+
+impl PreExecCreds {
+    fn from_user(u: &user::GuestUser) -> Option<Self> {
+        // Only drop privileges when the agent itself runs as root.
+        if unsafe { libc::geteuid() } != 0 {
+            return None;
+        }
+        let mut gids = [0 as libc::gid_t; 8];
+        let mut ngroups = 0usize;
+        for &g in &u.supp_gids {
+            if ngroups < gids.len() {
+                gids[ngroups] = g as libc::gid_t;
+                ngroups += 1;
+            }
+        }
+        if ngroups == 0 {
+            gids[0] = u.gid as libc::gid_t;
+            ngroups = 1;
+        }
+        Some(Self {
+            uid: u.uid as libc::uid_t,
+            gid: u.gid as libc::gid_t,
+            gids,
+            ngroups,
+        })
+    }
+
+    /// SAFETY: Must only be called in `pre_exec`; uses only async-signal-safe syscalls.
+    unsafe fn apply(self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            if unsafe { libc::setgroups(self.ngroups as _, self.gids.as_ptr()) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        if unsafe { libc::setgid(self.gid) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { libc::setuid(self.uid) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+fn build_base_command(
+    argv: &[String],
+    env: &[(String, String)],
+    cwd: &str,
+    session_user: Option<&user::GuestUser>,
+    xdg_runtime_dir: Option<&Path>,
+) -> io::Result<Command> {
     let prog = argv
         .first()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty argv"))?;
     let mut cmd = Command::new(prog);
     cmd.args(&argv[1..]);
-    cmd.current_dir(resolve_cwd(cwd));
+
+    let default_home = session_user
+        .map(|u| u.home.as_path())
+        .unwrap_or_else(|| Path::new("/root"));
+    cmd.current_dir(resolve_cwd(cwd, default_home));
+
     if std::env::var_os("PATH").is_none() {
         cmd.env("PATH", DEFAULT_PATH_ENV);
     }
-    if std::env::var_os("HOME").is_none() {
+    if let Some(u) = session_user {
+        cmd.env("HOME", &u.home);
+        cmd.env("USER", &u.name);
+        cmd.env("LOGNAME", &u.name);
+        cmd.env("SHELL", &u.shell);
+    } else if std::env::var_os("HOME").is_none() {
         cmd.env("HOME", "/root");
+        cmd.env("USER", "root");
+        cmd.env("LOGNAME", "root");
     }
     #[cfg(target_os = "linux")]
     {
-        let wl_sock =
-            Path::new(wayland::DEFAULT_XDG_RUNTIME_DIR).join(wayland::DEFAULT_WAYLAND_DISPLAY);
+        let xdg_dir =
+            xdg_runtime_dir.unwrap_or_else(|| Path::new(wayland::DEFAULT_XDG_RUNTIME_DIR));
+        let wl_sock = xdg_dir.join(wayland::DEFAULT_WAYLAND_DISPLAY);
         if wl_sock.exists() {
-            cmd.env("XDG_RUNTIME_DIR", wayland::DEFAULT_XDG_RUNTIME_DIR);
+            cmd.env("XDG_RUNTIME_DIR", xdg_dir);
             cmd.env("WAYLAND_DISPLAY", wayland::DEFAULT_WAYLAND_DISPLAY);
             cmd.env("GDK_BACKEND", "wayland");
             cmd.env("QT_QPA_PLATFORM", "wayland");
@@ -600,12 +708,19 @@ fn build_base_command(argv: &[String], env: &[(String, String)], cwd: &str) -> i
             cmd.env("DISPLAY", ":0");
         }
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = xdg_runtime_dir;
+
     for (k, v) in env {
+        if k == user::HSL_RUN_USER_ENV {
+            continue;
+        }
         cmd.env(k, v);
     }
     Ok(cmd)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_session(
     id: u32,
     argv: Vec<String>,
@@ -614,6 +729,7 @@ fn open_session(
     pty_opt: Option<WinSize>,
     writer: SharedWriter,
     sessions: SessionTable,
+    defaults: &SessionDefaults,
 ) -> io::Result<()> {
     {
         let guard = sessions
@@ -630,12 +746,35 @@ fn open_session(
         }
     }
 
+    let session_user =
+        user::resolve_session_user(Path::new("/"), defaults.default_user.as_ref(), &env)?;
+    let xdg_dir = defaults.xdg_runtime_dir.as_deref();
+
     match pty_opt {
-        None => spawn_piped_session(id, &argv, &env, &cwd, writer, sessions),
+        None => spawn_piped_session(
+            id,
+            &argv,
+            &env,
+            &cwd,
+            session_user.as_ref(),
+            xdg_dir,
+            writer,
+            sessions,
+        ),
         Some(ws) => {
             #[cfg(target_os = "linux")]
             {
-                spawn_pty_session(id, &argv, &env, &cwd, ws, writer, sessions)
+                spawn_pty_session(
+                    id,
+                    &argv,
+                    &env,
+                    &cwd,
+                    ws,
+                    session_user.as_ref(),
+                    xdg_dir,
+                    writer,
+                    sessions,
+                )
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -649,26 +788,34 @@ fn open_session(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_piped_session(
     id: u32,
     argv: &[String],
     env: &[(String, String)],
     cwd: &str,
+    session_user: Option<&user::GuestUser>,
+    xdg_runtime_dir: Option<&Path>,
     writer: SharedWriter,
     sessions: SessionTable,
 ) -> io::Result<()> {
-    let mut cmd = build_base_command(argv, env, cwd)?;
+    let mut cmd = build_base_command(argv, env, cwd, session_user, xdg_runtime_dir)?;
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    let creds = session_user.and_then(PreExecCreds::from_user);
+
     // Place piped commands in their own process group so signals (SIGINT/SIGTERM)
-    // reach subshells and their entire child process tree.
-    // SAFETY: setpgid is async-signal-safe per POSIX.
+    // reach subshells and their entire child process tree, then drop privileges if configured.
+    // SAFETY: setpgid, setgroups, setgid, and setuid are async-signal-safe.
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             if libc::setpgid(0, 0) < 0 {
                 return Err(io::Error::last_os_error());
+            }
+            if let Some(c) = creds {
+                c.apply()?;
             }
             Ok(())
         });
@@ -719,24 +866,35 @@ fn spawn_piped_session(
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 fn spawn_pty_session(
     id: u32,
     argv: &[String],
     env: &[(String, String)],
     cwd: &str,
     ws: WinSize,
+    session_user: Option<&user::GuestUser>,
+    xdg_runtime_dir: Option<&Path>,
     writer: SharedWriter,
     sessions: SessionTable,
 ) -> io::Result<()> {
     let (master, slave) = pty::open_pty(ws)?;
     let slave_raw = slave.as_raw_fd();
 
-    let mut cmd = build_base_command(argv, env, cwd)?;
+    let creds = session_user.and_then(PreExecCreds::from_user);
+    if let Some(c) = creds {
+        unsafe {
+            let _ = libc::fchown(slave_raw, c.uid, c.gid);
+            let _ = libc::fchmod(slave_raw, 0o620);
+        }
+    }
+
+    let mut cmd = build_base_command(argv, env, cwd, session_user, xdg_runtime_dir)?;
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
-    // SAFETY: pre_exec only calls async-signal-safe POSIX syscalls (setsid, ioctl, dup2, close).
+    // SAFETY: pre_exec only calls async-signal-safe POSIX/Linux syscalls.
     unsafe {
         cmd.pre_exec(move || {
             if libc::setsid() < 0 {
@@ -752,6 +910,9 @@ fn spawn_pty_session(
             }
             if slave_raw > 2 {
                 libc::close(slave_raw);
+            }
+            if let Some(c) = creds {
+                c.apply()?;
             }
             Ok(())
         });

@@ -102,6 +102,15 @@ UNAME_OUT=$(./hsl uname -a </dev/null)
 echo "FRESH_UNAME: $UNAME_OUT"
 echo "$UNAME_OUT" | grep -q "Linux" && echo "TEST_FRESH_BOOT_OK"
 
+USER_ID_OUT=$(./hsl /bin/sh -c 'id -u; id -g; echo "$USER:$HOME"' </dev/null)
+echo "DEFAULT_USER_ID: $USER_ID_OUT"
+echo "$USER_ID_OUT" | grep -q "user:/home/user" && echo "TEST_NONROOT_USER_OK"
+./hsl /bin/sh -c 'echo "hello-from-nonroot" > /mnt/boot/home/nonroot_9p_check.txt && rm -f /mnt/boot/home/nonroot_9p_check.txt' </dev/null && echo "TEST_NONROOT_9P_WRITE_OK"
+
+ROOT_UID=$(./hsl -u root id -u </dev/null)
+echo "ROOT_OVERRIDE_UID=$ROOT_UID"
+[ "$ROOT_UID" = "0" ] && echo "TEST_ROOT_OVERRIDE_OK"
+
 DF_KB=$(./hsl /bin/sh -c "df -k / | awk 'NR==2 {print \$2}'" </dev/null)
 HOST_INIT=$(stat -c %s ./fresh64g.qcow2)
 echo "FRESH_GUEST_DF_KB=$DF_KB FRESH_HOST_BYTES=$HOST_INIT"
@@ -109,12 +118,12 @@ echo "FRESH_GUEST_DF_KB=$DF_KB FRESH_HOST_BYTES=$HOST_INIT"
 [ "$DF_KB" -gt 60000000 ] && [ "$HOST_INIT" -lt 50331648 ] && echo "TEST_FRESH_THIN_64G_OK"
 
 echo "=== TEST 2: Write 12 MiB non-zero data then fstrim / and verify BFS file shrinks ==="
-./hsl /bin/sh -c "dd if=/dev/urandom of=/big.bin bs=1M count=12 status=none && sync" </dev/null
+./hsl -u root /bin/sh -c "dd if=/dev/urandom of=/big.bin bs=1M count=12 status=none && sync" </dev/null
 HOST_AFTER_WRITE=$(stat -c %s ./fresh64g.qcow2)
 echo "FRESH_HOST_AFTER_WRITE=$HOST_AFTER_WRITE"
 [ "$HOST_AFTER_WRITE" -gt $((HOST_INIT + 8000000)) ] && echo "TEST_THIN_GREW_OK"
 
-./hsl /bin/sh -c "rm -f /big.bin && sync && fstrim -v /" </dev/null
+./hsl -u root /bin/sh -c "rm -f /big.bin && sync && fstrim -v /" </dev/null
 # Sync & shut down cleanly so all buffers flush before checking final BFS size
 ./hsl --shutdown </dev/null
 kill "$HSLD_PID" 2>/dev/null || true
@@ -204,7 +213,7 @@ def build_mini_rootfs_dir(root: Path, include_agent_and_resize: bool) -> None:
     for app in [
         "sh", "ash", "mount", "umount", "ip", "df", "dd", "rm", "sync", "fstrim",
         "uname", "ls", "cat", "mkdir", "chmod", "awk", "grep", "echo", "printf",
-        "stat", "sleep", "poweroff", "env", "true", "false",
+        "stat", "sleep", "poweroff", "env", "true", "false", "id",
     ]:
         link = root / "bin" / app
         if not link.exists():
@@ -342,6 +351,9 @@ def main() -> None:
 
         required = [
             "TEST_FRESH_BOOT_OK",
+            "TEST_NONROOT_USER_OK",
+            "TEST_NONROOT_9P_WRITE_OK",
+            "TEST_ROOT_OVERRIDE_OK",
             "TEST_FRESH_THIN_64G_OK",
             "TEST_THIN_GREW_OK",
             "TEST_FSTRIM_SHRANK_BFS_OK",

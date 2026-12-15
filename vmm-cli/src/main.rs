@@ -18,10 +18,7 @@ struct Args {
     kernel: PathBuf,
 
     /// Kernel command line parameters
-    #[arg(
-        long,
-        default_value = "console=ttyS0 reboot=k panic=1 pci=conf1"
-    )]
+    #[arg(long, default_value = "console=ttyS0 reboot=k panic=1 pci=conf1")]
     cmdline: String,
 
     /// RAM size in MiB
@@ -39,6 +36,10 @@ struct Args {
     /// Share a host directory read-write via VirtIO-9P (`PATH` using tag "host", or `TAG:PATH`)
     #[arg(long)]
     share: Option<String>,
+
+    /// Remap host uid=0/gid=0 on the VirtIO-9P share to `UID:GID` inside the Linux guest
+    #[arg(long)]
+    share_uid_gid: Option<String>,
 
     /// Share a host directory read-write via Modern VirtIO-FS (`PATH` using tag "hostfs", or `TAG:PATH`)
     #[arg(long)]
@@ -184,6 +185,14 @@ fn main() -> anyhow::Result<()> {
             path.display()
         );
         guest = guest.with_shared_dir(tag, path);
+    }
+    if let Some(idmap) = args.share_uid_gid {
+        let (u_str, g_str) = idmap
+            .split_once(':')
+            .ok_or_else(|| anyhow::anyhow!("--share-uid-gid must be UID:GID, got '{idmap}'"))?;
+        let uid: u32 = u_str.parse()?;
+        let gid: u32 = g_str.parse()?;
+        guest = guest.with_shared_dir_idmap(uid, gid);
     }
     if let Some(fs_spec) = args.virtiofs {
         let (tag, path) = if let Some((t, p)) = fs_spec.split_once(':')

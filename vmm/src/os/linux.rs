@@ -118,6 +118,7 @@ pub struct Linux64Guest {
     pub disk_path: Option<PathBuf>,
     pub initrd_path: Option<PathBuf>,
     pub shared_dir: Option<(String, PathBuf)>,
+    pub shared_dir_idmap: Option<(u32, u32)>,
     pub virtiofs_dir: Option<(String, PathBuf)>,
     pub net_config: Option<NetConfig>,
     pub cloud_init: Option<CloudInitSeed>,
@@ -143,6 +144,7 @@ impl Linux64Guest {
             disk_path,
             initrd_path,
             shared_dir: None,
+            shared_dir_idmap: None,
             virtiofs_dir: None,
             net_config: None,
             cloud_init: None,
@@ -161,6 +163,12 @@ impl Linux64Guest {
     #[must_use]
     pub fn with_shared_dir(mut self, tag: String, path: PathBuf) -> Self {
         self.shared_dir = Some((tag, path));
+        self
+    }
+
+    #[must_use]
+    pub fn with_shared_dir_idmap(mut self, uid: u32, gid: u32) -> Self {
+        self.shared_dir_idmap = Some((uid, gid));
         self
     }
 
@@ -496,7 +504,10 @@ impl Linux64Guest {
         gdb_listener: Option<std::net::TcpListener>,
         wait_for_gdb: bool,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(!vcpus.is_empty(), "Linux64Guest::run requires at least 1 vCPU");
+        anyhow::ensure!(
+            !vcpus.is_empty(),
+            "Linux64Guest::run requires at least 1 vCPU"
+        );
         let num_cpus = u8::try_from(vcpus.len())
             .map_err(|_| anyhow!("vCPU count exceeds u8"))?
             .clamp(1, MAX_VCPUS);
@@ -782,6 +793,9 @@ impl Linux64Guest {
                     host_dir.display()
                 );
                 let mut p9_dev = Virtio9pDevice::<B>::new(tag, host_dir.clone())?;
+                if let Some((uid, gid)) = self.shared_dir_idmap {
+                    p9_dev.set_remap_root_id(uid, gid);
+                }
                 p9_dev.set_memory(guest_mem.clone());
                 p9_dev.set_injector(bsp_injector.clone(), pic.clone(), VIRTIO_P9_IRQ);
                 p9_dev.set_level_trigger(true);
@@ -952,13 +966,14 @@ impl Linux64Guest {
                     }
                 });
 
-                let virtio_pci_balloon = Arc::new(Mutex::new(VirtioPciModernDevice::new_with_msix(
-                    balloon_dev,
-                    VIRTIO_BALLOON_IRQ,
-                    VIRTIO_BALLOON_MMIO_BAR0,
-                    ack_handler,
-                    Some(balloon_msix),
-                )));
+                let virtio_pci_balloon =
+                    Arc::new(Mutex::new(VirtioPciModernDevice::new_with_msix(
+                        balloon_dev,
+                        VIRTIO_BALLOON_IRQ,
+                        VIRTIO_BALLOON_MMIO_BAR0,
+                        ack_handler,
+                        Some(balloon_msix),
+                    )));
 
                 pci_host
                     .lock()
@@ -1385,7 +1400,7 @@ impl Linux64Guest {
                 runner = runner.on_stats(cb);
             }
 
-        macro_rules! handle_gdb {
+            macro_rules! handle_gdb {
             ($stream:expr) => {{
                 info!("Starting GDB Session...");
                 let stream_gdb = $stream
@@ -1505,58 +1520,58 @@ impl Linux64Guest {
             }};
         }
 
-        if let Some(listener) = &gdb_listener {
-            if wait_for_gdb {
-                info!("Waiting for GDB connection (Blocking)...");
-                match listener.accept() {
-                    Ok((stream, addr)) => {
-                        info!("GDB Connected from {addr}");
-                        handle_gdb!(stream);
-                    }
-                    Err(e) => error!("Failed to accept GDB connection: {e}"),
-                }
-            }
-            listener
-                .set_nonblocking(true)
-                .context("Failed to set nonblocking GDB listener")?;
-        }
-
-        loop {
-            if shutdown_flag.load(Ordering::SeqCst) {
-                break;
-            }
-
-            // Poll for GDB connection
             if let Some(listener) = &gdb_listener {
-                match listener.accept() {
-                    Ok((stream, addr)) => {
-                        info!("GDB Connected (Async) from {addr}");
-                        handle_gdb!(stream);
+                if wait_for_gdb {
+                    info!("Waiting for GDB connection (Blocking)...");
+                    match listener.accept() {
+                        Ok((stream, addr)) => {
+                            info!("GDB Connected from {addr}");
+                            handle_gdb!(stream);
+                        }
+                        Err(e) => error!("Failed to accept GDB connection: {e}"),
                     }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                    Err(e) => debug!("GDB Accept Error: {e}"),
                 }
+                listener
+                    .set_nonblocking(true)
+                    .context("Failed to set nonblocking GDB listener")?;
             }
 
-            let exit = runner.run()?;
-            if log::log_enabled!(log::Level::Debug) && !matches!(exit, VmExit::Interrupted) {
-                let rip = runner.vcpu.get_rip().unwrap_or(0);
-                log::debug!("VCPU Exit: {exit:?} at RIP {rip:#x}");
-            }
-
-            match exit {
-                VmExit::Shutdown => break,
-                VmExit::Unknown(0) => {}
-                VmExit::Unknown(reason) => {
-                    log::debug!("Unknown Exit {reason:#x}");
+            loop {
+                if shutdown_flag.load(Ordering::SeqCst) {
+                    break;
                 }
-                _ => {}
+
+                // Poll for GDB connection
+                if let Some(listener) = &gdb_listener {
+                    match listener.accept() {
+                        Ok((stream, addr)) => {
+                            info!("GDB Connected (Async) from {addr}");
+                            handle_gdb!(stream);
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Err(e) => debug!("GDB Accept Error: {e}"),
+                    }
+                }
+
+                let exit = runner.run()?;
+                if log::log_enabled!(log::Level::Debug) && !matches!(exit, VmExit::Interrupted) {
+                    let rip = runner.vcpu.get_rip().unwrap_or(0);
+                    log::debug!("VCPU Exit: {exit:?} at RIP {rip:#x}");
+                }
+
+                match exit {
+                    VmExit::Shutdown => break,
+                    VmExit::Unknown(0) => {}
+                    VmExit::Unknown(reason) => {
+                        log::debug!("Unknown Exit {reason:#x}");
+                    }
+                    _ => {}
+                }
             }
-        }
-        // Signal all APs to exit before `thread::scope` joins them.
-        shutdown_flag.store(true, Ordering::SeqCst);
-        smp.wake_all_for_shutdown();
-        Ok(())
+            // Signal all APs to exit before `thread::scope` joins them.
+            shutdown_flag.store(true, Ordering::SeqCst);
+            smp.wake_all_for_shutdown();
+            Ok(())
         });
 
         bsp_result
@@ -1605,9 +1620,8 @@ fn configure_vcpu_cpuid<B: HypervisorBackend>(
                 entry.edx |= 1 << 28; // HTT (required so Linux reads EBX[23:16])
             }
             entry.ecx |= 1 << 31; // Hypervisor Present
-            entry.ebx = (entry.ebx & 0x0000_FFFF)
-                | (u32::from(num_cpus) << 16)
-                | ((vcpu_id & 0xFF) << 24);
+            entry.ebx =
+                (entry.ebx & 0x0000_FFFF) | (u32::from(num_cpus) << 16) | ((vcpu_id & 0xFF) << 24);
         }
         0x4 => {
             entry.eax = (entry.eax & !0xFC00_0000) | (max_cores_minus_one << 26);
@@ -2076,18 +2090,46 @@ fn handle_msr_exit<B: HypervisorBackend>(
                         .map_err(|_| anyhow!("Poisoned LAPIC lock"))?;
                     lapic.write_reg(lapic::APIC_ICR_HIGH, high);
                 }
-                dispatch_lapic_mmio(vcpu_id, lapic::APIC_ICR_LOW, true, low, lapic_msr_handle, smp)?;
+                dispatch_lapic_mmio(
+                    vcpu_id,
+                    lapic::APIC_ICR_LOW,
+                    true,
+                    low,
+                    lapic_msr_handle,
+                    smp,
+                )?;
             } else {
                 dispatch_lapic_mmio(vcpu_id, offset, true, val as u32, lapic_msr_handle, smp)?;
             }
             return Ok(VmAction::SetRip(npc));
         }
         let val64 = if offset == lapic::APIC_ICR_LOW {
-            let low = dispatch_lapic_mmio(vcpu_id, lapic::APIC_ICR_LOW, false, 0, lapic_msr_handle, smp)?;
-            let high = dispatch_lapic_mmio(vcpu_id, lapic::APIC_ICR_HIGH, false, 0, lapic_msr_handle, smp)?;
+            let low = dispatch_lapic_mmio(
+                vcpu_id,
+                lapic::APIC_ICR_LOW,
+                false,
+                0,
+                lapic_msr_handle,
+                smp,
+            )?;
+            let high = dispatch_lapic_mmio(
+                vcpu_id,
+                lapic::APIC_ICR_HIGH,
+                false,
+                0,
+                lapic_msr_handle,
+                smp,
+            )?;
             (u64::from(high) << 32) | u64::from(low)
         } else {
-            u64::from(dispatch_lapic_mmio(vcpu_id, offset, false, 0, lapic_msr_handle, smp)?)
+            u64::from(dispatch_lapic_mmio(
+                vcpu_id,
+                offset,
+                false,
+                0,
+                lapic_msr_handle,
+                smp,
+            )?)
         };
         return Ok(VmAction::WriteRdmsr {
             val: val64,
@@ -2119,8 +2161,7 @@ fn handle_msr_exit<B: HypervisorBackend>(
                     .get_state(sys::NVMM_X64_STATE_MSRS)
                     .map_err(|e| anyhow!("Failed to read guest TSC for PVClock: {e}"))?
                     .msrs[sys::NVMM_X64_MSR_TSC];
-                if let Err(e) =
-                    handle_pvclock_msr_with_freq(val, guest_tsc, host_tsc_hz, guest_mem)
+                if let Err(e) = handle_pvclock_msr_with_freq(val, guest_tsc, host_tsc_hz, guest_mem)
                 {
                     error!("Failed to handle PVClock MSR: {e}");
                 }
@@ -2466,11 +2507,7 @@ fn handle_pvclock_wall_clock_msr(val: u64, guest_mem: &GuestMemoryMmap) -> anyho
 
 /// Helper for PVClock MSR handling to support unit testing.
 #[allow(dead_code)]
-fn handle_pvclock_msr(
-    val: u64,
-    guest_tsc: u64,
-    guest_mem: &GuestMemoryMmap,
-) -> anyhow::Result<()> {
+fn handle_pvclock_msr(val: u64, guest_tsc: u64, guest_mem: &GuestMemoryMmap) -> anyhow::Result<()> {
     handle_pvclock_msr_with_freq(val, guest_tsc, PVCLOCK_TSC_FREQ_HZ, guest_mem)
 }
 
@@ -2621,8 +2658,7 @@ mod tests {
         let val = gpa | 1; // Enable + Address 0x100
 
         // Call the helper with a simulated guest TSC (1 second after VM boot)
-        super::handle_pvclock_msr(val, super::PVCLOCK_TSC_FREQ_HZ, &mem)
-            .expect("MSR usage failed");
+        super::handle_pvclock_msr(val, super::PVCLOCK_TSC_FREQ_HZ, &mem).expect("MSR usage failed");
 
         // Verify write
         let pvclock: super::PvClockVcpuTimeInfo = mem.read_obj(GuestAddress(gpa)).unwrap();

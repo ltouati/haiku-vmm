@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
-use hsl::launcher::{VmmCliConfig, VmmCliLauncher};
+use hsl::launcher::{VmmCliConfig, VmmCliLauncher, detect_host_guest_user};
 use hsl::provision::{DEFAULT_CACHE_DIR, DEFAULT_DISK_SIZE_GB, Distro, ProvisionConfig};
 use hsl::shortcuts::{DEFAULT_DAEMON_AUTOSTART_SCRIPT, write_daemon_autostart_script};
 use hsl::{DEFAULT_SOCKET_PATH, DaemonConfig, HslDaemon};
@@ -138,6 +138,10 @@ struct Args {
     /// Cache directory for downloaded Linux rootfs tarballs
     #[arg(long, default_value = DEFAULT_CACHE_DIR)]
     cache_dir: PathBuf,
+
+    /// Default Linux username for `hsl` sessions (defaults to host `$USER`; pass `root` to stay root)
+    #[arg(long)]
+    user: Option<String>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -249,6 +253,10 @@ fn main() -> anyhow::Result<()> {
             saved_args.push("--import-raw".into());
             saved_args.push(ir.to_string_lossy().into_owned());
         }
+        if let Some(u) = args.user.as_ref() {
+            saved_args.push("--user".into());
+            saved_args.push(u.clone());
+        }
         if let Ok(self_exe) = std::env::current_exe().and_then(std::fs::canonicalize) {
             let _ = write_daemon_autostart_script(
                 std::path::Path::new(DEFAULT_DAEMON_AUTOSTART_SCRIPT),
@@ -283,6 +291,7 @@ fn main() -> anyhow::Result<()> {
         cache_dir: cache_dir_abs,
         log_file: args.vmm_log.clone(),
     };
+    let guest_user = detect_host_guest_user(args.user.as_deref());
     let launcher = Arc::new(VmmCliLauncher::new(VmmCliConfig {
         vmm_cli: vmm_cli_abs,
         kernel: kernel_abs,
@@ -302,6 +311,7 @@ fn main() -> anyhow::Result<()> {
         gui_port: args.gui_port,
         log_file: args.vmm_log,
         provision: Some(provision_cfg),
+        guest_user,
     }));
 
     let idle_timeout = if args.idle_timeout == 0 {
