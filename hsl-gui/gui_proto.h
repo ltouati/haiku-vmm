@@ -15,6 +15,7 @@ constexpr uint32_t kGuiProtocolVersion = 1;
 constexpr uint16_t kDefaultGuiPort = 20000;
 constexpr uint32_t kMaxGuiDim = 8192;
 constexpr size_t kMaxGuiStringLen = 4096;
+constexpr size_t kMaxGuiKeymapLen = 256u * 1024u;
 constexpr size_t kMaxGuiFrameLen = 32u * 1024u * 1024u + 64u;
 
 constexpr uint8_t kTagHello = 0x01;
@@ -34,6 +35,7 @@ constexpr uint8_t kTagPointerButton = 0x87;
 constexpr uint8_t kTagPointerWheel = 0x88;
 constexpr uint8_t kTagKeyEvent = 0x89;
 constexpr uint8_t kTagClipboardUpdate = 0x8A;
+constexpr uint8_t kTagKeymap = 0x8B;
 
 constexpr uint32_t kBtnLeft = 0x110;
 constexpr uint32_t kBtnRight = 0x111;
@@ -229,6 +231,8 @@ inline bool EncodeHostPayload(const HostMsg& msg, std::vector<uint8_t>& out) {
             return true;
         case kTagClipboardUpdate:
             return PushString(out, msg.text, kMaxGuiStringLen * 16u);
+        case kTagKeymap:
+            return PushString(out, msg.text, kMaxGuiKeymapLen);
         default:
             return false;
     }

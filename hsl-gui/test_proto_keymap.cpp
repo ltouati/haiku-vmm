@@ -19,12 +19,94 @@ int main() {
     assert(HaikuKeycodeToEvdev(0x61) == 105);  // LEFT
     assert(HaikuKeycodeToEvdev(0x62) == 108);  // DOWN
     assert(HaikuKeycodeToEvdev(0x63) == 106);  // RIGHT
+    assert(HaikuKeycodeToEvdev(0x69) == 86);   // ISO 102nd (< / >)
+    assert(HaikuKeycodeToEvdev(0x6a) == 117);  // KP_EQUAL
     assert(HaikuKeycodeToEvdev(0x999) == 0);
 
-    XkbMods mods = HaikuModsToXkb(kHaikuShiftKey | kHaikuControlKey | kHaikuCapsLock);
-    assert(mods.depressed == (kXkbModShift | kXkbModCtrl));
-    assert(mods.locked == kXkbModLock);
+    XkbMods mods = HaikuModsToXkb(
+        kHaikuShiftKey | kHaikuControlKey | kHaikuOptionKey | kHaikuCapsLock | kHaikuNumLock);
+    assert(mods.depressed == (kXkbModShift | kXkbModCtrl | kXkbModMod5));
+    assert(mods.locked == (kXkbModLock | kXkbModMod2));
     assert(mods.latched == 0);
+
+    // 1b. Dynamic Haiku key_map -> XKB keymap synthesis (French MacBook AZERTY subset)
+    std::string char_buf(1, '\0');
+    auto add_entry = [&](const char* utf8) -> int32_t {
+        int32_t off = static_cast<int32_t>(char_buf.size());
+        size_t len = std::strlen(utf8);
+        char_buf.push_back(static_cast<char>(len));
+        char_buf.append(utf8, len);
+        return off;
+    };
+    std::array<int32_t, 128> normal_m{}, shift_m{}, opt_m{}, opt_shift_m{};
+    std::array<int32_t, 128> caps_m{}, caps_shift_m{}, opt_caps_m{}, opt_caps_shift_m{};
+
+    // Key 0x27 (evdev 16): a / A (AZERTY)
+    normal_m[0x27] = add_entry("a");
+    shift_m[0x27] = caps_m[0x27] = caps_shift_m[0x27] = add_entry("A");
+    // Key 0x13 (evdev 3): é / 2 / ë / É on CapsLock
+    normal_m[0x13] = add_entry("\xc3\xa9");
+    shift_m[0x13] = caps_shift_m[0x13] = add_entry("2");
+    caps_m[0x13] = add_entry("\xc3\x89");
+    opt_m[0x13] = add_entry("\xc3\xab");
+    // Key 0x16 (evdev 6): ( / 5 / { / [
+    normal_m[0x16] = caps_m[0x16] = add_entry("(");
+    shift_m[0x16] = caps_shift_m[0x16] = add_entry("5");
+    opt_m[0x16] = opt_caps_m[0x16] = add_entry("{");
+    opt_shift_m[0x16] = opt_caps_shift_m[0x16] = add_entry("[");
+    // Key 0x31 (evdev 26): dead ^ / dead ¨
+    int32_t off_circ = add_entry("^");
+    int32_t off_dier = add_entry("\xc2\xa8");
+    normal_m[0x31] = caps_m[0x31] = off_circ;
+    shift_m[0x31] = caps_shift_m[0x31] = off_dier;
+    // Key 0x32 (evdev 27): $ / * / €
+    normal_m[0x32] = caps_m[0x32] = add_entry("$");
+    shift_m[0x32] = caps_shift_m[0x32] = add_entry("*");
+    opt_m[0x32] = opt_caps_m[0x32] = add_entry("\xe2\x82\xac");
+    // Key 0x69 (evdev 86): < / >
+    normal_m[0x69] = caps_m[0x69] = add_entry("<");
+    shift_m[0x69] = caps_shift_m[0x69] = add_entry(">");
+
+    HaikuKeyMapView km;
+    km.left_command_key = 0x66;
+    km.right_command_key = 0x67;
+    km.left_option_key = 0x5d;
+    km.right_option_key = 0x5f;
+    km.normal_map = normal_m.data();
+    km.shift_map = shift_m.data();
+    km.option_map = opt_m.data();
+    km.option_shift_map = opt_shift_m.data();
+    km.caps_map = caps_m.data();
+    km.caps_shift_map = caps_shift_m.data();
+    km.option_caps_map = opt_caps_m.data();
+    km.option_caps_shift_map = opt_caps_shift_m.data();
+    km.circumflex_dead_trigger = off_circ;
+    km.circumflex_tables = kHaikuNormalTable | kHaikuCapsTable;
+    km.dieresis_dead_trigger = off_dier;
+    km.dieresis_tables = kHaikuShiftTable | kHaikuCapsShiftTable;
+    km.chars = char_buf.data();
+    km.chars_size = char_buf.size();
+
+    std::string xkb = BuildXkbKeymapFromHaiku(km);
+    assert(xkb.find("<K016> = 24;") != std::string::npos);
+    assert(xkb.find("<K086> = 94;") != std::string::npos);
+    assert(xkb.find("key <K016> { type=\"EIGHT_LEVEL_HAIKU\", [ a, A,") != std::string::npos);
+    assert(xkb.find("key <K003> { type=\"EIGHT_LEVEL_HAIKU\", [ U00E9, 2, U00EB, 2, U00C9,") != std::string::npos);
+    assert(xkb.find("key <K006> { type=\"EIGHT_LEVEL_HAIKU\", [ parenleft, 5, braceleft, bracketleft,") != std::string::npos);
+    assert(xkb.find("key <K026> { type=\"EIGHT_LEVEL_HAIKU\", [ dead_circumflex, dead_diaeresis,") != std::string::npos);
+    assert(xkb.find("key <K027> { type=\"EIGHT_LEVEL_HAIKU\", [ dollar, asterisk, U20AC,") != std::string::npos);
+    assert(xkb.find("key <K086> { type=\"EIGHT_LEVEL_HAIKU\", [ less, greater,") != std::string::npos);
+    assert(xkb.find("modifier_map Mod5 { <K056>, <K100> };") != std::string::npos);
+    assert(xkb.find("modifier_map Mod1 { <K125>, <K126> };") != std::string::npos);
+
+    // Verify kTagKeymap wire framing
+    HostMsg km_msg;
+    km_msg.tag = kTagKeymap;
+    km_msg.text = xkb;
+    std::vector<uint8_t> km_wire;
+    assert(EncodeHostPayload(km_msg, km_wire));
+    assert(km_wire.size() == 1u + 4u + xkb.size());
+    assert(km_wire[0] == kTagKeymap);
 
     // 2. Guest WindowFrame decode + strict bounds validation
     std::vector<uint8_t> good;

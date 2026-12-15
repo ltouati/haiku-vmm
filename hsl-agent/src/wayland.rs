@@ -13,7 +13,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -352,8 +352,10 @@ struct SharedHostBridge {
     tx_data_cv: Condvar,
     tx_space_cv: Condvar,
     screen_size: Mutex<(u32, u32)>,
+    keymap: Mutex<String>,
     next_window_id: AtomicU32,
     window_routes: Mutex<HashMap<u32, Arc<ClientEventQueue>>>,
+    client_queues: Mutex<Vec<Weak<ClientEventQueue>>>,
     stop: Arc<AtomicBool>,
 }
 
@@ -370,10 +372,26 @@ impl SharedHostBridge {
             tx_data_cv: Condvar::new(),
             tx_space_cv: Condvar::new(),
             screen_size: Mutex::new((1920, 1080)),
+            keymap: Mutex::new(MINIMAL_XKB_KEYMAP.to_owned()),
             next_window_id: AtomicU32::new(1),
             window_routes: Mutex::new(HashMap::new()),
+            client_queues: Mutex::new(Vec::new()),
             stop,
         })
+    }
+
+    fn register_client(&self, queue: &Arc<ClientEventQueue>) {
+        if let Ok(mut clients) = self.client_queues.lock() {
+            clients.retain(|w| w.strong_count() > 0);
+            clients.push(Arc::downgrade(queue));
+        }
+    }
+
+    fn current_keymap(&self) -> String {
+        self.keymap
+            .lock()
+            .map(|k| k.clone())
+            .unwrap_or_else(|_| MINIMAL_XKB_KEYMAP.to_owned())
     }
 
     fn notify_stop(&self) {
@@ -509,6 +527,26 @@ impl SharedHostBridge {
     fn host_reader_loop(&self, mut reader: HostStream) {
         while !self.stop.load(Ordering::SeqCst) {
             match read_gui_host_msg(&mut reader) {
+                Ok(GuiHostMsg::Keymap { xkb_keymap }) => {
+                    if !xkb_keymap.is_empty() {
+                        if let Ok(mut km) = self.keymap.lock() {
+                            *km = xkb_keymap.clone();
+                        }
+                        let targets: Vec<Arc<ClientEventQueue>> = self
+                            .client_queues
+                            .lock()
+                            .map(|mut list| {
+                                list.retain(|w| w.strong_count() > 0);
+                                list.iter().filter_map(Weak::upgrade).collect()
+                            })
+                            .unwrap_or_default();
+                        for q in targets {
+                            q.push(GuiHostMsg::Keymap {
+                                xkb_keymap: xkb_keymap.clone(),
+                            });
+                        }
+                    }
+                }
                 Ok(msg) => {
                     let target_id = match &msg {
                         GuiHostMsg::WindowConfigure { window_id, .. }
@@ -519,7 +557,9 @@ impl SharedHostBridge {
                         | GuiHostMsg::PointerButton { window_id, .. }
                         | GuiHostMsg::PointerWheel { window_id, .. }
                         | GuiHostMsg::KeyEvent { window_id, .. } => Some(*window_id),
-                        GuiHostMsg::HelloAck { .. } | GuiHostMsg::ClipboardUpdate { .. } => None,
+                        GuiHostMsg::HelloAck { .. }
+                        | GuiHostMsg::ClipboardUpdate { .. }
+                        | GuiHostMsg::Keymap { .. } => None,
                     };
                     if let Some(wid) = target_id {
                         let sink = self
@@ -1028,8 +1068,8 @@ fn recv_with_fds(
     Ok(n)
 }
 
-fn create_keymap_memfd() -> io::Result<(OwnedFd, u32)> {
-    let bytes = MINIMAL_XKB_KEYMAP.as_bytes();
+fn create_keymap_memfd(keymap_text: &str) -> io::Result<(OwnedFd, u32)> {
+    let bytes = keymap_text.as_bytes();
     let total_len = bytes.len() + 1; // NUL-terminated per Wayland XKB spec
     let mut raw_fd = unsafe {
         libc::syscall(
@@ -1102,10 +1142,12 @@ impl WaylandClient {
     fn new(stream: UnixStream, bridge: Arc<SharedHostBridge>) -> io::Result<Self> {
         let mut objects = HashMap::new();
         objects.insert(1, ObjKind::Display);
+        let host_events = Arc::new(ClientEventQueue::new()?);
+        bridge.register_client(&host_events);
         Ok(Self {
             stream,
             bridge,
-            host_events: Arc::new(ClientEventQueue::new()?),
+            host_events,
             start_time: Instant::now(),
             serial: 1,
             objects,
@@ -1782,11 +1824,13 @@ impl WaylandClient {
                 self.pointers.push(ptr_id);
             }
             (ObjKind::Seat, 1) => {
-                // get_keyboard
+                // get_keyboard: eagerly connect to host GUI so its active keymap syncs promptly.
                 let kb_id = r.u32()?;
                 self.insert_obj(kb_id, ObjKind::Keyboard)?;
                 self.keyboards.push(kb_id);
-                if let Ok((keymap_fd, keymap_size)) = create_keymap_memfd() {
+                let _ = self.bridge.ensure_connected();
+                let keymap_text = self.bridge.current_keymap();
+                if let Ok((keymap_fd, keymap_size)) = create_keymap_memfd(&keymap_text) {
                     let mut km = WlMsgWriter::new(kb_id, 0);
                     km.u32(WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1).u32(keymap_size);
                     self.send_wl_with_fd(km.finish(), keymap_fd.as_raw_fd())?;
@@ -2718,6 +2762,17 @@ impl WaylandClient {
                     let mut k = WlMsgWriter::new(kb, 3);
                     k.u32(s_key).u32(ts).u32(keycode).u32(u32::from(pressed));
                     self.send_wl(k.finish())?;
+                }
+            }
+            GuiHostMsg::Keymap { xkb_keymap } => {
+                if !self.keyboards.is_empty()
+                    && let Ok((keymap_fd, keymap_size)) = create_keymap_memfd(&xkb_keymap)
+                {
+                    for &kb in &self.keyboards.clone() {
+                        let mut km = WlMsgWriter::new(kb, 0);
+                        km.u32(WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1).u32(keymap_size);
+                        self.send_wl_with_fd(km.finish(), keymap_fd.as_raw_fd())?;
+                    }
                 }
             }
             GuiHostMsg::HelloAck { .. } | GuiHostMsg::ClipboardUpdate { .. } => {}
@@ -4018,5 +4073,95 @@ mod tests {
             }
             other => panic!("expected second frame, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_wayland_bridge_propagates_live_host_keymap() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "hsl-wl-keymap-test-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let host_sock = tmp_dir.join("host-gui.sock");
+        let wl_sock = tmp_dir.join("wayland-0");
+
+        let custom_km = "xkb_keymap { xkb_keycodes \"renku-fr\" { <K016> = 24; }; };";
+        let custom_km_host = custom_km.to_owned();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+
+        let host_listener = UnixListener::bind(&host_sock).unwrap();
+        let bridge =
+            WaylandBridge::start(wl_sock.clone(), GuiHostEndpoint::Unix(host_sock.clone()))
+                .expect("start WaylandBridge");
+
+        let host_thread = thread::spawn(move || {
+            let (mut conn, _) = host_listener.accept().unwrap();
+            let _ = read_gui_guest_msg(&mut conn).unwrap();
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::HelloAck {
+                    version: GUI_PROTOCOL_VERSION,
+                    ok: true,
+                    screen_width: 1920,
+                    screen_height: 1080,
+                },
+            )
+            .unwrap();
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::Keymap {
+                    xkb_keymap: custom_km_host,
+                },
+            )
+            .unwrap();
+            let _ = done_rx.recv();
+        });
+
+        let client = UnixStream::connect(&wl_sock).unwrap();
+        let cfd = client.as_raw_fd();
+
+        // Get registry and bind wl_seat (global 4 -> id 13), then get_keyboard(15).
+        let mut gr = WlMsgWriter::new(1, 1);
+        gr.u32(2);
+        send_with_opt_fd(cfd, &gr.finish(), None).unwrap();
+        let mut bs = WlMsgWriter::new(2, 0);
+        bs.u32(GLOBAL_SEAT).string("wl_seat").u32(5).u32(13);
+        send_with_opt_fd(cfd, &bs.finish(), None).unwrap();
+        let mut gk = WlMsgWriter::new(13, 1);
+        gk.u32(15);
+        send_with_opt_fd(cfd, &gk.finish(), None).unwrap();
+
+        let mut saw_custom_keymap = false;
+        for _ in 0..32 {
+            let (oid, op, payload, fds) = wl_recv_one(cfd);
+            if oid == 15 && op == 0 {
+                let mut r = WlArgReader::new(&payload);
+                let fmt = r.u32().unwrap();
+                let sz = r.u32().unwrap() as usize;
+                assert_eq!(fmt, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1);
+                let fd = fds.into_iter().next().expect("keymap fd");
+                let mut buf = vec![0u8; sz];
+                unsafe {
+                    libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_SET);
+                    let n = libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), sz);
+                    assert_eq!(n as usize, sz);
+                }
+                if buf.strip_suffix(&[0]) == Some(custom_km.as_bytes()) {
+                    saw_custom_keymap = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_custom_keymap,
+            "expected live host XKB keymap on wl_keyboard"
+        );
+
+        let _ = done_tx.send(());
+        drop(client);
+        host_thread.join().unwrap();
+        drop(bridge);
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

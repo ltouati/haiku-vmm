@@ -51,6 +51,55 @@ constexpr uint32_t kMsgFrameWindow = 'HFRM';
 constexpr uint32_t kMsgDestroyWindow = 'HDES';
 constexpr uint32_t kMsgDestroyAll = 'HDAL';
 constexpr uint32_t kMsgClipboardSet = 'HCLP';
+constexpr uint32_t kMsgSyncKeymap = 'HKMP';
+
+std::string BuildCurrentHaikuXkbKeymap() {
+    key_map* map = nullptr;
+    char* chars = nullptr;
+    get_key_map(&map, &chars);
+    if (map == nullptr || chars == nullptr) {
+        std::free(map);
+        std::free(chars);
+        return {};
+    }
+    HaikuKeyMapView view;
+    view.caps_key = map->caps_key;
+    view.scroll_key = map->scroll_key;
+    view.num_key = map->num_key;
+    view.left_shift_key = map->left_shift_key;
+    view.right_shift_key = map->right_shift_key;
+    view.left_command_key = map->left_command_key;
+    view.right_command_key = map->right_command_key;
+    view.left_control_key = map->left_control_key;
+    view.right_control_key = map->right_control_key;
+    view.left_option_key = map->left_option_key;
+    view.right_option_key = map->right_option_key;
+    view.menu_key = map->menu_key;
+    view.normal_map = map->normal_map;
+    view.shift_map = map->shift_map;
+    view.option_map = map->option_map;
+    view.option_shift_map = map->option_shift_map;
+    view.caps_map = map->caps_map;
+    view.caps_shift_map = map->caps_shift_map;
+    view.option_caps_map = map->option_caps_map;
+    view.option_caps_shift_map = map->option_caps_shift_map;
+    view.acute_dead_trigger = map->acute_dead_key[1];
+    view.grave_dead_trigger = map->grave_dead_key[1];
+    view.circumflex_dead_trigger = map->circumflex_dead_key[1];
+    view.dieresis_dead_trigger = map->dieresis_dead_key[1];
+    view.tilde_dead_trigger = map->tilde_dead_key[1];
+    view.acute_tables = map->acute_tables;
+    view.grave_tables = map->grave_tables;
+    view.circumflex_tables = map->circumflex_tables;
+    view.dieresis_tables = map->dieresis_tables;
+    view.tilde_tables = map->tilde_tables;
+    view.chars = chars;
+    view.chars_size = SIZE_MAX;
+    std::string xkb = BuildXkbKeymapFromHaiku(view);
+    std::free(map);
+    std::free(chars);
+    return xkb;
+}
 
 std::atomic<bool> gStopRequested{false};
 std::atomic<BApplication*> gAppInstance{nullptr};
@@ -343,6 +392,10 @@ public:
     }
 
     void WindowActivated(bool active) override {
+        if (active) {
+            BMessage sync(kMsgSyncKeymap);
+            be_app_messenger.SendMessage(&sync);
+        }
         BRect b = Bounds();
         HostMsg hm;
         hm.tag = kTagWindowConfigure;
@@ -514,6 +567,11 @@ public:
                 }
                 return;
             }
+            case B_KEY_MAP_LOADED:
+            case kMsgSyncKeymap: {
+                SyncHostKeymap(false);
+                return;
+            }
             default:
                 BApplication::MessageReceived(msg);
                 return;
@@ -620,6 +678,7 @@ private:
             return;
         }
         sender_->SetFd(fd);
+        SyncHostKeymap(true);
 
         while (!gStopRequested.load()) {
             GuestMsg msg;
@@ -701,6 +760,20 @@ private:
         }
     }
 
+    void SyncHostKeymap(bool force) {
+        std::string xkb = BuildCurrentHaikuXkbKeymap();
+        if (xkb.empty() || xkb.size() > kMaxGuiKeymapLen) return;
+        {
+            std::lock_guard<std::mutex> lock(keymap_mu_);
+            if (!force && xkb == last_keymap_) return;
+            last_keymap_ = xkb;
+        }
+        HostMsg km;
+        km.tag = kTagKeymap;
+        km.text = std::move(xkb);
+        sender_->Send(km);
+    }
+
     std::string unix_path_;
     uint16_t tcp_port_ = kDefaultGuiPort;
     int listen_fd_ = -1;
@@ -709,6 +782,8 @@ private:
     std::shared_ptr<HostSender> sender_;
     std::thread server_thread_;
     std::unordered_map<uint32_t, HslGuestWindow*> windows_;
+    std::mutex keymap_mu_;
+    std::string last_keymap_;
 };
 
 }  // namespace

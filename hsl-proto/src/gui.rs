@@ -14,6 +14,7 @@ pub const GUI_PROTOCOL_VERSION: u32 = 1;
 pub const DEFAULT_GUI_PORT: u16 = 20_000;
 pub const MAX_GUI_DIM: u32 = 8192;
 pub const MAX_GUI_STRING_LEN: usize = 4096;
+pub const MAX_GUI_KEYMAP_LEN: usize = 256 * 1024;
 pub const MAX_GUI_FRAME_LEN: usize = 32 * 1024 * 1024 + 64;
 
 pub const TAG_GUI_HELLO: u8 = 0x01;
@@ -33,6 +34,7 @@ pub const TAG_GUI_POINTER_BUTTON: u8 = 0x87;
 pub const TAG_GUI_POINTER_WHEEL: u8 = 0x88;
 pub const TAG_GUI_KEY_EVENT: u8 = 0x89;
 pub const TAG_GUI_CLIPBOARD_UPDATE: u8 = 0x8A;
+pub const TAG_GUI_KEYMAP: u8 = 0x8B;
 
 /// Linux input-event-codes button constants used in `PointerButton`.
 pub const BTN_LEFT: u32 = 0x110;
@@ -128,6 +130,9 @@ pub enum GuiHostMsg {
     },
     ClipboardUpdate {
         text: String,
+    },
+    Keymap {
+        xkb_keymap: String,
     },
 }
 
@@ -504,6 +509,10 @@ pub fn encode_host_msg(msg: &GuiHostMsg) -> io::Result<Vec<u8>> {
             out.push(TAG_GUI_CLIPBOARD_UPDATE);
             push_str(&mut out, text, MAX_GUI_STRING_LEN * 16)?;
         }
+        GuiHostMsg::Keymap { xkb_keymap } => {
+            out.push(TAG_GUI_KEYMAP);
+            push_str(&mut out, xkb_keymap, MAX_GUI_KEYMAP_LEN)?;
+        }
     }
     if out.len() > MAX_GUI_FRAME_LEN {
         return Err(invalid_data(
@@ -566,6 +575,9 @@ pub fn decode_host_msg(payload: &[u8]) -> io::Result<GuiHostMsg> {
         },
         TAG_GUI_CLIPBOARD_UPDATE => GuiHostMsg::ClipboardUpdate {
             text: r.read_str(MAX_GUI_STRING_LEN * 16)?,
+        },
+        TAG_GUI_KEYMAP => GuiHostMsg::Keymap {
+            xkb_keymap: r.read_str(MAX_GUI_KEYMAP_LEN)?,
         },
         _ => return Err(invalid_data(format!("unknown gui host tag {tag:#x}"))),
     };
@@ -771,5 +783,19 @@ mod tests {
             read_gui_host_msg(&mut cur).unwrap_err().kind(),
             ErrorKind::InvalidData
         );
+
+        // Keymap roundtrip and size bound check
+        let km = GuiHostMsg::Keymap {
+            xkb_keymap: "xkb_keymap { xkb_keycodes { <ESC> = 9; }; };".into(),
+        };
+        let mut buf = Vec::new();
+        write_gui_host_msg(&mut buf, &km).unwrap();
+        let mut cur = Cursor::new(buf);
+        assert_eq!(read_gui_host_msg(&mut cur).unwrap(), km);
+
+        let too_big = GuiHostMsg::Keymap {
+            xkb_keymap: "a".repeat(MAX_GUI_KEYMAP_LEN + 1),
+        };
+        assert!(encode_host_msg(&too_big).is_err());
     }
 }
