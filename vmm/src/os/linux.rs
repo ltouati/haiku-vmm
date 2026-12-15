@@ -38,14 +38,15 @@ use crate::devices::virtio::net_backend::NetConfig;
 use crate::devices::virtio::virtio_9p::Virtio9pDevice;
 use crate::devices::virtio::virtio_balloon::VirtioBalloonDevice;
 use crate::devices::virtio::virtio_blk::BlockDevice;
+use crate::devices::virtio::virtio_fs::VirtioFsDevice;
 use crate::devices::virtio::virtio_net::VirtioNetDevice;
 use crate::devices::virtio::virtio_pci::VirtioPciDevice;
 use crate::devices::virtio::virtio_pci_modern::{MODERN_BAR_SIZE, VirtioPciModernDevice};
 use crate::devices::virtio::virtio_vsock::{DEFAULT_GUEST_CID, VirtioVsockDevice};
 use crate::os::acpi::{
-    PCI_IRQ_BALLOON, PCI_IRQ_BLK, PCI_IRQ_CIDATA, PCI_IRQ_CONSOLE, PCI_IRQ_NET, PCI_IRQ_P9,
-    PCI_IRQ_RNG, PCI_IRQ_VSOCK, PCI_SLOT_BALLOON, PCI_SLOT_BLK, PCI_SLOT_CIDATA, PCI_SLOT_CONSOLE,
-    PCI_SLOT_NET, PCI_SLOT_P9, PCI_SLOT_RNG, PCI_SLOT_VSOCK,
+    PCI_IRQ_BALLOON, PCI_IRQ_BLK, PCI_IRQ_CIDATA, PCI_IRQ_CONSOLE, PCI_IRQ_FS, PCI_IRQ_NET,
+    PCI_IRQ_P9, PCI_IRQ_RNG, PCI_IRQ_VSOCK, PCI_SLOT_BALLOON, PCI_SLOT_BLK, PCI_SLOT_CIDATA,
+    PCI_SLOT_CONSOLE, PCI_SLOT_FS, PCI_SLOT_NET, PCI_SLOT_P9, PCI_SLOT_RNG, PCI_SLOT_VSOCK,
 };
 use crate::utils::translate_gva;
 
@@ -99,6 +100,9 @@ const VIRTIO_BALLOON_MMIO_BAR0: u32 = 0xE000_0000;
 const VIRTIO_VSOCK_IRQ: u8 = PCI_IRQ_VSOCK;
 const VIRTIO_VSOCK_SLOT: u8 = PCI_SLOT_VSOCK;
 const VIRTIO_VSOCK_MMIO_BAR0: u32 = 0xE000_4000;
+const VIRTIO_FS_IRQ: u8 = PCI_IRQ_FS;
+const VIRTIO_FS_SLOT: u8 = PCI_SLOT_FS;
+const VIRTIO_FS_MMIO_BAR0: u32 = 0xE000_8000;
 
 pub struct Linux64Guest {
     pub kernel_path: PathBuf,
@@ -107,6 +111,7 @@ pub struct Linux64Guest {
     pub disk_path: Option<PathBuf>,
     pub initrd_path: Option<PathBuf>,
     pub shared_dir: Option<(String, PathBuf)>,
+    pub virtiofs_dir: Option<(String, PathBuf)>,
     pub net_config: Option<NetConfig>,
     pub cloud_init: Option<CloudInitSeed>,
     pub enable_balloon: bool,
@@ -129,6 +134,7 @@ impl Linux64Guest {
             disk_path,
             initrd_path,
             shared_dir: None,
+            virtiofs_dir: None,
             net_config: None,
             cloud_init: None,
             enable_balloon: false,
@@ -139,6 +145,12 @@ impl Linux64Guest {
     #[must_use]
     pub fn with_shared_dir(mut self, tag: String, path: PathBuf) -> Self {
         self.shared_dir = Some((tag, path));
+        self
+    }
+
+    #[must_use]
+    pub fn with_virtiofs_dir(mut self, tag: String, path: PathBuf) -> Self {
+        self.virtiofs_dir = Some((tag, path));
         self
     }
 
@@ -1056,6 +1068,56 @@ impl Linux64Guest {
                         virtio_pci_vsock,
                     )
                     .context("VirtIO-Vsock Modern PCI MMIO")?;
+            }
+
+            // Initialize VirtIO-FS (Modern PCI 1.0, Slot 10, IRQ 11, MMIO BAR0 0xE000_8000)
+            if let Some((tag, host_dir)) = self.virtiofs_dir.as_ref() {
+                anyhow::ensure!(
+                    self.memory_size_mib.saturating_mul(1024 * 1024)
+                        <= u64::from(VIRTIO_BALLOON_MMIO_BAR0),
+                    "Guest RAM ({} MiB) overlaps Modern PCI MMIO window at {VIRTIO_BALLOON_MMIO_BAR0:#x}",
+                    self.memory_size_mib
+                );
+                info!(
+                    "Initializing VirtIO-FS (Modern PCI 1.0, tag='{tag}', path='{}', Slot {VIRTIO_FS_SLOT}, IRQ {VIRTIO_FS_IRQ})",
+                    host_dir.display()
+                );
+                let mut fs_dev = VirtioFsDevice::<B>::new(tag, host_dir.clone())?;
+                fs_dev.set_memory(guest_mem.clone());
+                fs_dev.set_injector(vcpu.injector(), pic.clone(), VIRTIO_FS_IRQ);
+                fs_dev.set_level_trigger(true);
+
+                let pic_clone = pic.clone();
+                let params_irq = VIRTIO_FS_IRQ;
+                let ack_handler = Box::new(move || {
+                    debug!("Acking IRQ {params_irq} (VirtIO-FS)");
+                    if let Ok(mut p) = pic_clone.lock() {
+                        p.set_irq(params_irq, false);
+                    }
+                });
+
+                let virtio_pci_fs = Arc::new(Mutex::new(VirtioPciModernDevice::new(
+                    fs_dev,
+                    VIRTIO_FS_IRQ,
+                    VIRTIO_FS_MMIO_BAR0,
+                    ack_handler,
+                )));
+
+                pci_host
+                    .lock()
+                    .map_err(|_| anyhow!("Poisoned PCI host lock"))?
+                    .add_device(VIRTIO_FS_SLOT, virtio_pci_fs.clone());
+
+                device_mgr
+                    .register_mmio(
+                        MmioRange::new(
+                            MmioAddress(u64::from(VIRTIO_FS_MMIO_BAR0)),
+                            u64::from(MODERN_BAR_SIZE),
+                        )
+                        .map_err(|e| anyhow!("Invalid MMIO Range: {e:?}"))?,
+                        virtio_pci_fs,
+                    )
+                    .context("VirtIO-FS Modern PCI MMIO")?;
             }
 
             // Add IOAPIC (Always)

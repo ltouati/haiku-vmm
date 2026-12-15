@@ -27,6 +27,7 @@ const VIRTIO_MSI_NO_VECTOR: u16 = 0xffff;
 #[cfg(test)]
 mod console_test;
 pub mod cidata;
+pub mod fuse_proto;
 pub mod net_backend;
 pub mod net_tap;
 pub mod net_user;
@@ -35,6 +36,7 @@ pub mod virtio_9p;
 pub mod virtio_balloon;
 pub mod virtio_blk;
 pub mod virtio_console;
+pub mod virtio_fs;
 pub mod virtio_net;
 
 pub mod virtio_pci;

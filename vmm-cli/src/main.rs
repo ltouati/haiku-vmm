@@ -36,6 +36,10 @@ struct Args {
     #[arg(long)]
     share: Option<String>,
 
+    /// Share a host directory read-write via Modern VirtIO-FS (`PATH` using tag "hostfs", or `TAG:PATH`)
+    #[arg(long)]
+    virtiofs: Option<String>,
+
     /// Attach a VirtIO-Net NIC (`user[,hostfwd=tcp:HOST_PORT:GUEST_PORT][,dns=IP][,mac=MAC]` or `tap:<dev>[,mac=MAC]`)
     #[arg(long)]
     net: Option<String>,
@@ -165,6 +169,21 @@ fn main() -> anyhow::Result<()> {
             path.display()
         );
         guest = guest.with_shared_dir(tag, path);
+    }
+    if let Some(fs_spec) = args.virtiofs {
+        let (tag, path) = if let Some((t, p)) = fs_spec.split_once(':')
+            && !t.is_empty()
+            && !t.contains('/')
+        {
+            (t.to_string(), PathBuf::from(p))
+        } else {
+            ("hostfs".to_string(), PathBuf::from(fs_spec))
+        };
+        println!(
+            "VirtIO-FS: Sharing '{}' as tag '{tag}' (mount in guest: mount -t virtiofs {tag} /mnt)",
+            path.display()
+        );
+        guest = guest.with_virtiofs_dir(tag, path);
     }
     if let Some(net_spec) = args.net {
         let mut net_cfg = vmm::devices::virtio::net_backend::NetConfig::parse(&net_spec)?;
