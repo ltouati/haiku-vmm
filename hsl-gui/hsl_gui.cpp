@@ -360,12 +360,29 @@ public:
 
 private:
     static BRect InitialFrame(uint32_t window_id, uint32_t width, uint32_t height) {
-        uint32_t w = std::clamp(width, 64u, kMaxGuiDim);
-        uint32_t h = std::clamp(height, 64u, kMaxGuiDim);
-        float offset = 100.0f + static_cast<float>((window_id % 8u) * 32u);
-        return BRect(offset, offset,
-                     offset + static_cast<float>(w - 1),
-                     offset + static_cast<float>(h - 1));
+        BScreen screen(B_MAIN_SCREEN_ID);
+        BRect sf = screen.Frame();
+        uint32_t max_w = kMaxGuiDim;
+        uint32_t max_h = kMaxGuiDim;
+        if (sf.IsValid()) {
+            max_w = static_cast<uint32_t>(std::max(320.0f, sf.Width() - 60.0f));
+            max_h = static_cast<uint32_t>(std::max(240.0f, sf.Height() - 88.0f));
+        }
+        uint32_t w = std::clamp(width, 64u, max_w);
+        uint32_t h = std::clamp(height, 64u, max_h);
+        float offset_x = 40.0f + static_cast<float>((window_id % 6u) * 28u);
+        float offset_y = 36.0f + static_cast<float>((window_id % 6u) * 28u);
+        if (sf.IsValid()) {
+            if (offset_x + static_cast<float>(w) > sf.right - 8.0f) {
+                offset_x = std::max(8.0f, sf.right - static_cast<float>(w) - 8.0f);
+            }
+            if (offset_y + static_cast<float>(h) > sf.bottom - 8.0f) {
+                offset_y = std::max(32.0f, sf.bottom - static_cast<float>(h) - 8.0f);
+            }
+        }
+        return BRect(offset_x, offset_y,
+                     offset_x + static_cast<float>(w - 1),
+                     offset_y + static_cast<float>(h - 1));
     }
 
     uint32_t window_id_;

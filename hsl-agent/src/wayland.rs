@@ -3,6 +3,7 @@
 //! (`/run/user/0/wayland-0`) to the Haiku host `hsl-gui` renderer over
 //! `hsl_proto::gui` (VirtIO-Vsock port 20000 or Unix socket for tests).
 
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
@@ -10,6 +11,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -25,12 +27,12 @@ pub const DEFAULT_WAYLAND_DISPLAY: &str = "wayland-0";
 
 const AF_VSOCK: libc::c_int = 40;
 const VMADDR_CID_HOST: u32 = 2;
-const MAX_SHM_POOL_SIZE: usize = 64 * 1024 * 1024;
+const MAX_SHM_POOL_SIZE: usize = 256 * 1024 * 1024;
 const MAX_FRAME_STRIP_BYTES: usize = 4 * 1024 * 1024;
 const MFD_NOEXEC_SEAL: libc::c_uint = 0x0008;
 const MAX_WL_MSG_SIZE: usize = 4096;
 const MAX_PENDING_FDS: usize = 64;
-const MAX_WL_OBJECTS: usize = 4096;
+const MAX_WL_OBJECTS: usize = 16_384;
 
 // Wayland SHM pixel formats
 const WL_SHM_FORMAT_ARGB8888: u32 = 0;
@@ -556,9 +558,8 @@ impl Drop for ShmPool {
     }
 }
 
-#[derive(Clone, Copy)]
 struct BufferInfo {
-    pool_id: u32,
+    pool: Rc<RefCell<ShmPool>>,
     offset: usize,
     width: u32,
     height: u32,
@@ -566,19 +567,56 @@ struct BufferInfo {
     format: u32,
 }
 
+struct SurfaceFrame {
+    width: u32,
+    height: u32,
+    format: u32,
+    pixels: Vec<u8>,
+}
+
 #[derive(Default)]
 struct SurfaceState {
     pending_buffer: Option<Option<u32>>,
-    attached_buffer: Option<u32>,
+    last_frame: Option<SurfaceFrame>,
     pending_damage: Vec<(i32, i32, i32, i32)>,
     pending_frame_cbs: Vec<u32>,
     xdg_surface_id: Option<u32>,
 }
 
+struct SubsurfaceState {
+    surface_id: u32,
+    parent_id: u32,
+    x: i32,
+    y: i32,
+    pending_x: i32,
+    pending_y: i32,
+}
+
+#[derive(Default, Clone, Copy)]
+struct XdgPositionerState {
+    width: i32,
+    height: i32,
+    anchor_x: i32,
+    anchor_y: i32,
+    anchor_w: i32,
+    anchor_h: i32,
+    offset_x: i32,
+    offset_y: i32,
+}
+
+struct XdgPopupState {
+    surface_id: u32,
+    parent_xdg_surface_id: u32,
+    x: i32,
+    y: i32,
+}
+
 struct XdgSurfaceState {
     surface_id: u32,
     toplevel_id: Option<u32>,
+    popup_id: Option<u32>,
     initial_configure_sent: bool,
+    window_geometry: Option<(i32, i32, u32, u32)>,
 }
 
 struct XdgToplevelState {
@@ -903,12 +941,18 @@ struct WaylandClient {
     start_time: Instant,
     serial: u32,
     objects: HashMap<u32, ObjKind>,
-    pools: HashMap<u32, ShmPool>,
+    pools: HashMap<u32, Rc<RefCell<ShmPool>>>,
     buffers: HashMap<u32, BufferInfo>,
     surfaces: HashMap<u32, SurfaceState>,
+    subsurfaces: HashMap<u32, SubsurfaceState>,
+    surface_to_subsurface: HashMap<u32, u32>,
+    surface_children: HashMap<u32, Vec<u32>>,
+    positioners: HashMap<u32, XdgPositionerState>,
+    popups: HashMap<u32, XdgPopupState>,
     xdg_surfaces: HashMap<u32, XdgSurfaceState>,
     toplevels: HashMap<u32, XdgToplevelState>,
     window_to_toplevel: HashMap<u32, u32>,
+    outputs: Vec<u32>,
     pointers: Vec<u32>,
     keyboards: Vec<u32>,
     focused_kb_surface: Option<u32>,
@@ -929,9 +973,15 @@ impl WaylandClient {
             pools: HashMap::new(),
             buffers: HashMap::new(),
             surfaces: HashMap::new(),
+            subsurfaces: HashMap::new(),
+            surface_to_subsurface: HashMap::new(),
+            surface_children: HashMap::new(),
+            positioners: HashMap::new(),
+            popups: HashMap::new(),
             xdg_surfaces: HashMap::new(),
             toplevels: HashMap::new(),
             window_to_toplevel: HashMap::new(),
+            outputs: Vec::new(),
             pointers: Vec::new(),
             keyboards: Vec::new(),
             focused_kb_surface: None,
@@ -1143,6 +1193,9 @@ impl WaylandClient {
                     }
                     GLOBAL_OUTPUT => {
                         self.insert_obj(new_id, ObjKind::Output)?;
+                        self.outputs.push(new_id);
+                        // Connect lazily so we advertise the real Haiku screen resolution.
+                        let _ = self.bridge.ensure_connected();
                         let (sw, sh) = self.bridge.screen_size();
                         let mut geo = WlMsgWriter::new(new_id, 0);
                         geo.i32(0)
@@ -1205,7 +1258,7 @@ impl WaylandClient {
                         "wl_shm.create_pool non-positive size",
                     ));
                 }
-                let pool = ShmPool::new(fd, size as usize)?;
+                let pool = Rc::new(RefCell::new(ShmPool::new(fd, size as usize)?));
                 self.insert_obj(pool_id, ObjKind::ShmPool)?;
                 self.pools.insert(pool_id, pool);
             }
@@ -1237,7 +1290,7 @@ impl WaylandClient {
                         format!("unsupported wl_shm format {format}"),
                     ));
                 }
-                let Some(pool) = self.pools.get(&obj_id) else {
+                let Some(pool_rc) = self.pools.get(&obj_id).cloned() else {
                     return Err(io::Error::new(ErrorKind::InvalidData, "unknown shm pool"));
                 };
                 let byte_span =
@@ -1249,7 +1302,7 @@ impl WaylandClient {
                 let needed = (offset as usize).checked_add(byte_span).ok_or_else(|| {
                     io::Error::new(ErrorKind::InvalidInput, "buffer size overflow")
                 })?;
-                if needed > pool.len {
+                if needed > pool_rc.borrow().len {
                     return Err(io::Error::new(
                         ErrorKind::InvalidInput,
                         "wl_buffer exceeds wl_shm_pool size",
@@ -1259,7 +1312,7 @@ impl WaylandClient {
                 self.buffers.insert(
                     buf_id,
                     BufferInfo {
-                        pool_id: obj_id,
+                        pool: pool_rc,
                         offset: offset as usize,
                         width: width as u32,
                         height: height as u32,
@@ -1269,7 +1322,7 @@ impl WaylandClient {
                 );
             }
             (ObjKind::ShmPool, 1) => {
-                // destroy
+                // destroy: remove protocol ID; existing wl_buffers retain their Rc<RefCell<ShmPool>>.
                 self.pools.remove(&obj_id);
                 self.objects.remove(&obj_id);
                 self.send_delete_id(obj_id)?;
@@ -1283,8 +1336,8 @@ impl WaylandClient {
                         "invalid wl_shm_pool resize",
                     ));
                 }
-                if let Some(pool) = self.pools.get_mut(&obj_id) {
-                    pool.resize(new_size as usize)?;
+                if let Some(pool_rc) = self.pools.get(&obj_id) {
+                    pool_rc.borrow_mut().resize(new_size as usize)?;
                 }
             }
 
@@ -1298,6 +1351,13 @@ impl WaylandClient {
             // wl_surface
             (ObjKind::Surface, 0) => {
                 self.surfaces.remove(&obj_id);
+                if let Some(sub_id) = self.surface_to_subsurface.remove(&obj_id)
+                    && let Some(sub) = self.subsurfaces.remove(&sub_id)
+                    && let Some(ch) = self.surface_children.get_mut(&sub.parent_id)
+                {
+                    ch.retain(|&id| id != sub_id);
+                }
+                self.surface_children.remove(&obj_id);
                 self.objects.remove(&obj_id);
                 self.send_delete_id(obj_id)?;
             }
@@ -1338,6 +1398,8 @@ impl WaylandClient {
             (ObjKind::XdgWmBase, 1) => {
                 let pos_id = r.u32()?;
                 self.insert_obj(pos_id, ObjKind::XdgPositioner)?;
+                self.positioners
+                    .insert(pos_id, XdgPositionerState::default());
             }
             (ObjKind::XdgWmBase, 2) => {
                 // get_xdg_surface(id, surface)
@@ -1349,11 +1411,51 @@ impl WaylandClient {
                     XdgSurfaceState {
                         surface_id: surf_id,
                         toplevel_id: None,
+                        popup_id: None,
                         initial_configure_sent: false,
+                        window_geometry: None,
                     },
                 );
                 if let Some(surf) = self.surfaces.get_mut(&surf_id) {
                     surf.xdg_surface_id = Some(xdg_id);
+                }
+            }
+
+            // xdg_positioner
+            (ObjKind::XdgPositioner, 0) => {
+                self.positioners.remove(&obj_id);
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+            (ObjKind::XdgPositioner, 1) => {
+                // set_size(width, height)
+                let w = r.i32()?;
+                let h = r.i32()?;
+                if let Some(pos) = self.positioners.get_mut(&obj_id) {
+                    pos.width = w;
+                    pos.height = h;
+                }
+            }
+            (ObjKind::XdgPositioner, 2) => {
+                // set_anchor_rect(x, y, w, h)
+                let x = r.i32()?;
+                let y = r.i32()?;
+                let w = r.i32()?;
+                let h = r.i32()?;
+                if let Some(pos) = self.positioners.get_mut(&obj_id) {
+                    pos.anchor_x = x;
+                    pos.anchor_y = y;
+                    pos.anchor_w = w;
+                    pos.anchor_h = h;
+                }
+            }
+            (ObjKind::XdgPositioner, 5) => {
+                // set_offset(x, y)
+                let x = r.i32()?;
+                let y = r.i32()?;
+                if let Some(pos) = self.positioners.get_mut(&obj_id) {
+                    pos.offset_x = x;
+                    pos.offset_y = y;
                 }
             }
 
@@ -1394,14 +1496,55 @@ impl WaylandClient {
             (ObjKind::XdgSurface, 2) => {
                 // get_popup(id, parent, positioner)
                 let popup_id = r.u32()?;
+                let parent_xs = r.u32()?;
+                let pos_id = r.u32()?;
+                let surf_id = self
+                    .xdg_surfaces
+                    .get(&obj_id)
+                    .map(|x| x.surface_id)
+                    .unwrap_or(0);
+                if let Some(xs) = self.xdg_surfaces.get_mut(&obj_id) {
+                    xs.popup_id = Some(popup_id);
+                }
+                let pos = self.positioners.get(&pos_id).copied().unwrap_or_default();
+                let pw = if pos.width > 0 { pos.width } else { 200 };
+                let ph = if pos.height > 0 { pos.height } else { 150 };
+                let px = pos.anchor_x.saturating_add(pos.offset_x);
+                let py = pos
+                    .anchor_y
+                    .saturating_add(pos.anchor_h)
+                    .saturating_add(pos.offset_y);
                 self.insert_obj(popup_id, ObjKind::XdgPopup)?;
+                self.popups.insert(
+                    popup_id,
+                    XdgPopupState {
+                        surface_id: surf_id,
+                        parent_xdg_surface_id: parent_xs,
+                        x: px,
+                        y: py,
+                    },
+                );
                 let serial = self.next_serial();
                 let mut pc = WlMsgWriter::new(popup_id, 0);
-                pc.i32(0).i32(0).i32(200).i32(150);
+                pc.i32(px).i32(py).i32(pw).i32(ph);
                 self.send_wl(pc.finish())?;
                 let mut xc = WlMsgWriter::new(obj_id, 0);
                 xc.u32(serial);
                 self.send_wl(xc.finish())?;
+            }
+            (ObjKind::XdgSurface, 3) => {
+                // set_window_geometry(x, y, width, height)
+                let gx = r.i32()?;
+                let gy = r.i32()?;
+                let gw = r.i32()?;
+                let gh = r.i32()?;
+                if let Some(xs) = self.xdg_surfaces.get_mut(&obj_id) {
+                    if gw > 0 && gh > 0 {
+                        xs.window_geometry = Some((gx, gy, gw as u32, gh as u32));
+                    } else {
+                        xs.window_geometry = None;
+                    }
+                }
             }
 
             // xdg_toplevel
@@ -1446,10 +1589,17 @@ impl WaylandClient {
                 }
             }
 
-            // xdg_positioner / xdg_popup destroy
-            (ObjKind::XdgPositioner | ObjKind::XdgPopup, 0) => {
+            // xdg_popup destroy
+            (ObjKind::XdgPopup, 0) => {
+                let parent_tl = self
+                    .popups
+                    .remove(&obj_id)
+                    .and_then(|p| self.find_toplevel_for_xdg_surface(p.parent_xdg_surface_id));
                 self.objects.remove(&obj_id);
                 self.send_delete_id(obj_id)?;
+                if let Some(tl_id) = parent_tl {
+                    let _ = self.present_toplevel(tl_id, &[]);
+                }
             }
 
             // zxdg_decoration_manager_v1
@@ -1513,18 +1663,85 @@ impl WaylandClient {
                 self.send_delete_id(obj_id)?;
             }
 
-            // wl_subcompositor / wl_data_device_manager minimal stubs
+            // wl_subcompositor / wl_subsurface (full position & z-order compositing)
             (ObjKind::Subcompositor, 0) => {
                 self.objects.remove(&obj_id);
                 self.send_delete_id(obj_id)?;
             }
             (ObjKind::Subcompositor, 1) => {
+                // get_subsurface(id, surface, parent)
                 let sub_id = r.u32()?;
+                let surf_id = r.u32()?;
+                let parent_id = r.u32()?;
                 self.insert_obj(sub_id, ObjKind::Subsurface)?;
+                self.subsurfaces.insert(
+                    sub_id,
+                    SubsurfaceState {
+                        surface_id: surf_id,
+                        parent_id,
+                        x: 0,
+                        y: 0,
+                        pending_x: 0,
+                        pending_y: 0,
+                    },
+                );
+                self.surface_to_subsurface.insert(surf_id, sub_id);
+                let children = self.surface_children.entry(parent_id).or_default();
+                if !children.contains(&sub_id) {
+                    children.push(sub_id);
+                }
             }
             (ObjKind::Subsurface, 0) => {
+                // destroy
+                if let Some(sub) = self.subsurfaces.remove(&obj_id) {
+                    self.surface_to_subsurface.remove(&sub.surface_id);
+                    if let Some(ch) = self.surface_children.get_mut(&sub.parent_id) {
+                        ch.retain(|&id| id != obj_id);
+                    }
+                }
                 self.objects.remove(&obj_id);
                 self.send_delete_id(obj_id)?;
+            }
+            (ObjKind::Subsurface, 1) => {
+                // set_position(x, y)
+                let x = r.i32()?;
+                let y = r.i32()?;
+                if let Some(sub) = self.subsurfaces.get_mut(&obj_id) {
+                    sub.pending_x = x;
+                    sub.pending_y = y;
+                }
+            }
+            (ObjKind::Subsurface, 2) => {
+                // place_above(sibling_surface)
+                let sibling_surf = r.u32()?;
+                if let Some(parent_id) = self.subsurfaces.get(&obj_id).map(|s| s.parent_id)
+                    && let Some(ch) = self.surface_children.get_mut(&parent_id)
+                {
+                    ch.retain(|&id| id != obj_id);
+                    if let Some(&sib_sub) = self.surface_to_subsurface.get(&sibling_surf)
+                        && let Some(pos) = ch.iter().position(|&id| id == sib_sub)
+                    {
+                        ch.insert(pos + 1, obj_id);
+                    } else {
+                        ch.push(obj_id);
+                    }
+                }
+            }
+            (ObjKind::Subsurface, 3) => {
+                // place_below(sibling_surface)
+                let sibling_surf = r.u32()?;
+                if let Some(parent_id) = self.subsurfaces.get(&obj_id).map(|s| s.parent_id)
+                    && let Some(ch) = self.surface_children.get_mut(&parent_id)
+                {
+                    ch.retain(|&id| id != obj_id);
+                    if let Some(&sib_sub) = self.surface_to_subsurface.get(&sibling_surf)
+                        && let Some(pos) = ch.iter().position(|&id| id == sib_sub)
+                    {
+                        ch.insert(pos, obj_id);
+                    } else {
+                        ch.insert(0, obj_id);
+                    }
+                }
             }
             (ObjKind::DataDeviceMgr, 0) => {
                 let ds_id = r.u32()?;
@@ -1543,20 +1760,360 @@ impl WaylandClient {
         Ok(())
     }
 
+    fn snapshot_buffer(&self, buf_id: u32) -> Option<SurfaceFrame> {
+        let info = self.buffers.get(&buf_id)?;
+        let pool = info.pool.borrow();
+        let src = pool.slice();
+        let row_bytes = (info.width as usize).checked_mul(4)?;
+        let total_bytes = row_bytes.checked_mul(info.height as usize)?;
+        let src_stride = info.stride as usize;
+        let mut pixels = vec![0u8; total_bytes];
+        for row in 0..(info.height as usize) {
+            let src_off = info.offset + row * src_stride;
+            let dst_off = row * row_bytes;
+            if src_off + row_bytes <= src.len() {
+                pixels[dst_off..dst_off + row_bytes]
+                    .copy_from_slice(&src[src_off..src_off + row_bytes]);
+                if info.format == WL_SHM_FORMAT_XRGB8888 {
+                    for px in pixels[dst_off..dst_off + row_bytes].as_chunks_mut::<4>().0 {
+                        px[3] = 0xFF;
+                    }
+                }
+            }
+        }
+        Some(SurfaceFrame {
+            width: info.width,
+            height: info.height,
+            format: info.format,
+            pixels,
+        })
+    }
+
+    fn find_toplevel_for_xdg_surface(&self, mut xs_id: u32) -> Option<u32> {
+        for _ in 0..16 {
+            let xs = self.xdg_surfaces.get(&xs_id)?;
+            if let Some(tl) = xs.toplevel_id {
+                return Some(tl);
+            }
+            let pop_id = xs.popup_id?;
+            xs_id = self.popups.get(&pop_id)?.parent_xdg_surface_id;
+        }
+        None
+    }
+
+    fn find_owning_toplevel(&self, mut surf_id: u32) -> Option<u32> {
+        for _ in 0..16 {
+            if let Some(xs_id) = self.surfaces.get(&surf_id).and_then(|s| s.xdg_surface_id)
+                && let Some(tl) = self.find_toplevel_for_xdg_surface(xs_id)
+            {
+                return Some(tl);
+            }
+            let &sub_id = self.surface_to_subsurface.get(&surf_id)?;
+            surf_id = self.subsurfaces.get(&sub_id)?.parent_id;
+        }
+        None
+    }
+
+    fn collect_subsurface_layers(
+        &self,
+        parent_surf_id: u32,
+        ox: i32,
+        oy: i32,
+        depth: u8,
+        out: &mut Vec<(u32, i32, i32)>,
+    ) {
+        if depth >= 16 {
+            return;
+        }
+        let Some(children) = self.surface_children.get(&parent_surf_id) else {
+            return;
+        };
+        for &sub_id in children {
+            if let Some(sub) = self.subsurfaces.get(&sub_id) {
+                let nx = ox.saturating_add(sub.x);
+                let ny = oy.saturating_add(sub.y);
+                out.push((sub.surface_id, nx, ny));
+                self.collect_subsurface_layers(sub.surface_id, nx, ny, depth + 1, out);
+            }
+        }
+    }
+
+    fn collect_popup_layers(&self, root_xs_id: u32, out: &mut Vec<(u32, i32, i32)>) {
+        for pop in self.popups.values() {
+            if pop.parent_xdg_surface_id == root_xs_id {
+                out.push((pop.surface_id, pop.x, pop.y));
+                self.collect_subsurface_layers(pop.surface_id, pop.x, pop.y, 1, out);
+            }
+        }
+    }
+
+    fn send_frame_strips(
+        &self,
+        wid: u32,
+        buf_size: (u32, u32),
+        damage: (u32, u32, u32, u32),
+        src_pixels: &[u8],
+        src_stride: usize,
+    ) {
+        let (buf_w, buf_h) = buf_size;
+        let (dx, dy, dw, dh) = damage;
+        if dw == 0 || dh == 0 {
+            return;
+        }
+        let row_bytes = (dw as usize) * 4;
+        let max_rows_per_strip = (MAX_FRAME_STRIP_BYTES / row_bytes).max(1) as u32;
+        let mut y_off = 0u32;
+        while y_off < dh {
+            let strip_h = (dh - y_off).min(max_rows_per_strip);
+            let mut pixels = vec![0u8; row_bytes * (strip_h as usize)];
+            for row in 0..(strip_h as usize) {
+                let src_off = ((dy + y_off) as usize + row) * src_stride + (dx as usize) * 4;
+                let dst_off = row * row_bytes;
+                if src_off + row_bytes <= src_pixels.len() {
+                    pixels[dst_off..dst_off + row_bytes]
+                        .copy_from_slice(&src_pixels[src_off..src_off + row_bytes]);
+                }
+            }
+            let _ = self.bridge.send(&GuiGuestMsg::WindowFrame {
+                window_id: wid,
+                buf_width: buf_w,
+                buf_height: buf_h,
+                damage_x: dx,
+                damage_y: dy + y_off,
+                damage_w: dw,
+                damage_h: strip_h,
+                stride: row_bytes as u32,
+                pixels,
+            });
+            y_off += strip_h;
+        }
+    }
+
+    fn present_toplevel(
+        &mut self,
+        tl_id: u32,
+        root_damage: &[(i32, i32, i32, i32)],
+    ) -> io::Result<()> {
+        let Some((root_surf_id, root_xs_id, wid)) = self
+            .toplevels
+            .get(&tl_id)
+            .map(|t| (t.surface_id, t.xdg_surface_id, t.window_id))
+        else {
+            return Ok(());
+        };
+
+        let mut sub_layers: Vec<(u32, i32, i32)> = Vec::new();
+        self.collect_subsurface_layers(root_surf_id, 0, 0, 0, &mut sub_layers);
+        let mut popup_layers: Vec<(u32, i32, i32)> = Vec::new();
+        self.collect_popup_layers(root_xs_id, &mut popup_layers);
+
+        // Compute base toplevel dimensions strictly from root + non-popup subsurfaces.
+        // Never trigger WindowCreate from an early xdg_popup before the main window renders!
+        let (mut base_w, mut base_h) = self
+            .surfaces
+            .get(&root_surf_id)
+            .and_then(|s| s.last_frame.as_ref())
+            .filter(|f| f.width > 1 || f.height > 1)
+            .map(|f| (f.width, f.height))
+            .unwrap_or((0, 0));
+
+        let mut has_sub_frames = false;
+        for &(sid, ox, oy) in &sub_layers {
+            if let Some(f) = self.surfaces.get(&sid).and_then(|s| s.last_frame.as_ref()) {
+                has_sub_frames = true;
+                let right = ox.saturating_add(f.width as i32).max(0) as u32;
+                let bottom = oy.saturating_add(f.height as i32).max(0) as u32;
+                base_w = base_w.max(right);
+                base_h = base_h.max(bottom);
+            }
+        }
+        base_w = base_w.min(MAX_GUI_DIM);
+        base_h = base_h.min(MAX_GUI_DIM);
+        if base_w <= 1 || base_h <= 1 {
+            return Ok(());
+        }
+
+        let has_popup_frames = popup_layers.iter().any(|(sid, _, _)| {
+            self.surfaces
+                .get(sid)
+                .is_some_and(|s| s.last_frame.is_some())
+        });
+
+        // Apply xdg_surface.set_window_geometry(gx, gy, gw, gh) to strip CSD drop-shadow insets
+        // so the app sits flush inside the native Haiku BWindow with zero black border.
+        let (crop_x, crop_y, out_w, out_h) = match self
+            .xdg_surfaces
+            .get(&root_xs_id)
+            .and_then(|xs| xs.window_geometry)
+        {
+            Some((gx, gy, gw, gh)) if gx >= 0 && gy >= 0 && gw >= 2 && gh >= 2 => {
+                let avail_w = base_w.saturating_sub(gx as u32);
+                let avail_h = base_h.saturating_sub(gy as u32);
+                if avail_w >= 2 && avail_h >= 2 {
+                    (gx, gy, gw.min(avail_w), gh.min(avail_h))
+                } else {
+                    (0, 0, base_w, base_h)
+                }
+            }
+            _ => (0, 0, base_w, base_h),
+        };
+
+        // Fast path: single root surface with no subsurfaces, no popups, and no CSD crop.
+        if !has_sub_frames
+            && !has_popup_frames
+            && crop_x == 0
+            && crop_y == 0
+            && out_w == base_w
+            && out_h == base_h
+        {
+            self.ensure_host_window_created(tl_id, out_w, out_h);
+            if let Some(frame) = self
+                .surfaces
+                .get(&root_surf_id)
+                .and_then(|s| s.last_frame.as_ref())
+            {
+                let damage = compute_clipped_damage(out_w, out_h, root_damage);
+                self.send_frame_strips(
+                    wid,
+                    (out_w, out_h),
+                    damage,
+                    &frame.pixels,
+                    (out_w as usize) * 4,
+                );
+            }
+            return Ok(());
+        }
+
+        self.ensure_host_window_created(tl_id, out_w, out_h);
+
+        let canvas_stride = (out_w as usize) * 4;
+        let mut canvas = vec![0u8; canvas_stride * (out_h as usize)];
+        for px in canvas.as_chunks_mut::<4>().0 {
+            *px = [0xFF, 0xFF, 0xFF, 0xFF];
+        }
+
+        if let Some(root_f) = self
+            .surfaces
+            .get(&root_surf_id)
+            .and_then(|s| s.last_frame.as_ref())
+            && (root_f.width > 1 || root_f.height > 1)
+        {
+            blit_frame_into_canvas(&mut canvas, out_w, out_h, root_f, -crop_x, -crop_y, false);
+        }
+        for &(sid, ox, oy) in &sub_layers {
+            if let Some(f) = self.surfaces.get(&sid).and_then(|s| s.last_frame.as_ref()) {
+                let blend = f.format == WL_SHM_FORMAT_ARGB8888;
+                blit_frame_into_canvas(
+                    &mut canvas,
+                    out_w,
+                    out_h,
+                    f,
+                    ox.saturating_sub(crop_x),
+                    oy.saturating_sub(crop_y),
+                    blend,
+                );
+            }
+        }
+        // Per xdg-shell spec, xdg_popup coordinates are already relative to parent window_geometry.
+        for &(sid, ox, oy) in &popup_layers {
+            if let Some(f) = self.surfaces.get(&sid).and_then(|s| s.last_frame.as_ref()) {
+                let blend = f.format == WL_SHM_FORMAT_ARGB8888;
+                blit_frame_into_canvas(&mut canvas, out_w, out_h, f, ox, oy, blend);
+            }
+        }
+
+        self.send_frame_strips(
+            wid,
+            (out_w, out_h),
+            (0, 0, out_w, out_h),
+            &canvas,
+            canvas_stride,
+        );
+        Ok(())
+    }
+
+    fn window_geometry_offset(&self, window_id: u32) -> (f32, f32) {
+        let Some(&tl_id) = self.window_to_toplevel.get(&window_id) else {
+            return (0.0, 0.0);
+        };
+        let Some(xs_id) = self.toplevels.get(&tl_id).map(|t| t.xdg_surface_id) else {
+            return (0.0, 0.0);
+        };
+        match self
+            .xdg_surfaces
+            .get(&xs_id)
+            .and_then(|xs| xs.window_geometry)
+        {
+            Some((gx, gy, gw, gh)) if gx >= 0 && gy >= 0 && gw >= 2 && gh >= 2 => {
+                (gx as f32, gy as f32)
+            }
+            _ => (0.0, 0.0),
+        }
+    }
+
+    fn ensure_host_window_created(&mut self, tl_id: u32, width: u32, height: u32) {
+        let create_msg = if let Some(tl) = self.toplevels.get_mut(&tl_id) {
+            if !tl.created_on_host {
+                tl.created_on_host = true;
+                Some(GuiGuestMsg::WindowCreate {
+                    window_id: tl.window_id,
+                    width,
+                    height,
+                    title: tl.title.clone(),
+                    app_id: tl.app_id.clone(),
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(msg) = create_msg {
+            let _ = self.bridge.send(&msg);
+        }
+    }
+
     fn handle_surface_commit(&mut self, surf_id: u32) -> io::Result<()> {
-        let (attached_buf, damage_rects, frame_cbs, xdg_surface_id) = {
+        let (pending_buf, damage_rects, frame_cbs, xdg_surface_id) = {
             let Some(surf) = self.surfaces.get_mut(&surf_id) else {
                 return Ok(());
             };
-            if let Some(next_buf) = surf.pending_buffer.take() {
-                surf.attached_buffer = next_buf;
-            }
+            let pb = surf.pending_buffer.take();
             let dmg = std::mem::take(&mut surf.pending_damage);
             let cbs = std::mem::take(&mut surf.pending_frame_cbs);
-            (surf.attached_buffer, dmg, cbs, surf.xdg_surface_id)
+            (pb, dmg, cbs, surf.xdg_surface_id)
         };
 
-        // Send initial xdg_toplevel.configure + xdg_surface.configure on first commit.
+        // Commit pending positions for any direct child subsurfaces (per Wayland spec).
+        if let Some(children) = self.surface_children.get(&surf_id).cloned() {
+            for sub_id in children {
+                if let Some(sub) = self.subsurfaces.get_mut(&sub_id) {
+                    sub.x = sub.pending_x;
+                    sub.y = sub.pending_y;
+                }
+            }
+        }
+
+        // Snapshot committed buffer and immediately release it to the client.
+        if let Some(opt_buf) = pending_buf {
+            match opt_buf {
+                Some(buf_id) => {
+                    let frame = self.snapshot_buffer(buf_id);
+                    if let Some(surf) = self.surfaces.get_mut(&surf_id) {
+                        surf.last_frame = frame;
+                    }
+                    let rel = WlMsgWriter::new(buf_id, 0);
+                    self.send_wl(rel.finish())?;
+                }
+                None => {
+                    if let Some(surf) = self.surfaces.get_mut(&surf_id) {
+                        surf.last_frame = None;
+                    }
+                }
+            }
+        }
+
+        // Send initial xdg_toplevel.configure + wl_surface.enter(output) on first commit.
         if let Some(xs_id) = xdg_surface_id {
             let need_init = self
                 .xdg_surfaces
@@ -1566,6 +2123,11 @@ impl WaylandClient {
                 let tl_id = self.xdg_surfaces[&xs_id].toplevel_id.unwrap();
                 if let Some(xs) = self.xdg_surfaces.get_mut(&xs_id) {
                     xs.initial_configure_sent = true;
+                }
+                for &out_id in &self.outputs.clone() {
+                    let mut ent = WlMsgWriter::new(surf_id, 0); // wl_surface.enter
+                    ent.u32(out_id);
+                    self.send_wl(ent.finish())?;
                 }
                 let serial = self.next_serial();
                 let mut states = Vec::with_capacity(4);
@@ -1579,84 +2141,18 @@ impl WaylandClient {
             }
         }
 
-        // If a buffer is attached on an xdg_toplevel surface, ship the damaged BGRA32 rectangle.
-        if let Some(buf_id) = attached_buf
-            && let Some(buf_info) = self.buffers.get(&buf_id).copied()
-            && let Some(xs_id) = xdg_surface_id
-            && let Some(tl_id) = self.xdg_surfaces.get(&xs_id).and_then(|x| x.toplevel_id)
-        {
-            let create_msg = if let Some(tl) = self.toplevels.get_mut(&tl_id) {
-                if !tl.created_on_host {
-                    tl.created_on_host = true;
-                    Some(GuiGuestMsg::WindowCreate {
-                        window_id: tl.window_id,
-                        width: buf_info.width,
-                        height: buf_info.height,
-                        title: tl.title.clone(),
-                        app_id: tl.app_id.clone(),
-                    })
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            let window_id = self.toplevels.get(&tl_id).map(|t| t.window_id);
-            if let Some(msg) = create_msg {
-                let _ = self.bridge.send(&msg);
-            }
-
-            if let Some(wid) = window_id
-                && let Some(pool) = self.pools.get(&buf_info.pool_id)
+        // Present owning toplevel (whether this commit was on the root, a subsurface, or a popup).
+        if let Some(tl_id) = self.find_owning_toplevel(surf_id) {
+            let dmg = if self
+                .toplevels
+                .get(&tl_id)
+                .is_some_and(|t| t.surface_id == surf_id)
             {
-                let (dx, dy, dw, dh) =
-                    compute_clipped_damage(buf_info.width, buf_info.height, &damage_rects);
-                if dw > 0 && dh > 0 {
-                    let row_bytes = (dw as usize) * 4;
-                    let max_rows_per_strip = (MAX_FRAME_STRIP_BYTES / row_bytes).max(1) as u32;
-                    let src = pool.slice();
-                    let src_stride = buf_info.stride as usize;
-                    let mut y_off = 0u32;
-                    while y_off < dh {
-                        let strip_h = (dh - y_off).min(max_rows_per_strip);
-                        let mut pixels = vec![0u8; row_bytes * (strip_h as usize)];
-                        for row in 0..(strip_h as usize) {
-                            let src_off = buf_info.offset
-                                + ((dy + y_off) as usize + row) * src_stride
-                                + (dx as usize) * 4;
-                            let dst_off = row * row_bytes;
-                            if src_off + row_bytes <= src.len() {
-                                pixels[dst_off..dst_off + row_bytes]
-                                    .copy_from_slice(&src[src_off..src_off + row_bytes]);
-                                if buf_info.format == WL_SHM_FORMAT_XRGB8888 {
-                                    for px in
-                                        pixels[dst_off..dst_off + row_bytes].as_chunks_mut::<4>().0
-                                    {
-                                        px[3] = 0xFF;
-                                    }
-                                }
-                            }
-                        }
-                        let _ = self.bridge.send(&GuiGuestMsg::WindowFrame {
-                            window_id: wid,
-                            buf_width: buf_info.width,
-                            buf_height: buf_info.height,
-                            damage_x: dx,
-                            damage_y: dy + y_off,
-                            damage_w: dw,
-                            damage_h: strip_h,
-                            stride: row_bytes as u32,
-                            pixels,
-                        });
-                        y_off += strip_h;
-                    }
-                }
-            }
-
-            // Release the wl_buffer immediately since pixels were copied into the frame message.
-            let rel = WlMsgWriter::new(buf_id, 0);
-            self.send_wl(rel.finish())?;
+                damage_rects.as_slice()
+            } else {
+                &[]
+            };
+            self.present_toplevel(tl_id, dmg)?;
         }
 
         // Fire any pending wl_surface.frame callbacks so smooth animations continue.
@@ -1742,10 +2238,12 @@ impl WaylandClient {
                 else {
                     return Ok(());
                 };
+                let (ox, oy) = self.window_geometry_offset(window_id);
+                let (sx, sy) = (x + ox, y + oy);
                 let serial = self.next_serial();
                 for &ptr in &self.pointers.clone() {
                     let mut ent = WlMsgWriter::new(ptr, 0);
-                    ent.u32(serial).u32(surf_id).fixed(x).fixed(y);
+                    ent.u32(serial).u32(surf_id).fixed(sx).fixed(sy);
                     self.send_wl(ent.finish())?;
                     self.send_wl(WlMsgWriter::new(ptr, 5).finish())?;
                 }
@@ -1772,6 +2270,8 @@ impl WaylandClient {
                 }
             }
             GuiHostMsg::PointerMotion { window_id, x, y } => {
+                let (ox, oy) = self.window_geometry_offset(window_id);
+                let (sx, sy) = (x + ox, y + oy);
                 if let Some(surf_id) = self
                     .window_to_toplevel
                     .get(&window_id)
@@ -1782,14 +2282,14 @@ impl WaylandClient {
                     let serial = self.next_serial();
                     for &ptr in &self.pointers.clone() {
                         let mut ent = WlMsgWriter::new(ptr, 0);
-                        ent.u32(serial).u32(surf_id).fixed(x).fixed(y);
+                        ent.u32(serial).u32(surf_id).fixed(sx).fixed(sy);
                         self.send_wl(ent.finish())?;
                     }
                     self.focused_ptr_surface = Some(surf_id);
                 }
                 for &ptr in &self.pointers.clone() {
                     let mut m = WlMsgWriter::new(ptr, 2);
-                    m.u32(ts).fixed(x).fixed(y);
+                    m.u32(ts).fixed(sx).fixed(sy);
                     self.send_wl(m.finish())?;
                     self.send_wl(WlMsgWriter::new(ptr, 5).finish())?;
                 }
@@ -1883,6 +2383,63 @@ impl WaylandClient {
             GuiHostMsg::HelloAck { .. } | GuiHostMsg::ClipboardUpdate { .. } => {}
         }
         Ok(())
+    }
+}
+
+/// Blit a BGRA32 surface frame onto a destination canvas at `(ox, oy)` with optional
+/// premultiplied Porter-Duff `SRC_OVER` alpha blending (standard Wayland `ARGB8888`).
+fn blit_frame_into_canvas(
+    canvas: &mut [u8],
+    cw: u32,
+    ch: u32,
+    frame: &SurfaceFrame,
+    ox: i32,
+    oy: i32,
+    blend_alpha: bool,
+) {
+    let cw_i = cw as i32;
+    let ch_i = ch as i32;
+    let dst_x0 = ox.max(0);
+    let dst_y0 = oy.max(0);
+    let dst_x1 = ox.saturating_add(frame.width as i32).min(cw_i);
+    let dst_y1 = oy.saturating_add(frame.height as i32).min(ch_i);
+    if dst_x0 >= dst_x1 || dst_y0 >= dst_y1 {
+        return;
+    }
+    let src_x0 = (dst_x0 - ox) as usize;
+    let src_y0 = (dst_y0 - oy) as usize;
+    let copy_w = (dst_x1 - dst_x0) as usize;
+    let copy_h = (dst_y1 - dst_y0) as usize;
+    let src_stride = (frame.width as usize) * 4;
+    let dst_stride = (cw as usize) * 4;
+
+    for row in 0..copy_h {
+        let s_off = (src_y0 + row) * src_stride + src_x0 * 4;
+        let d_off = ((dst_y0 as usize) + row) * dst_stride + (dst_x0 as usize) * 4;
+        let s_slice = &frame.pixels[s_off..s_off + copy_w * 4];
+        let d_slice = &mut canvas[d_off..d_off + copy_w * 4];
+        if !blend_alpha {
+            d_slice.copy_from_slice(s_slice);
+        } else {
+            for (sp, dp) in s_slice
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(d_slice.as_chunks_mut::<4>().0.iter_mut())
+            {
+                let a = u16::from(sp[3]);
+                if a == 255 {
+                    *dp = *sp;
+                } else if a > 0 {
+                    // Wayland ARGB8888 is premultiplied: out = src + dst * (1 - a).
+                    let inv = 255 - a;
+                    dp[0] = sp[0].saturating_add(((u16::from(dp[0]) * inv) / 255) as u8);
+                    dp[1] = sp[1].saturating_add(((u16::from(dp[1]) * inv) / 255) as u8);
+                    dp[2] = sp[2].saturating_add(((u16::from(dp[2]) * inv) / 255) as u8);
+                    dp[3] = 0xFF;
+                }
+            }
+        }
     }
 }
 
@@ -2343,6 +2900,386 @@ mod tests {
             }
         }
         assert!(saw_release && saw_frame_done && saw_resize && saw_click && saw_key && saw_close);
+
+        drop(client);
+        host_thread.join().unwrap();
+        drop(bridge);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_wayland_subsurface_compositing_and_buffer_release() {
+        // Simulates Chromium's Ozone Wayland architecture:
+        // root xdg_toplevel surface gets a 1x1 dummy buffer while its child wl_subsurface
+        // at (0, 0) carries the real 8x8 window content.
+        let tmp_dir =
+            std::env::temp_dir().join(format!("hsl-wayland-sub-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let host_sock = tmp_dir.join("host.sock");
+        let wl_sock = tmp_dir.join("wayland-0");
+
+        let host_listener = UnixListener::bind(&host_sock).unwrap();
+        let host_thread = thread::spawn(move || {
+            let (mut s, _) = host_listener.accept().unwrap();
+            let _ = read_gui_guest_msg(&mut s).unwrap();
+            write_gui_host_msg(
+                &mut s,
+                &GuiHostMsg::HelloAck {
+                    version: GUI_PROTOCOL_VERSION,
+                    ok: true,
+                    screen_width: 1440,
+                    screen_height: 900,
+                },
+            )
+            .unwrap();
+            let create = read_gui_guest_msg(&mut s).unwrap();
+            match create {
+                GuiGuestMsg::WindowCreate { width, height, .. } => {
+                    assert_eq!((width, height), (8, 8));
+                }
+                other => panic!("expected WindowCreate(8,8), got {other:?}"),
+            }
+            let frame = read_gui_guest_msg(&mut s).unwrap();
+            match frame {
+                GuiGuestMsg::WindowFrame {
+                    buf_width,
+                    buf_height,
+                    pixels,
+                    ..
+                } => {
+                    assert_eq!((buf_width, buf_height), (8, 8));
+                    assert_eq!(&pixels[0..4], &[0x11, 0x22, 0x33, 0xFF]);
+                }
+                other => panic!("expected WindowFrame, got {other:?}"),
+            }
+        });
+
+        let bridge =
+            WaylandBridge::start(wl_sock.clone(), GuiHostEndpoint::Unix(host_sock)).unwrap();
+        let client = UnixStream::connect(&wl_sock).unwrap();
+        let cfd = client.as_raw_fd();
+
+        // Bind compositor(10), shm(11), xdg_wm_base(12), subcompositor(13), output(14)
+        let mut reg = WlMsgWriter::new(1, 1);
+        reg.u32(2);
+        send_with_opt_fd(cfd, &reg.finish(), None).unwrap();
+        for _ in 0..8 {
+            let _ = wl_recv_one(cfd);
+        }
+        for (g, iface, ver, id) in [
+            (GLOBAL_COMPOSITOR, "wl_compositor", 4, 10),
+            (GLOBAL_SHM, "wl_shm", 1, 11),
+            (GLOBAL_XDG_WM_BASE, "xdg_wm_base", 2, 12),
+            (GLOBAL_SUBCOMPOSITOR, "wl_subcompositor", 1, 13),
+            (GLOBAL_OUTPUT, "wl_output", 2, 14),
+        ] {
+            let mut b = WlMsgWriter::new(2, 0);
+            b.u32(g).string(iface).u32(ver).u32(id);
+            send_with_opt_fd(cfd, &b.finish(), None).unwrap();
+        }
+        // Drain shm formats (2) + output events (4)
+        for _ in 0..6 {
+            let _ = wl_recv_one(cfd);
+        }
+
+        // Create root surface(20) -> xdg_surface(21) -> xdg_toplevel(22), initial commit
+        let mut cs = WlMsgWriter::new(10, 0);
+        cs.u32(20);
+        send_with_opt_fd(cfd, &cs.finish(), None).unwrap();
+        let mut gx = WlMsgWriter::new(12, 2);
+        gx.u32(21).u32(20);
+        send_with_opt_fd(cfd, &gx.finish(), None).unwrap();
+        let mut gt = WlMsgWriter::new(21, 1);
+        gt.u32(22);
+        send_with_opt_fd(cfd, &gt.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(20, 6).finish(), None).unwrap();
+
+        // Wait for wl_surface.enter(14) + xdg_toplevel.configure + xdg_surface.configure
+        let mut saw_enter = false;
+        loop {
+            let (oid, op, _, _) = wl_recv_one(cfd);
+            if oid == 20 && op == 0 {
+                saw_enter = true;
+            }
+            if oid == 21 && op == 0 {
+                break;
+            }
+        }
+        assert!(saw_enter, "root surface must receive wl_surface.enter");
+
+        // Create child surface(23) + subsurface(24, surf=23, parent=20)
+        let mut cs2 = WlMsgWriter::new(10, 0);
+        cs2.u32(23);
+        send_with_opt_fd(cfd, &cs2.finish(), None).unwrap();
+        let mut gsub = WlMsgWriter::new(13, 1);
+        gsub.u32(24).u32(23).u32(20);
+        send_with_opt_fd(cfd, &gsub.finish(), None).unwrap();
+
+        // Create SHM pool(30) with 1x1 dummy (buf 31) and 8x8 content (buf 32)
+        let memfd_raw = unsafe {
+            libc::syscall(
+                libc::SYS_memfd_create,
+                c"wl-sub-test".as_ptr(),
+                libc::MFD_CLOEXEC,
+            ) as RawFd
+        };
+        let memfd = unsafe { OwnedFd::from_raw_fd(memfd_raw) };
+        let mut pool_bytes = vec![0u8; 4 + 8 * 8 * 4];
+        for px in pool_bytes[4..].as_chunks_mut::<4>().0 {
+            *px = [0x11, 0x22, 0x33, 0xFF];
+        }
+        let _ = unsafe {
+            libc::write(
+                memfd.as_raw_fd(),
+                pool_bytes.as_ptr().cast(),
+                pool_bytes.len(),
+            )
+        };
+
+        let mut cp = WlMsgWriter::new(11, 0);
+        cp.u32(30).i32(pool_bytes.len() as i32);
+        send_with_opt_fd(cfd, &cp.finish(), Some(memfd.as_raw_fd())).unwrap();
+        let mut b1 = WlMsgWriter::new(30, 0);
+        b1.u32(31)
+            .i32(0)
+            .i32(1)
+            .i32(1)
+            .i32(4)
+            .u32(WL_SHM_FORMAT_ARGB8888);
+        send_with_opt_fd(cfd, &b1.finish(), None).unwrap();
+        let mut b2 = WlMsgWriter::new(30, 0);
+        b2.u32(32)
+            .i32(4)
+            .i32(8)
+            .i32(8)
+            .i32(32)
+            .u32(WL_SHM_FORMAT_XRGB8888);
+        send_with_opt_fd(cfd, &b2.finish(), None).unwrap();
+
+        // Destroy wl_shm_pool#30 BEFORE committing wl_buffers (Chromium's exact Wayland idiom!):
+        // outstanding wl_buffers must keep the mmap alive until wl_buffer.destroy.
+        send_with_opt_fd(cfd, &WlMsgWriter::new(30, 1).finish(), None).unwrap();
+        let (del_oid, del_op, _, _) = wl_recv_one(cfd);
+        assert_eq!(
+            (del_oid, del_op),
+            (1, 1),
+            "expected delete_id for destroyed pool"
+        );
+
+        // Attach 1x1 dummy to root(20) and commit (must release buf 31 without creating 1x1 window)
+        let mut a1 = WlMsgWriter::new(20, 1);
+        a1.u32(31).i32(0).i32(0);
+        send_with_opt_fd(cfd, &a1.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(20, 6).finish(), None).unwrap();
+        let (oid, op, _, _) = wl_recv_one(cfd);
+        assert_eq!((oid, op), (31, 0), "root 1x1 dummy buffer must be released");
+
+        // Attach 8x8 content to child subsurface(23) and commit -> triggers WindowCreate(8,8) + Frame + release(32)!
+        let mut a2 = WlMsgWriter::new(23, 1);
+        a2.u32(32).i32(0).i32(0);
+        send_with_opt_fd(cfd, &a2.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(23, 6).finish(), None).unwrap();
+        let (oid, op, _, _) = wl_recv_one(cfd);
+        assert_eq!((oid, op), (32, 0), "subsurface buffer must be released");
+
+        drop(client);
+        host_thread.join().unwrap();
+        drop(bridge);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_wayland_window_geometry_cropping_and_popup_gating() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("hsl-wayland-geom-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let host_sock = tmp_dir.join("host.sock");
+        let wl_sock = tmp_dir.join("wayland-0");
+
+        let host_listener = UnixListener::bind(&host_sock).unwrap();
+        let host_thread = thread::spawn(move || {
+            let (mut s, _) = host_listener.accept().unwrap();
+            let _ = read_gui_guest_msg(&mut s).unwrap();
+            write_gui_host_msg(
+                &mut s,
+                &GuiHostMsg::HelloAck {
+                    version: GUI_PROTOCOL_VERSION,
+                    ok: true,
+                    screen_width: 1440,
+                    screen_height: 900,
+                },
+            )
+            .unwrap();
+            let create = read_gui_guest_msg(&mut s).unwrap();
+            match create {
+                GuiGuestMsg::WindowCreate {
+                    window_id,
+                    width,
+                    height,
+                    ..
+                } => {
+                    assert_eq!((width, height), (10, 8));
+                    let frame = read_gui_guest_msg(&mut s).unwrap();
+                    match frame {
+                        GuiGuestMsg::WindowFrame {
+                            buf_width,
+                            buf_height,
+                            pixels,
+                            ..
+                        } => {
+                            assert_eq!((buf_width, buf_height), (10, 8));
+                            assert_eq!(&pixels[0..4], &[0x44, 0x55, 0x66, 0xFF]);
+                        }
+                        other => panic!("expected WindowFrame, got {other:?}"),
+                    }
+                    write_gui_host_msg(
+                        &mut s,
+                        &GuiHostMsg::PointerMotion {
+                            window_id,
+                            x: 5.0,
+                            y: 7.0,
+                        },
+                    )
+                    .unwrap();
+                }
+                other => panic!("expected WindowCreate(10,8), got {other:?}"),
+            }
+            let _ = read_gui_guest_msg(&mut s);
+        });
+
+        let bridge =
+            WaylandBridge::start(wl_sock.clone(), GuiHostEndpoint::Unix(host_sock)).unwrap();
+        let client = UnixStream::connect(&wl_sock).unwrap();
+        let cfd = client.as_raw_fd();
+
+        let mut reg = WlMsgWriter::new(1, 1);
+        reg.u32(2);
+        send_with_opt_fd(cfd, &reg.finish(), None).unwrap();
+        for _ in 0..8 {
+            let _ = wl_recv_one(cfd);
+        }
+        for (g, iface, ver, id) in [
+            (GLOBAL_COMPOSITOR, "wl_compositor", 4, 10),
+            (GLOBAL_SHM, "wl_shm", 1, 11),
+            (GLOBAL_XDG_WM_BASE, "xdg_wm_base", 2, 12),
+            (GLOBAL_SEAT, "wl_seat", 5, 13),
+        ] {
+            let mut b = WlMsgWriter::new(2, 0);
+            b.u32(g).string(iface).u32(ver).u32(id);
+            send_with_opt_fd(cfd, &b.finish(), None).unwrap();
+        }
+        for _ in 0..4 {
+            let _ = wl_recv_one(cfd);
+        }
+        let mut gp = WlMsgWriter::new(13, 0);
+        gp.u32(14);
+        send_with_opt_fd(cfd, &gp.finish(), None).unwrap();
+
+        let mut cs = WlMsgWriter::new(10, 0);
+        cs.u32(20);
+        send_with_opt_fd(cfd, &cs.finish(), None).unwrap();
+        let mut gx = WlMsgWriter::new(12, 2);
+        gx.u32(21).u32(20);
+        send_with_opt_fd(cfd, &gx.finish(), None).unwrap();
+        let mut gt = WlMsgWriter::new(21, 1);
+        gt.u32(22);
+        send_with_opt_fd(cfd, &gt.finish(), None).unwrap();
+        let mut wg = WlMsgWriter::new(21, 3);
+        wg.i32(2).i32(1).i32(10).i32(8);
+        send_with_opt_fd(cfd, &wg.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(20, 6).finish(), None).unwrap();
+        let _ = wl_recv_one(cfd);
+        let _ = wl_recv_one(cfd);
+
+        let mut cs_p = WlMsgWriter::new(10, 0);
+        cs_p.u32(23);
+        send_with_opt_fd(cfd, &cs_p.finish(), None).unwrap();
+        let mut gx_p = WlMsgWriter::new(12, 2);
+        gx_p.u32(24).u32(23);
+        send_with_opt_fd(cfd, &gx_p.finish(), None).unwrap();
+        let mut pos = WlMsgWriter::new(12, 1);
+        pos.u32(25);
+        send_with_opt_fd(cfd, &pos.finish(), None).unwrap();
+        let mut pop = WlMsgWriter::new(24, 2);
+        pop.u32(26).u32(21).u32(25);
+        send_with_opt_fd(cfd, &pop.finish(), None).unwrap();
+        let _ = wl_recv_one(cfd);
+        let _ = wl_recv_one(cfd);
+
+        let memfd_raw = unsafe {
+            libc::syscall(
+                libc::SYS_memfd_create,
+                c"wl-geom-test".as_ptr(),
+                libc::MFD_CLOEXEC,
+            ) as RawFd
+        };
+        let memfd = unsafe { OwnedFd::from_raw_fd(memfd_raw) };
+        let pop_bytes = 4 * 4 * 4;
+        let root_w = 14usize;
+        let root_h = 11usize;
+        let mut pool_bytes = vec![0u8; pop_bytes + root_w * root_h * 4];
+        for y in 1..9 {
+            for x in 2..12 {
+                let off = pop_bytes + (y * root_w + x) * 4;
+                pool_bytes[off..off + 4].copy_from_slice(&[0x44, 0x55, 0x66, 0xFF]);
+            }
+        }
+        let _ = unsafe {
+            libc::write(
+                memfd.as_raw_fd(),
+                pool_bytes.as_ptr().cast(),
+                pool_bytes.len(),
+            )
+        };
+        let mut cp = WlMsgWriter::new(11, 0);
+        cp.u32(30).i32(pool_bytes.len() as i32);
+        send_with_opt_fd(cfd, &cp.finish(), Some(memfd.as_raw_fd())).unwrap();
+        let mut bp = WlMsgWriter::new(30, 0);
+        bp.u32(31)
+            .i32(0)
+            .i32(4)
+            .i32(4)
+            .i32(16)
+            .u32(WL_SHM_FORMAT_ARGB8888);
+        send_with_opt_fd(cfd, &bp.finish(), None).unwrap();
+        let mut br = WlMsgWriter::new(30, 0);
+        br.u32(32)
+            .i32(pop_bytes as i32)
+            .i32(root_w as i32)
+            .i32(root_h as i32)
+            .i32((root_w * 4) as i32)
+            .u32(WL_SHM_FORMAT_ARGB8888);
+        send_with_opt_fd(cfd, &br.finish(), None).unwrap();
+
+        let mut ap = WlMsgWriter::new(23, 1);
+        ap.u32(31).i32(0).i32(0);
+        send_with_opt_fd(cfd, &ap.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(23, 6).finish(), None).unwrap();
+        assert_eq!(wl_recv_one(cfd).0, 31);
+
+        send_with_opt_fd(cfd, &WlMsgWriter::new(26, 0).finish(), None).unwrap();
+        let _ = wl_recv_one(cfd);
+        let mut ar = WlMsgWriter::new(20, 1);
+        ar.u32(32).i32(0).i32(0);
+        send_with_opt_fd(cfd, &ar.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(20, 6).finish(), None).unwrap();
+
+        let mut saw_shifted_motion = false;
+        for _ in 0..8 {
+            let (oid, op, payload, _) = wl_recv_one(cfd);
+            if oid == 14 && op == 2 {
+                let mut r = WlArgReader::new(&payload);
+                let _ts = r.u32().unwrap();
+                let fx = r.i32().unwrap();
+                let fy = r.i32().unwrap();
+                assert_eq!((fx, fy), (7 * 256, 8 * 256));
+                saw_shifted_motion = true;
+                break;
+            }
+        }
+        assert!(saw_shifted_motion);
 
         drop(client);
         host_thread.join().unwrap();

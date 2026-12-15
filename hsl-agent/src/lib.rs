@@ -698,11 +698,13 @@ fn build_base_command(
         let wl_sock = xdg_dir.join(wayland::DEFAULT_WAYLAND_DISPLAY);
         if wl_sock.exists() {
             cmd.env("XDG_RUNTIME_DIR", xdg_dir);
+            cmd.env("XDG_SESSION_TYPE", "wayland");
             cmd.env("WAYLAND_DISPLAY", wayland::DEFAULT_WAYLAND_DISPLAY);
             cmd.env("GDK_BACKEND", "wayland");
             cmd.env("QT_QPA_PLATFORM", "wayland");
             cmd.env("SDL_VIDEODRIVER", "wayland");
             cmd.env("MOZ_ENABLE_WAYLAND", "1");
+            cmd.env("ELECTRON_OZONE_PLATFORM_HINT", "wayland");
         }
         if Path::new("/tmp/.X11-unix/X0").exists() {
             cmd.env("DISPLAY", ":0");

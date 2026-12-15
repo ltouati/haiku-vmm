@@ -156,6 +156,20 @@ fn bootstrap_guest_init() -> Option<GuestUser> {
     run_best_effort("mount", &["-t", "sysfs", "sysfs", "/sys"]);
     run_best_effort("mount", &["-t", "devpts", "devpts", "/dev/pts"]);
     run_best_effort("mount", &["-t", "tmpfs", "tmpfs", "/dev/shm"]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        for (target, link) in [
+            ("/proc/self/fd", "/dev/fd"),
+            ("/proc/self/fd/0", "/dev/stdin"),
+            ("/proc/self/fd/1", "/dev/stdout"),
+            ("/proc/self/fd/2", "/dev/stderr"),
+        ] {
+            if !Path::new(link).exists() {
+                let _ = symlink(target, link);
+            }
+        }
+    }
     maybe_auto_resize_root();
     #[cfg(unix)]
     {
