@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
+use hsl::provision::{DEFAULT_DISK_SIZE_GB, convert_raw_to_qcow2};
 use hsl::shortcuts::{
     DEFAULT_DAEMON_AUTOSTART_SCRIPT, DEFAULT_DESKBAR_APPS_DIR, DEFAULT_SHORTCUT_SUBMENU,
     ShortcutSpec, create_shortcut, list_shortcuts, remove_shortcut, sync_desktop_entries,
@@ -72,6 +73,14 @@ struct Args {
     /// With `--sync-shortcuts`, remove previously synced shortcuts whose `.desktop` file disappeared
     #[arg(long)]
     prune: bool,
+
+    /// Convert a raw `.ext4` disk image into a thin-provisioned QCOW2 virtual disk
+    #[arg(long, num_args = 2, value_names = ["RAW", "QCOW2"])]
+    convert_disk: Option<Vec<PathBuf>>,
+
+    /// Virtual size in GiB for `--convert-disk` (default: 64)
+    #[arg(long, default_value_t = DEFAULT_DISK_SIZE_GB)]
+    disk_size_gb: u64,
 
     /// Command and arguments to execute inside Linux (omit for interactive login shell)
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -153,6 +162,33 @@ done
 
 fn main() -> ExitCode {
     let args = Args::parse();
+
+    if let Some(paths) = args.convert_disk {
+        let raw = &paths[0];
+        let out = &paths[1];
+        println!(
+            "Converting '{}' -> thin {} GiB QCOW2 '{}'...",
+            raw.display(),
+            args.disk_size_gb,
+            out.display()
+        );
+        return match convert_raw_to_qcow2(raw, out, args.disk_size_gb) {
+            Ok(host_bytes) => {
+                println!(
+                    "Done: '{}' ({} MiB on host, {} GiB virtual)",
+                    out.display(),
+                    host_bytes / (1024 * 1024),
+                    args.disk_size_gb
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("hsl --convert-disk failed: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
     let sock = resolve_socket_path(args.socket);
 
     if args.list_shortcuts {
@@ -282,7 +318,11 @@ fn main() -> ExitCode {
 
     let interactive_shell = args.command.is_empty();
     let argv = if interactive_shell {
-        vec!["/bin/bash".to_string(), "-l".to_string()]
+        vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "if [ -x /bin/bash ]; then exec /bin/bash -l; else exec /bin/sh -l; fi".to_string(),
+        ]
     } else {
         args.command
     };

@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 libc = "1.0.0-alpha.1"
+qcow2 = { path = "../qcow2" }
 bitflags = "2.10.0"
 vm-memory = { version = "0.18", features = ["backend-mmap"] }
 log = "0.4"

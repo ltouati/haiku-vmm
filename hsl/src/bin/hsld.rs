@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use hsl::launcher::{VmmCliConfig, VmmCliLauncher};
+use hsl::provision::{DEFAULT_CACHE_DIR, DEFAULT_DISK_SIZE_GB, Distro, ProvisionConfig};
 use hsl::shortcuts::{DEFAULT_DAEMON_AUTOSTART_SCRIPT, write_daemon_autostart_script};
 use hsl::{DEFAULT_SOCKET_PATH, DaemonConfig, HslDaemon};
 use hsl_proto::DEFAULT_AGENT_PORT;
@@ -109,6 +110,34 @@ struct Args {
     /// Do not update `/boot/home/config/settings/hsl/start-hsld.sh` for Deskbar auto-start
     #[arg(long)]
     no_save_autostart: bool,
+
+    /// Virtual size in GiB when auto-creating a thin-provisioned QCOW2 disk on first boot
+    #[arg(long, default_value_t = DEFAULT_DISK_SIZE_GB)]
+    disk_size_gb: u64,
+
+    /// Linux distro to auto-download on first boot if `--disk` does not exist (`ubuntu` or `alpine`)
+    #[arg(long, default_value = "ubuntu")]
+    distro: String,
+
+    /// Optional local Linux rootfs tarball (`.tar.gz`/`.tar.xz`/`.tar`) for offline first-boot creation
+    #[arg(long)]
+    rootfs_tar: Option<PathBuf>,
+
+    /// Path to bootstrap initramfs (`hsl-bootstrap.cpio.gz`) for first-boot formatting (defaults next to `vmm-cli`)
+    #[arg(long)]
+    bootstrap_initrd: Option<PathBuf>,
+
+    /// Path to static Linux `hsl-agent` binary installed on first boot (defaults next to `vmm-cli`)
+    #[arg(long)]
+    hsl_agent: Option<PathBuf>,
+
+    /// Optional raw `.ext4` image to import into a thin-provisioned QCOW2 if `--disk` does not exist
+    #[arg(long)]
+    import_raw: Option<PathBuf>,
+
+    /// Cache directory for downloaded Linux rootfs tarballs
+    #[arg(long, default_value = DEFAULT_CACHE_DIR)]
+    cache_dir: PathBuf,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -121,13 +150,36 @@ fn main() -> anyhow::Result<()> {
     if !(1..=15).contains(&args.cpus) {
         anyhow::bail!("--cpus must be between 1 and 15");
     }
+    if !(1..=16_384).contains(&args.disk_size_gb) {
+        anyhow::bail!("--disk-size-gb must be between 1 and 16384");
+    }
+    let distro = Distro::parse(&args.distro)?;
 
     let vmm_cli_abs = absolutize(&args.vmm_cli);
+    let vmm_dir = vmm_cli_abs
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
     let kernel_abs = absolutize(&args.kernel);
     let disk_abs = absolutize(&args.disk);
     let share_abs = absolutize(&args.share);
     let hsl_gui_abs = absolutize(&args.hsl_gui);
     let cloud_init_abs = args.cloud_init.as_ref().map(absolutize);
+    let rootfs_tar_abs = args.rootfs_tar.as_ref().map(absolutize);
+    let bootstrap_initrd_abs = args
+        .bootstrap_initrd
+        .as_ref()
+        .map(absolutize)
+        .unwrap_or_else(|| vmm_dir.join("hsl-bootstrap.cpio.gz"));
+    let hsl_agent_abs = args
+        .hsl_agent
+        .as_ref()
+        .map(absolutize)
+        .unwrap_or_else(|| vmm_dir.join("hsl-agent"));
+    let wl_demo_cand = vmm_dir.join("wl_demo");
+    let wl_demo_abs = wl_demo_cand.is_file().then_some(wl_demo_cand);
+    let import_raw_abs = args.import_raw.as_ref().map(absolutize);
+    let cache_dir_abs = absolutize(&args.cache_dir);
 
     if !args.no_save_autostart {
         let mut saved_args = vec![
@@ -179,6 +231,24 @@ fn main() -> anyhow::Result<()> {
             saved_args.push("--gui-port".into());
             saved_args.push(args.gui_port.to_string());
         }
+        saved_args.push("--disk-size-gb".into());
+        saved_args.push(args.disk_size_gb.to_string());
+        saved_args.push("--distro".into());
+        saved_args.push(distro.as_str().into());
+        saved_args.push("--bootstrap-initrd".into());
+        saved_args.push(bootstrap_initrd_abs.to_string_lossy().into_owned());
+        saved_args.push("--hsl-agent".into());
+        saved_args.push(hsl_agent_abs.to_string_lossy().into_owned());
+        saved_args.push("--cache-dir".into());
+        saved_args.push(cache_dir_abs.to_string_lossy().into_owned());
+        if let Some(rt) = rootfs_tar_abs.as_ref() {
+            saved_args.push("--rootfs-tar".into());
+            saved_args.push(rt.to_string_lossy().into_owned());
+        }
+        if let Some(ir) = import_raw_abs.as_ref() {
+            saved_args.push("--import-raw".into());
+            saved_args.push(ir.to_string_lossy().into_owned());
+        }
         if let Ok(self_exe) = std::env::current_exe().and_then(std::fs::canonicalize) {
             let _ = write_daemon_autostart_script(
                 std::path::Path::new(DEFAULT_DAEMON_AUTOSTART_SCRIPT),
@@ -198,6 +268,21 @@ fn main() -> anyhow::Result<()> {
     } else {
         None
     };
+    let provision_cfg = ProvisionConfig {
+        vmm_cli: vmm_cli_abs.clone(),
+        kernel: kernel_abs.clone(),
+        disk: disk_abs.clone(),
+        disk_size_gb: args.disk_size_gb,
+        memory_mib: args.memory,
+        distro,
+        rootfs_tar: rootfs_tar_abs,
+        bootstrap_initrd: bootstrap_initrd_abs,
+        hsl_agent: hsl_agent_abs,
+        wl_demo: wl_demo_abs,
+        import_raw: import_raw_abs,
+        cache_dir: cache_dir_abs,
+        log_file: args.vmm_log.clone(),
+    };
     let launcher = Arc::new(VmmCliLauncher::new(VmmCliConfig {
         vmm_cli: vmm_cli_abs,
         kernel: kernel_abs,
@@ -216,6 +301,7 @@ fn main() -> anyhow::Result<()> {
         gui_binary: if args.gui { Some(hsl_gui_abs) } else { None },
         gui_port: args.gui_port,
         log_file: args.vmm_log,
+        provision: Some(provision_cfg),
     }));
 
     let idle_timeout = if args.idle_timeout == 0 {

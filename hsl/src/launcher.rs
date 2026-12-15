@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::provision::ProvisionConfig;
 use crate::{AgentEndpoint, PortForwardSink, RunningVm, VmLauncher};
 
 /// Derive the host Unix socket path `VirtioVsock` connects to when the guest
@@ -39,6 +40,7 @@ pub struct VmmCliConfig {
     pub gui_binary: Option<PathBuf>,
     pub gui_port: u16,
     pub log_file: Option<PathBuf>,
+    pub provision: Option<ProvisionConfig>,
 }
 
 pub struct VmmCliLauncher {
@@ -143,6 +145,12 @@ impl Drop for ChildRunningVm {
 
 impl VmLauncher for VmmCliLauncher {
     fn launch(&self) -> anyhow::Result<Box<dyn RunningVm>> {
+        if !self.cfg.disk.exists()
+            && let Some(prov) = self.cfg.provision.as_ref()
+        {
+            crate::provision::ensure_disk_provisioned(prov)?;
+        }
+
         let mut gui_child: Option<Child> = None;
         let mut gui_socket: Option<PathBuf> = None;
         if let (Some(gui_bin), Some(vsock_path)) =

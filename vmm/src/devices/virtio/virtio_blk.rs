@@ -46,9 +46,10 @@ struct SharedState<B: HypervisorBackend> {
     guest_mem: Option<GuestMemoryMmap>,
 }
 
-/// Backing storage for `BlockDevice`: either a read-write host file or a read-only in-memory image.
+/// Backing storage for `BlockDevice`: raw host file, thin-provisioned QCOW2 image, or read-only memory.
 enum BlockBacking {
     File(File),
+    Qcow2(qcow2::Qcow2Image),
     MemoryReadOnly(Vec<u8>),
 }
 
@@ -61,9 +62,28 @@ pub struct BlockDevice<B: HypervisorBackend> {
 
 impl<B: HypervisorBackend> BlockDevice<B> {
     pub fn new(disk_file: File) -> anyhow::Result<Self> {
+        if qcow2::is_qcow2_file(&disk_file)? {
+            let img = qcow2::Qcow2Image::open(disk_file, false)?;
+            let virtual_size = img.virtual_size();
+            let host_size = img.host_size().unwrap_or(0);
+            let discard_align =
+                (img.cluster_size() >> SECTOR_SHIFT).clamp(1, u64::from(u32::MAX)) as u32;
+            log::info!(
+                "VirtIO Block: opened thin-provisioned QCOW2 disk (virtual={} MiB, host={} KiB, cluster={} KiB)",
+                virtual_size / (1024 * 1024),
+                host_size / 1024,
+                img.cluster_size() / 1024
+            );
+            return Self::from_backing(
+                BlockBacking::Qcow2(img),
+                virtual_size,
+                false,
+                discard_align,
+            );
+        }
         let metadata = disk_file.metadata()?;
         let disk_size = metadata.len();
-        Self::from_backing(BlockBacking::File(disk_file), disk_size, false)
+        Self::from_backing(BlockBacking::File(disk_file), disk_size, false, 8)
     }
 
     /// Create a read-only (`VIRTIO_BLK_F_RO`) in-memory VirtIO block device (e.g. CIDATA seed ISO).
@@ -74,13 +94,14 @@ impl<B: HypervisorBackend> BlockDevice<B> {
             image.resize(image.len() + (512 - rem), 0);
         }
         let disk_size = image.len() as u64;
-        Self::from_backing(BlockBacking::MemoryReadOnly(image), disk_size, true)
+        Self::from_backing(BlockBacking::MemoryReadOnly(image), disk_size, true, 0)
     }
 
     fn from_backing(
         backing: BlockBacking,
         disk_size: u64,
         read_only: bool,
+        discard_sector_alignment: u32,
     ) -> anyhow::Result<Self> {
         let mut queues = Vec::new();
         queues.push(Queue::new(256).map_err(|e| anyhow::anyhow!("Failed to create queue: {e:?}"))?);
@@ -94,7 +115,11 @@ impl<B: HypervisorBackend> BlockDevice<B> {
             num_queues: 1u16.to_le(),
             max_discard_sectors: if read_only { 0 } else { 2_097_152u32.to_le() },
             max_discard_seg: if read_only { 0 } else { 16u32.to_le() },
-            discard_sector_alignment: if read_only { 0 } else { 8u32.to_le() },
+            discard_sector_alignment: if read_only {
+                0
+            } else {
+                discard_sector_alignment.to_le()
+            },
             ..Default::default()
         };
 
@@ -244,6 +269,19 @@ impl<B: HypervisorBackend> BlockDevice<B> {
                                     break;
                                 }
                             }
+                            BlockBacking::Qcow2(img) => {
+                                let mut buf = vec![0u8; *len as usize];
+                                if let Err(e) = img.read_at(seg_off, &mut buf) {
+                                    log::error!("QCOW2 read failed at offset {seg_off}: {e}");
+                                    status = VIRTIO_BLK_S_IOERR;
+                                    break;
+                                }
+                                if let Err(e) = mem.write_slice(&buf, *addr) {
+                                    log::error!("Guest write failed: {e:?}");
+                                    status = VIRTIO_BLK_S_IOERR;
+                                    break;
+                                }
+                            }
                             BlockBacking::MemoryReadOnly(image) => {
                                 let Some(start) = usize::try_from(seg_off).ok() else {
                                     status = VIRTIO_BLK_S_IOERR;
@@ -301,15 +339,45 @@ impl<B: HypervisorBackend> BlockDevice<B> {
                     }
                     total_bytes = total_written as u32;
                 }
-            },
-            RequestType::Flush => {
-                if let BlockBacking::File(disk_file) = backing
-                    && let Err(e) = disk_file.sync_all()
-                {
-                    log::error!("Flush failed: {e}");
-                    status = VIRTIO_BLK_S_IOERR;
+                BlockBacking::Qcow2(img) => {
+                    let Some(offset) = request.sector.checked_mul(1u64 << SECTOR_SHIFT) else {
+                        let _ = mem.write_obj(VIRTIO_BLK_S_IOERR as u8, request.status_addr);
+                        return (1, VIRTIO_BLK_S_IOERR as u8);
+                    };
+                    let mut total_written = 0u64;
+
+                    for segment in &request.data_segments {
+                        if let DataSegment::Write { data } = segment {
+                            let Some(seg_off) = offset.checked_add(total_written) else {
+                                status = VIRTIO_BLK_S_IOERR;
+                                break;
+                            };
+                            if let Err(e) = img.write_at(seg_off, data) {
+                                log::error!("QCOW2 write failed at offset {seg_off}: {e}");
+                                status = VIRTIO_BLK_S_IOERR;
+                                break;
+                            }
+                            total_written += data.len() as u64;
+                        }
+                    }
+                    total_bytes = total_written as u32;
                 }
-            }
+            },
+            RequestType::Flush => match backing {
+                BlockBacking::File(disk_file) => {
+                    if let Err(e) = disk_file.sync_all() {
+                        log::error!("Flush failed: {e}");
+                        status = VIRTIO_BLK_S_IOERR;
+                    }
+                }
+                BlockBacking::Qcow2(img) => {
+                    if let Err(e) = img.flush() {
+                        log::error!("QCOW2 flush failed: {e}");
+                        status = VIRTIO_BLK_S_IOERR;
+                    }
+                }
+                BlockBacking::MemoryReadOnly(_) => {}
+            },
             RequestType::Discard => {
                 status = Self::process_discard(backing, &request.data_segments);
             }
@@ -333,13 +401,16 @@ impl<B: HypervisorBackend> BlockDevice<B> {
     }
 
     fn process_discard(backing: &mut BlockBacking, segments: &[DataSegment]) -> u32 {
-        let BlockBacking::File(disk_file) = backing else {
-            log::warn!("VirtIO Block: rejected DISCARD on read-only device");
-            return VIRTIO_BLK_S_IOERR;
-        };
-
-        let Ok(file_len) = disk_file.metadata().map(|m| m.len()) else {
-            return VIRTIO_BLK_S_IOERR;
+        let disk_len = match backing {
+            BlockBacking::File(disk_file) => match disk_file.metadata() {
+                Ok(m) => m.len(),
+                Err(_) => return VIRTIO_BLK_S_IOERR,
+            },
+            BlockBacking::Qcow2(img) => img.virtual_size(),
+            BlockBacking::MemoryReadOnly(_) => {
+                log::warn!("VirtIO Block: rejected DISCARD on read-only device");
+                return VIRTIO_BLK_S_IOERR;
+            }
         };
 
         let mut payload = Vec::new();
@@ -353,7 +424,7 @@ impl<B: HypervisorBackend> BlockDevice<B> {
             return VIRTIO_BLK_S_IOERR;
         }
 
-        // First validate all descriptors atomically before punching any hole.
+        // First validate all descriptors atomically before modifying any backing storage.
         let mut ranges = Vec::with_capacity(payload.len() / 16);
         let (chunks, _) = payload.as_chunks::<16>();
         for chunk in chunks {
@@ -375,7 +446,7 @@ impl<B: HypervisorBackend> BlockDevice<B> {
             let Some(byte_end) = byte_offset.checked_add(byte_len) else {
                 return VIRTIO_BLK_S_IOERR;
             };
-            if byte_end > file_len {
+            if byte_end > disk_len {
                 return VIRTIO_BLK_S_IOERR;
             }
             if byte_len > 0 {
@@ -383,11 +454,26 @@ impl<B: HypervisorBackend> BlockDevice<B> {
             }
         }
 
-        for (byte_offset, byte_len) in ranges {
-            if let Err(e) = Self::punch_hole(disk_file, byte_offset, byte_len) {
-                log::error!("VirtIO Block DISCARD failed at {byte_offset}+{byte_len}: {e}");
-                return VIRTIO_BLK_S_IOERR;
+        match backing {
+            BlockBacking::File(disk_file) => {
+                for (byte_offset, byte_len) in ranges {
+                    if let Err(e) = Self::punch_hole(disk_file, byte_offset, byte_len) {
+                        log::error!("VirtIO Block DISCARD failed at {byte_offset}+{byte_len}: {e}");
+                        return VIRTIO_BLK_S_IOERR;
+                    }
+                }
             }
+            BlockBacking::Qcow2(img) => {
+                for (byte_offset, byte_len) in ranges {
+                    if let Err(e) = img.discard(byte_offset, byte_len) {
+                        log::error!(
+                            "VirtIO Block QCOW2 DISCARD failed at {byte_offset}+{byte_len}: {e}"
+                        );
+                        return VIRTIO_BLK_S_IOERR;
+                    }
+                }
+            }
+            BlockBacking::MemoryReadOnly(_) => return VIRTIO_BLK_S_IOERR,
         }
 
         VIRTIO_BLK_S_OK
@@ -419,10 +505,7 @@ impl<B: HypervisorBackend> BlockDevice<B> {
             return Ok(());
         }
         let err = std::io::Error::last_os_error();
-        if matches!(
-            err.raw_os_error(),
-            Some(libc::EOPNOTSUPP | libc::ENOSYS)
-        ) {
+        if matches!(err.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOSYS)) {
             return Ok(());
         }
         Err(err)
@@ -621,7 +704,8 @@ mod tests {
             }],
             read_error: false,
         };
-        let (used, status) = BlockDevice::<MockBackend>::process_parsed_request(&mut backing, &read_req, &mem);
+        let (used, status) =
+            BlockDevice::<MockBackend>::process_parsed_request(&mut backing, &read_req, &mem);
         assert_eq!(status, VIRTIO_BLK_S_OK as u8);
         assert_eq!(used, 513);
         let mut got = [0u8; 12];
@@ -639,7 +723,8 @@ mod tests {
             }],
             read_error: false,
         };
-        let (_, oob_status) = BlockDevice::<MockBackend>::process_parsed_request(&mut backing, &oob_req, &mem);
+        let (_, oob_status) =
+            BlockDevice::<MockBackend>::process_parsed_request(&mut backing, &oob_req, &mem);
         assert_eq!(oob_status, VIRTIO_BLK_S_IOERR as u8);
 
         // 3. Sector-to-byte shift overflow (1 << 55) must return IOERR, never wrap to sector 0
@@ -653,7 +738,8 @@ mod tests {
             }],
             read_error: false,
         };
-        let (_, ovf_status) = BlockDevice::<MockBackend>::process_parsed_request(&mut backing, &overflow_req, &mem);
+        let (_, ovf_status) =
+            BlockDevice::<MockBackend>::process_parsed_request(&mut backing, &overflow_req, &mem);
         assert_eq!(ovf_status, VIRTIO_BLK_S_IOERR as u8);
 
         // 4. Write to RO device must fail with IOERR
@@ -661,10 +747,13 @@ mod tests {
             request_type: RequestType::Out,
             sector: 0,
             status_addr: GuestAddress(0x102),
-            data_segments: vec![DataSegment::Write { data: vec![0xAA; 512] }],
+            data_segments: vec![DataSegment::Write {
+                data: vec![0xAA; 512],
+            }],
             read_error: false,
         };
-        let (_, w_status) = BlockDevice::<MockBackend>::process_parsed_request(&mut backing, &write_req, &mem);
+        let (_, w_status) =
+            BlockDevice::<MockBackend>::process_parsed_request(&mut backing, &write_req, &mem);
         assert_eq!(w_status, VIRTIO_BLK_S_IOERR as u8);
     }
 
@@ -686,9 +775,8 @@ mod tests {
                 0,
                 "RW file disk must advertise VIRTIO_BLK_F_DISCARD"
             );
-            let cfg: virtio_blk_config = unsafe {
-                std::ptr::read_unaligned(state.config.config_space.as_ptr().cast())
-            };
+            let cfg: virtio_blk_config =
+                unsafe { std::ptr::read_unaligned(state.config.config_space.as_ptr().cast()) };
             assert!(u32::from_le(cfg.max_discard_sectors) >= 1024);
             assert!(u32::from_le(cfg.max_discard_seg) >= 1);
             assert!(u32::from_le(cfg.discard_sector_alignment) >= 1);
@@ -790,7 +878,9 @@ mod tests {
             request_type: RequestType::Discard,
             sector: 0,
             status_addr: GuestAddress(0x104),
-            data_segments: vec![DataSegment::Write { data: vec![0u8; 12] }],
+            data_segments: vec![DataSegment::Write {
+                data: vec![0u8; 12],
+            }],
             read_error: false,
         };
         let (_, st) =
@@ -802,5 +892,103 @@ mod tests {
         let (_, st) =
             BlockDevice::<MockBackend>::process_parsed_request(&mut ro_backing, &ok_req, &mem);
         assert_eq!(st, VIRTIO_BLK_S_IOERR as u8);
+    }
+
+    #[test]
+    fn test_block_device_qcow2_auto_detect_io_and_discard() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("disk64g.qcow2");
+        let virtual_size = 64u64 * 1024 * 1024 * 1024;
+        drop(qcow2::Qcow2Image::create_empty(&path, virtual_size).unwrap());
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let dev = BlockDevice::<MockBackend>::new(file).unwrap();
+
+        {
+            let state = dev.state.lock().unwrap();
+            let cfg: virtio_blk_config =
+                unsafe { std::ptr::read_unaligned(state.config.config_space.as_ptr().cast()) };
+            assert_eq!(u64::from_le(cfg.capacity), virtual_size >> SECTOR_SHIFT);
+            assert_eq!(u32::from_le(cfg.discard_sector_alignment), 128); // 64 KiB clusters
+        }
+
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 131_072)]).unwrap();
+        let mut backing = dev.backing.lock().unwrap();
+        let init_host_size = std::fs::metadata(&path).unwrap().len();
+
+        // Write 64 KiB at sector 256 (offset 128 KiB).
+        let write_req = ParsedRequest {
+            request_type: RequestType::Out,
+            sector: 256,
+            status_addr: GuestAddress(0x100),
+            data_segments: vec![DataSegment::Write {
+                data: vec![0xA5u8; 65536],
+            }],
+            read_error: false,
+        };
+        let (_, st) =
+            BlockDevice::<MockBackend>::process_parsed_request(&mut backing, &write_req, &mem);
+        assert_eq!(st, VIRTIO_BLK_S_OK as u8);
+        let after_write = std::fs::metadata(&path).unwrap().len();
+        assert!(after_write > init_host_size);
+
+        // Read back and verify.
+        let read_req = ParsedRequest {
+            request_type: RequestType::In,
+            sector: 256,
+            status_addr: GuestAddress(0x101),
+            data_segments: vec![DataSegment::Read {
+                addr: GuestAddress(0x1000),
+                len: 4096,
+            }],
+            read_error: false,
+        };
+        let (used, st) =
+            BlockDevice::<MockBackend>::process_parsed_request(&mut backing, &read_req, &mem);
+        assert_eq!(st, VIRTIO_BLK_S_OK as u8);
+        assert_eq!(used, 4097);
+        let mut got = [0u8; 4096];
+        mem.read_slice(&mut got, GuestAddress(0x1000)).unwrap();
+        assert!(got.iter().all(|&b| b == 0xA5));
+
+        // Flush succeeds.
+        let flush_req = ParsedRequest {
+            request_type: RequestType::Flush,
+            sector: 0,
+            status_addr: GuestAddress(0x102),
+            data_segments: vec![],
+            read_error: false,
+        };
+        let (_, st) =
+            BlockDevice::<MockBackend>::process_parsed_request(&mut backing, &flush_req, &mem);
+        assert_eq!(st, VIRTIO_BLK_S_OK as u8);
+
+        // Discard those 128 sectors (64 KiB) -> host QCOW2 file shrinks back!
+        let mut dpay = Vec::with_capacity(16);
+        dpay.extend_from_slice(&256u64.to_le_bytes());
+        dpay.extend_from_slice(&128u32.to_le_bytes());
+        dpay.extend_from_slice(&0u32.to_le_bytes());
+        let discard_req = ParsedRequest {
+            request_type: RequestType::Discard,
+            sector: 0,
+            status_addr: GuestAddress(0x103),
+            data_segments: vec![DataSegment::Write { data: dpay }],
+            read_error: false,
+        };
+        let (_, st) =
+            BlockDevice::<MockBackend>::process_parsed_request(&mut backing, &discard_req, &mem);
+        assert_eq!(st, VIRTIO_BLK_S_OK as u8);
+        assert!(std::fs::metadata(&path).unwrap().len() < after_write);
+
+        // Read back after discard returns zeroes.
+        let (_, st) =
+            BlockDevice::<MockBackend>::process_parsed_request(&mut backing, &read_req, &mem);
+        assert_eq!(st, VIRTIO_BLK_S_OK as u8);
+        mem.read_slice(&mut got, GuestAddress(0x1000)).unwrap();
+        assert!(got.iter().all(|&b| b == 0x00));
     }
 }

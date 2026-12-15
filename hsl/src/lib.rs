@@ -4,6 +4,7 @@
 pub mod client;
 pub mod daemon;
 pub mod launcher;
+pub mod provision;
 pub mod shortcuts;
 pub mod terminal;
 

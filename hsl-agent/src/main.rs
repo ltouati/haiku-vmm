@@ -18,6 +18,58 @@ fn run_best_effort(prog: &str, args: &[&str]) {
     let _ = Command::new(prog).args(args).status();
 }
 
+const RESIZE_THRESHOLD_BYTES: u64 = 128 * 1024 * 1024;
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn should_resize_root(block_bytes: u64, fs_bytes: u64) -> bool {
+    // ext4 reserves ~2-3% of raw partition size for superblocks, inode tables,
+    // and journal, so `statvfs.f_blocks` is naturally ~97% of `block_bytes`.
+    // Only trigger online resize2fs when >8% AND >128 MiB of the block device is unused.
+    let min_expected_fs = (block_bytes / 100).saturating_mul(92);
+    block_bytes > fs_bytes.saturating_add(RESIZE_THRESHOLD_BYTES) && fs_bytes < min_expected_fs
+}
+
+#[cfg(target_os = "linux")]
+fn maybe_auto_resize_root() {
+    let Ok(sectors_str) = fs::read_to_string("/sys/block/vda/size") else {
+        return;
+    };
+    let Ok(sectors) = sectors_str.trim().parse::<u64>() else {
+        return;
+    };
+    let Some(block_bytes) = sectors.checked_mul(512) else {
+        return;
+    };
+
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    let root_c = c"/";
+    if unsafe { libc::statvfs(root_c.as_ptr(), &raw mut st) } != 0 {
+        return;
+    }
+    let fs_bytes = (st.f_blocks as u64).saturating_mul(st.f_frsize as u64);
+    if !should_resize_root(block_bytes, fs_bytes) {
+        return;
+    }
+
+    let resize_bin = ["/sbin/resize2fs", "/usr/sbin/resize2fs"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+        .unwrap_or("resize2fs");
+    eprintln!(
+        "hsl-agent: expanding root ext4 online ({} MiB -> {} MiB)...",
+        fs_bytes / (1024 * 1024),
+        block_bytes / (1024 * 1024)
+    );
+    match Command::new(resize_bin).arg("/dev/vda").status() {
+        Ok(s) if s.success() => eprintln!("hsl-agent: online rootfs resize complete"),
+        Ok(s) => eprintln!("hsl-agent: resize2fs exited with {s}"),
+        Err(e) => eprintln!("hsl-agent: resize2fs skipped ({e})"),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn maybe_auto_resize_root() {}
+
 /// Minimal PID 1 Linux guest bootstrap: mount virtual filesystems, configure `eth0`
 /// for `UserNetBackend` (`10.0.2.15/24`, gw `10.0.2.2`, dns `10.0.2.3`), and mount
 /// the Haiku VirtIO-9P host drive at `/mnt/boot`.
@@ -35,6 +87,7 @@ fn bootstrap_guest_init() {
     run_best_effort("mount", &["-t", "sysfs", "sysfs", "/sys"]);
     run_best_effort("mount", &["-t", "devpts", "devpts", "/dev/pts"]);
     run_best_effort("mount", &["-t", "tmpfs", "tmpfs", "/dev/shm"]);
+    maybe_auto_resize_root();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -207,4 +260,21 @@ fn main() -> std::io::Result<()> {
         poweroff_guest();
     }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_resize_root;
+
+    #[test]
+    fn test_should_resize_root_threshold() {
+        let mib = 1024 * 1024u64;
+        let gib = 1024 * mib;
+        assert!(should_resize_root(64 * gib, 2 * gib));
+        assert!(should_resize_root(64 * gib, 50 * gib));
+        assert!(!should_resize_root(64 * gib, 64 * gib));
+        // Fresh 64 GiB ext4 reports ~63943 MiB data blocks (97.6%): must NOT trigger resize.
+        assert!(!should_resize_root(64 * gib, 63_943 * mib));
+        assert!(!should_resize_root(256 * mib, 200 * mib));
+    }
 }

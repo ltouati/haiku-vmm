@@ -591,6 +591,7 @@ dependencies = [
  "hsl-agent",
  "hsl-proto",
  "libc 1.0.0-alpha.3",
+ "qcow2",
  "signal-hook 0.4.3",
  "tempfile",
 ]
@@ -878,6 +879,10 @@ checksum = "8fd00f0bb2e90d81d1044c2b32617f68fcb9fa3bb7640c23e9c748e53fb30934"
 dependencies = [
  "unicode-ident",
 ]
+
+[[package]]
+name = "qcow2"
+version = "0.1.0"
 
 [[package]]
 name = "quote"
@@ -1311,6 +1316,7 @@ dependencies = [
  "libc 1.0.0-alpha.3",
  "linux-loader",
  "log",
+ "qcow2",
  "rand",
  "raw-cpuid",
  "serde",

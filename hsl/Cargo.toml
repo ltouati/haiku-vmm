@@ -9,6 +9,7 @@ description = "Haiku Subsystem for Linux daemon (hsld) and CLI client (hsl)"
 anyhow = "1.0.100"
 clap = { version = "4.5", features = ["derive"] }
 hsl-proto = { path = "../hsl-proto" }
+qcow2 = { path = "../qcow2" }
 libc = "1.0.0-alpha.1"
 signal-hook = "0.4"
 

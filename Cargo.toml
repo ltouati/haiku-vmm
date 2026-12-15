@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "qcow2",
     "vmm",
     "vmm-cli",
     "linux-loader",

@@ -1,0 +1,8 @@
+[package]
+name = "qcow2"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Pure-Rust thin-provisioned QCOW2 v2/v3 virtual disk backend with DISCARD reclamation"
+
+[dependencies]
