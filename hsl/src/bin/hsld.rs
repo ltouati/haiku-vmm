@@ -29,6 +29,10 @@ struct Args {
     #[arg(long, default_value_t = 512)]
     memory: u64,
 
+    /// Number of guest vCPUs (1..=15)
+    #[arg(long, default_value_t = 1)]
+    cpus: u8,
+
     /// Host directory to share via VirtIO-9P (mounted at `/mnt/boot` inside Linux)
     #[arg(long, default_value = "/boot")]
     share: PathBuf,
@@ -84,6 +88,9 @@ fn main() -> anyhow::Result<()> {
     if args.no_net && !args.vsock {
         anyhow::bail!("--no-net requires --vsock so hsld can reach hsl-agent without a NIC");
     }
+    if !(1..=15).contains(&args.cpus) {
+        anyhow::bail!("--cpus must be between 1 and 15");
+    }
 
     let net_ctl_socket = if args.no_net {
         None
@@ -100,6 +107,7 @@ fn main() -> anyhow::Result<()> {
         kernel: args.kernel,
         disk: args.disk,
         memory_mib: args.memory,
+        num_cpus: args.cpus,
         share_dir: if args.no_share { None } else { Some(args.share) },
         cloud_init: args.cloud_init,
         init_path: args.init,

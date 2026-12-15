@@ -45,9 +45,13 @@ use crate::devices::virtio::virtio_pci::VirtioPciDevice;
 use crate::devices::virtio::virtio_pci_modern::{MODERN_BAR_SIZE, VirtioPciModernDevice};
 use crate::devices::virtio::virtio_vsock::{DEFAULT_GUEST_CID, VirtioVsockDevice};
 use crate::os::acpi::{
-    PCI_IRQ_BALLOON, PCI_IRQ_BLK, PCI_IRQ_CIDATA, PCI_IRQ_CONSOLE, PCI_IRQ_FS, PCI_IRQ_NET,
-    PCI_IRQ_P9, PCI_IRQ_RNG, PCI_IRQ_VSOCK, PCI_SLOT_BALLOON, PCI_SLOT_BLK, PCI_SLOT_CIDATA,
-    PCI_SLOT_CONSOLE, PCI_SLOT_FS, PCI_SLOT_NET, PCI_SLOT_P9, PCI_SLOT_RNG, PCI_SLOT_VSOCK,
+    IOAPIC_ID, PCI_IRQ_BALLOON, PCI_IRQ_BLK, PCI_IRQ_CIDATA, PCI_IRQ_CONSOLE, PCI_IRQ_FS,
+    PCI_IRQ_NET, PCI_IRQ_P9, PCI_IRQ_RNG, PCI_IRQ_VSOCK, PCI_SLOT_BALLOON, PCI_SLOT_BLK,
+    PCI_SLOT_CIDATA, PCI_SLOT_CONSOLE, PCI_SLOT_FS, PCI_SLOT_NET, PCI_SLOT_P9, PCI_SLOT_RNG,
+    PCI_SLOT_VSOCK,
+};
+use crate::os::smp::{
+    ICR_DELIVERY_INIT, ICR_DELIVERY_STARTUP, MAX_VCPUS, SmpCoordinator, build_ap_sipi_state,
 };
 use crate::utils::translate_gva;
 
@@ -110,6 +114,7 @@ pub struct Linux64Guest {
     pub kernel_path: PathBuf,
     pub cmdline: String,
     pub memory_size_mib: u64,
+    pub num_cpus: u8,
     pub disk_path: Option<PathBuf>,
     pub initrd_path: Option<PathBuf>,
     pub shared_dir: Option<(String, PathBuf)>,
@@ -134,6 +139,7 @@ impl Linux64Guest {
             kernel_path,
             cmdline,
             memory_size_mib,
+            num_cpus: 1,
             disk_path,
             initrd_path,
             shared_dir: None,
@@ -144,6 +150,12 @@ impl Linux64Guest {
             balloon_ctl_socket: None,
             vsock_uds_path: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_cpus(mut self, cpus: u8) -> Self {
+        self.num_cpus = cpus.clamp(1, MAX_VCPUS);
+        self
     }
 
     #[must_use]
@@ -192,7 +204,7 @@ impl Linux64Guest {
     pub fn load<'a, B: HypervisorBackend>(
         &self,
         machine: &'a mut Machine<B>,
-    ) -> anyhow::Result<(GuestMemoryMmap, Vcpu<'a, B>)> {
+    ) -> anyhow::Result<(GuestMemoryMmap, Vec<Vcpu<'a, B>>)> {
         // 1. Setup Memory
         let guest_mem = self.setup_memory(machine)?;
 
@@ -206,10 +218,17 @@ impl Linux64Guest {
         // 3. Configure Boot Params
         self.configure_boot_params(&guest_mem, initrd_info, loader_result.setup_header)?;
 
-        // 4. Setup VCPU
-        let vcpu = self.setup_vcpu_state(machine, &guest_mem, entry_point)?;
+        // 4. Setup BSP (vCPU 0) + APs (vCPU 1..num_cpus)
+        let machine_ref: &'a Machine<B> = &*machine;
+        let bsp = self.setup_vcpu_state(machine_ref, &guest_mem, entry_point)?;
+        let mut vcpus = Vec::with_capacity(usize::from(self.num_cpus));
+        vcpus.push(bsp);
+        for id in 1..self.num_cpus {
+            let ap = machine_ref.create_vcpu(u32::from(id))?;
+            vcpus.push(ap);
+        }
 
-        Ok((guest_mem, vcpu))
+        Ok((guest_mem, vcpus))
     }
 
     fn setup_memory<B: HypervisorBackend>(
@@ -338,7 +357,7 @@ impl Linux64Guest {
         add_e820_entry(&mut params, HIMEM_START, mem_size - HIMEM_START, 1);
 
         // Write ACPI Tables at 0xE0000 (BIOS/ACPI Area)
-        let rsdp_addr = crate::os::acpi::write_acpi_tables(guest_mem, 0xE0000, 1)
+        let rsdp_addr = crate::os::acpi::write_acpi_tables(guest_mem, 0xE0000, self.num_cpus)
             .map_err(|e| io::Error::other(format!("Failed to write ACPI tables: {e:?}")))?;
         params.acpi_rsdp_addr = rsdp_addr;
 
@@ -360,7 +379,7 @@ impl Linux64Guest {
 
     fn setup_vcpu_state<'a, B: HypervisorBackend>(
         &self,
-        machine: &'a mut Machine<B>,
+        machine: &'a Machine<B>,
         guest_mem: &GuestMemoryMmap,
         entry_point: u64,
     ) -> anyhow::Result<Vcpu<'a, B>> {
@@ -469,7 +488,7 @@ impl Linux64Guest {
     #[allow(clippy::needless_pass_by_value)]
     pub fn run<B: HypervisorBackend + 'static>(
         &self,
-        vcpu: &mut Vcpu<'_, B>,
+        vcpus: &mut [Vcpu<'_, B>],
         guest_mem: &GuestMemoryMmap,
         stats_cb: Option<Box<dyn FnMut(crate::system::vmachine::runner::VmStatsEvent)>>,
         console_out: Option<Box<dyn std::io::Write + Send>>,
@@ -477,7 +496,11 @@ impl Linux64Guest {
         gdb_listener: Option<std::net::TcpListener>,
         wait_for_gdb: bool,
     ) -> anyhow::Result<()> {
-        info!("Starting VCPU...");
+        anyhow::ensure!(!vcpus.is_empty(), "Linux64Guest::run requires at least 1 vCPU");
+        let num_cpus = u8::try_from(vcpus.len())
+            .map_err(|_| anyhow!("vCPU count exceeds u8"))?
+            .clamp(1, MAX_VCPUS);
+        info!("Starting VM with {num_cpus} vCPU(s)...");
 
         // BLOCK SIGUSR1 in Main Thread so child threads inherit mask
         let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
@@ -508,130 +531,35 @@ impl Linux64Guest {
 
         // I'll read the rest of `linux.rs` first to be safe.
 
-        // Configure CPUID from Host with filters
-        vcpu.configure_from_host(|entry| {
-            match entry.leaf {
-                0x6 => {
-                    // Advertise ARAT (Always Running APIC Timer, EAX bit 2) so Linux
-                    // does not mark the LAPIC timer as stopping in C-states (C3STOP).
-                    // Note: TSC-Deadline is controlled separately by Leaf 1 ECX bit 24.
-                    entry.eax = 1 << 2;
-                    entry.ebx = 0;
-                    entry.ecx = 0;
-                    entry.edx = 0;
-                }
-                0x1 => {
-                    // Filter MONITOR/MWAIT (Bit 3), FMA (Bit 12), x2APIC (Bit 21), TSC Deadline (Bit 24),
-                    // XSAVE (Bit 26), OSXSAVE (Bit 27), AVX (Bit 28), and F16C (Bit 29) to prevent GPF or #UD.
-                    entry.ecx &= !((1 << 3)
-                        | (1 << 12)
-                        | (1 << 21)
-                        | (1 << 24)
-                        | (1 << 26)
-                        | (1 << 27)
-                        | (1 << 28)
-                        | (1 << 29));
-
-                    // Filter MCE (Bit 7) and MCA (Bit 14) to prevent usage of unimplemented MSRs
-                    entry.edx &= !((1 << 7) | (1 << 14));
-
-                    // Ensure APIC (Bit 9) is advertised (required for Linux)
-                    entry.edx |= 1 << 9;
-
-                    // Set Hypervisor Present Bit (31)
-                    entry.ecx |= 1 << 31;
-
-                    // Report only 1 logical processor in this package (EBX bits 16-23)
-                    // AND Force Initial APIC ID to 0 (EBX bits 24-31)
-                    entry.ebx = (entry.ebx & !0xFFFF0000) | (1 << 16);
-                }
-                0x4 => {
-                    // Filter Deterministic Cache Parameters
-                    // Report 1 core per package (EAX bits 26-31 = 0)
-                    entry.eax &= !0xFC000000;
-                }
-                0x7 => {
-                    // Filter Extended Features
-                    // Block AVX512, BMI, ERMS to allow safe execution without corruption on this backend.
-                    // Allowed: FSGSBASE (0), SMEP (7), SMAP (20).
-                    // Allowed Mask: 0x100081
-                    entry.ebx &= 0x100081;
-
-                    // Filter ECX:
-                    // Block PKU (3) and OSPKE (4) to prevent XSETBV GPF (NVMM likely doesn't support PKRU state).
-                    // Block everything else (AVX512, VAES, CET) for stability.
-                    entry.ecx = 0;
-
-                    // Filter EDX:
-                    // Block everything (AVX512, AMX, etc.).
-                    entry.edx = 0;
-                }
-                0xD => {
-                    // Filter XSAVE state sizes and features completely.
-                    // We disabled XSAVE in Leaf 1, but if we don't clear Leaf 0xD,
-                    // Linux will still enumerate AVX state sizes and mistakenly enable AVX,
-                    // causing YMM register corruption and crashing user-mode programs (like dynamic linkers).
-                    entry.eax = 0;
-                    entry.ebx = 0;
-                    entry.ecx = 0;
-                    entry.edx = 0;
-                }
-                0x8000_0001 => {
-                    // Filter RDTSCP (Bit 27) to avoid #UD if not supported/intercepted correctly.
-                    entry.edx &= !(1 << 27);
-                    // Filter SVM (Bit 2) to avoid nested virt confusion
-                    entry.ecx &= !(1 << 2);
-                }
-                0x8000_0008 => {
-                    // Filter Long Mode Attributes / Topology
-                    // ECX bits 0-7: Number of threads - 1. Set to 0.
-                    entry.ecx &= !0xFF;
-                }
-                0x8000_001e => {
-                    // Filter AMD Topology
-                    // VMWare/Host might report 4 CPUs here. Zero it out to force single CPU.
-                    entry.eax = 0;
-                    entry.ebx = 0;
-                    entry.ecx = 0;
-                    entry.edx = 0;
-                }
-                _ => {}
-            }
-        })?;
-
         // Measure actual host TSC frequency once at VM start so kvm-clock and
         // CPUID Leaf 0x16 match both AMD and Intel hosts accurately.
         let host_tsc_hz = measure_host_tsc_hz();
         let host_tsc_mhz = ((host_tsc_hz + 500_000) / 1_000_000) as u32;
         info!("Measured host TSC frequency: {host_tsc_hz} Hz ({host_tsc_mhz} MHz)");
 
-        // Zero CPUID Leaf 0x15 (TSC / Core Crystal Clock) so Linux calibrates
-        // the emulated 1 GHz LAPIC timer instead of assuming a host crystal
-        // clock on Intel hosts (where VMX_CPUID_MAX_BASIC >= 0x15). TSC frequency
-        // is already provided accurately via kvm-clock (MSR_KVM_SYSTEM_TIME_NEW).
-        vcpu.configure_cpuid(0x15, 0, 0, 0, 0, !0, !0, !0, !0)?;
+        // Configure per-vCPU CPUID (unique Initial APIC ID + topology) on BSP and all APs.
+        for vcpu in vcpus.iter_mut() {
+            configure_vcpu_cpuid(vcpu, vcpu.id(), num_cpus, host_tsc_mhz)?;
+        }
 
-        // CPUID Leaf 0x16: Processor Frequency Information (in MHz)
-        let freq_eax = host_tsc_mhz;
-        let freq_ebx = host_tsc_mhz;
-        let freq_ecx = 100;
-
-        vcpu.configure_cpuid(
-            0x16, freq_eax, freq_ebx, freq_ecx, 0, !freq_eax, !freq_ebx, !freq_ecx, !0,
-        )?;
-
-        // Note: Leaf 0x1 is already configured in configure_from_host above (Hypervisor bit set,
-        // TSC-Deadline / XSAVE / AVX / FMA / x2APIC / MONITOR / MCE / MCA masked, 1 logical CPU).
-        // Calling configure_cpuid(0x1, ...) again would replace that entire entry in NVMM.
+        // SMP coordinator tracks AP INIT/SIPI startup state and registers every vCPU's injector.
+        let smp = Arc::new(SmpCoordinator::<B>::new(num_cpus));
+        for vcpu in vcpus.iter() {
+            smp.register_injector(vcpu.id(), vcpu.injector());
+        }
 
         // Initialize IRQ Chips (Kernel-backed)
-        let mach_ptr = &raw mut vcpu.machine.raw;
+        let mach_ptr = vcpus[0].machine.raw_ptr();
+        let backend = vcpus[0].machine.backend.clone();
+        let device_mgr_shared = vcpus[0].machine.device_mgr.clone();
+        let bsp_injector = vcpus[0].injector();
+
         let ioapic = Arc::new(Mutex::new(crate::devices::ioapic::Ioapic::new(
             mach_ptr,
-            vcpu.machine.backend.clone(),
+            backend.clone(),
         )));
-        ioapic.lock().expect("Poisoned").set_id(2); // Match MP Table ID
-        let pic = Arc::new(Mutex::new(Pic::new(mach_ptr, vcpu.machine.backend.clone())));
+        ioapic.lock().expect("Poisoned").set_id(IOAPIC_ID);
+        let pic = Arc::new(Mutex::new(Pic::new(mach_ptr, backend.clone())));
 
         // PIT is handled in-kernel by nvmm_vpit (nvmm_vpit.c). No userspace device needed.
 
@@ -644,11 +572,14 @@ impl Linux64Guest {
             pic.clone(),
             Some(Box::new(shared_out.clone()) as Box<dyn Write + Send>),
         )));
-        serial.lock().unwrap().set_injector(vcpu.injector());
+        serial.lock().unwrap().set_injector(bsp_injector.clone());
 
-        // Shared shutdown flag for cleanly stopping helper threads when Linux64Guest::run exits.
+        // Shared shutdown flag for cleanly stopping helper & AP threads when Linux64Guest::run exits.
         let shutdown_flag = Arc::new(AtomicBool::new(false));
-        let _shutdown_guard = ShutdownGuard(shutdown_flag.clone());
+        let _shutdown_guard = ShutdownGuard {
+            flag: shutdown_flag.clone(),
+            smp: smp.clone(),
+        };
 
         // CMOS/RTC with real time and memory size info
         const FOUR_GIB: u64 = 4 * 1024 * 1024 * 1024;
@@ -661,7 +592,9 @@ impl Linux64Guest {
             Some(pic.clone()),
             Some(ioapic.clone()),
         )));
-        cmos.lock().expect("Poisoned").set_injector(vcpu.injector());
+        cmos.lock()
+            .expect("Poisoned")
+            .set_injector(bsp_injector.clone());
 
         // Spawn a background thread to generate 1-second RTC ticks if UIE or PIE is enabled
         let cmos_thread = cmos.clone();
@@ -680,12 +613,6 @@ impl Linux64Guest {
                 }
             })
             .expect("failed to spawn vmm-cmos-rtc");
-        let lapic = Arc::new(Mutex::new(Lapic::new(
-            mach_ptr,
-            &raw mut vcpu.raw,
-            vcpu.machine.backend.clone(),
-            Some(ioapic.clone()),
-        )));
 
         let debug_port = Arc::new(Mutex::new(DebugPort));
         let reset_evt = Arc::new(AtomicBool::new(false));
@@ -695,13 +622,8 @@ impl Linux64Guest {
             1,
         )));
 
-        // Initialize VirtIO Console (PCI) - Placeholder for Scope
-        // let virtio_console_pci: Arc<Mutex<VirtioPciDevice<ConsoleDevice<B>>>>; // Declare type for scope
-
         {
-            let mut device_mgr = vcpu
-                .machine
-                .device_mgr
+            let mut device_mgr = device_mgr_shared
                 .lock()
                 .map_err(|_| anyhow!("Failed to lock device manager"))?;
 
@@ -784,7 +706,7 @@ impl Linux64Guest {
                 )
                 .context("ACPI PM")?;
 
-            let pci_host = Arc::new(Mutex::new(PciHost::new(vcpu.machine.device_mgr.clone())));
+            let pci_host = Arc::new(Mutex::new(PciHost::new(device_mgr_shared.clone())));
             device_mgr
                 .register_pio(
                     PioRange::new(PioAddress(0xCF8), 8)
@@ -793,15 +715,9 @@ impl Linux64Guest {
                 )
                 .context("PCI Host")?;
 
-            // Register MMIO Devices
-            // LAPIC: 0xFEE00000 - 0xFEE00FFF
-            device_mgr
-                .register_mmio(
-                    MmioRange::new(MmioAddress(0xFEE00000), 0x1000)
-                        .map_err(|e| anyhow!("Invalid MMIO Range: {e:?}"))?,
-                    lapic.clone(),
-                )
-                .context("Failed to register LAPIC")?;
+            // Note: LAPIC (0xFEE0_0000..0xFEE0_1000) is routed per-vCPU directly in each
+            // vCPU's memory handler so SMP vCPUs access their own kernel vLAPIC and INIT/SIPI
+            // IPIs are intercepted cleanly.
 
             // Initialize VirtIO Block
             if let Some(disk_path) = self.disk_path.as_ref() {
@@ -820,7 +736,7 @@ impl Linux64Guest {
                 {
                     // Configure Device Internals
                     block_dev.set_memory(guest_mem.clone());
-                    block_dev.set_injector(vcpu.injector(), pic.clone(), VIRTIO_BLK_IRQ); // IRQ 9
+                    block_dev.set_injector(bsp_injector.clone(), pic.clone(), VIRTIO_BLK_IRQ); // IRQ 9
                     block_dev.set_level_trigger(true); // PCI uses Level Triggering
                 }
 
@@ -867,7 +783,7 @@ impl Linux64Guest {
                 );
                 let mut p9_dev = Virtio9pDevice::<B>::new(tag, host_dir.clone())?;
                 p9_dev.set_memory(guest_mem.clone());
-                p9_dev.set_injector(vcpu.injector(), pic.clone(), VIRTIO_P9_IRQ);
+                p9_dev.set_injector(bsp_injector.clone(), pic.clone(), VIRTIO_P9_IRQ);
                 p9_dev.set_level_trigger(true);
 
                 let pic_clone = pic.clone();
@@ -925,7 +841,7 @@ impl Linux64Guest {
                 let backend = net_cfg.build_backend()?;
                 let mut net_dev = VirtioNetDevice::<B>::new(net_cfg.guest_mac(), backend)?;
                 net_dev.set_memory(guest_mem.clone());
-                net_dev.set_injector(vcpu.injector(), pic.clone(), VIRTIO_NET_IRQ);
+                net_dev.set_injector(bsp_injector.clone(), pic.clone(), VIRTIO_NET_IRQ);
                 net_dev.set_level_trigger(true);
                 let net_msix = make_msix(2);
                 net_dev.set_msix(net_msix.clone());
@@ -973,7 +889,7 @@ impl Linux64Guest {
                 );
                 let mut cidata_dev = BlockDevice::<B>::new_read_only_memory(iso_bytes)?;
                 cidata_dev.set_memory(guest_mem.clone());
-                cidata_dev.set_injector(vcpu.injector(), pic.clone(), VIRTIO_CIDATA_IRQ);
+                cidata_dev.set_injector(bsp_injector.clone(), pic.clone(), VIRTIO_CIDATA_IRQ);
                 cidata_dev.set_level_trigger(true);
 
                 let pic_clone = pic.clone();
@@ -1019,7 +935,7 @@ impl Linux64Guest {
                 );
                 let mut balloon_dev = VirtioBalloonDevice::<B>::new()?;
                 balloon_dev.set_memory(guest_mem.clone());
-                balloon_dev.set_injector(vcpu.injector(), pic.clone(), VIRTIO_BALLOON_IRQ);
+                balloon_dev.set_injector(bsp_injector.clone(), pic.clone(), VIRTIO_BALLOON_IRQ);
                 balloon_dev.set_level_trigger(true);
                 let balloon_msix = make_msix(3);
                 balloon_dev.set_msix(balloon_msix.clone());
@@ -1076,7 +992,7 @@ impl Linux64Guest {
                 let mut vsock_dev =
                     VirtioVsockDevice::<B>::new(DEFAULT_GUEST_CID, vsock_path.clone())?;
                 vsock_dev.set_memory(guest_mem.clone());
-                vsock_dev.set_injector(vcpu.injector(), pic.clone(), VIRTIO_VSOCK_IRQ);
+                vsock_dev.set_injector(bsp_injector.clone(), pic.clone(), VIRTIO_VSOCK_IRQ);
                 vsock_dev.set_level_trigger(true);
                 let vsock_msix = make_msix(3);
                 vsock_dev.set_msix(vsock_msix.clone());
@@ -1129,7 +1045,7 @@ impl Linux64Guest {
                 );
                 let mut fs_dev = VirtioFsDevice::<B>::new(tag, host_dir.clone())?;
                 fs_dev.set_memory(guest_mem.clone());
-                fs_dev.set_injector(vcpu.injector(), pic.clone(), VIRTIO_FS_IRQ);
+                fs_dev.set_injector(bsp_injector.clone(), pic.clone(), VIRTIO_FS_IRQ);
                 fs_dev.set_level_trigger(true);
                 let fs_msix = make_msix(2);
                 fs_dev.set_msix(fs_msix.clone());
@@ -1181,8 +1097,8 @@ impl Linux64Guest {
                 )
                 .context("Backing IOAPIC")?;
 
-            // Write MP Table (Disabled to prevent MMIO APIC Access crash in Nested Virt)
-            crate::os::mptable::write_mp_table(guest_mem, 0x9FC00, 1)
+            // Write MP Table for all vCPUs
+            crate::os::mptable::write_mp_table(guest_mem, 0x9FC00, num_cpus)
                 .context("Failed to write MP Table")?;
         }
 
@@ -1196,10 +1112,10 @@ impl Linux64Guest {
         // Handle External Input (e.g. from TUI)
         if let Some(rx) = input_source {
             let serial_in = serial.clone();
-            let injector_debug = vcpu.injector();
+            let injector_debug = bsp_injector.clone();
             let guest_mem_debug = guest_mem.clone();
             let kernel_path_debug = self.kernel_path.clone();
-            let injector_input = vcpu.injector();
+            let injector_input = bsp_injector.clone();
             let input_stop = shutdown_flag.clone();
 
             thread::Builder::new()
@@ -1243,7 +1159,7 @@ impl Linux64Guest {
         if use_stdio {
             // Handle SIGINT/SIGTERM cleanly via shutdown_flag (not process::exit) so RawMode::drop
             // always restores host termios. SIGHUP debug dumps are owned by vmm-cli/main.rs.
-            let injector_sig = vcpu.injector();
+            let smp_sig = smp.clone();
             let sig_stop = shutdown_flag.clone();
             thread::Builder::new()
                 .name("vmm-signal-handler".to_string())
@@ -1258,15 +1174,15 @@ impl Linux64Guest {
                     if let Some(sig) = signals.forever().next() {
                         info!("Received signal {sig}, requesting clean VM shutdown...");
                         sig_stop.store(true, Ordering::SeqCst);
-                        let _ = injector_sig.kick();
-                        let _ = injector_sig.stop();
+                        smp_sig.wake_all_for_shutdown();
                     }
                 })
                 .expect("failed to spawn vmm-signal-handler");
         }
 
         if use_stdio {
-            let injector_stdio = vcpu.injector();
+            let injector_stdio = bsp_injector.clone();
+            let smp_stdio = smp.clone();
             let stdio_stop = shutdown_flag.clone();
             thread::Builder::new()
                 .name("vmm-stdio-input".to_string())
@@ -1301,8 +1217,7 @@ impl Linux64Guest {
                                             b'x' | b'X' => {
                                                 info!("VMM: Escape chord (Ctrl-A x) requested shutdown");
                                                 stdio_stop.store(true, Ordering::SeqCst);
-                                                let _ = injector_stdio.kick();
-                                                let _ = injector_stdio.stop();
+                                                smp_stdio.wake_all_for_shutdown();
                                                 return;
                                             }
                                             b'a' => {
@@ -1329,24 +1244,6 @@ impl Linux64Guest {
                 .expect("failed to spawn vmm-stdio-input");
         }
 
-        // Prepare handlers
-        let apic_base = Arc::new(Mutex::new(lapic::APIC_BASE | 0x800)); // Base + Enable bit (No x2APIC)
-        let apic_base_msr = apic_base.clone();
-
-        let guest_mem_handler = guest_mem.clone();
-        let injector_handler = vcpu.injector();
-        // device_mgr is locked inside machine, need to access via clone on demand or before
-        let device_mgr_mem = vcpu.machine.device_mgr.clone();
-        let device_mgr_io = vcpu.machine.device_mgr.clone();
-        let reset_evt_clone = reset_evt.clone();
-
-        let injector = vcpu.injector();
-        let lapic_msr_handle = lapic.clone();
-
-        // Track whether we've already requested an interrupt window to avoid repeated calls
-        // (Unused in Kernel-backed APIC mode)
-
-        // Initialize IRQ count for HLT detection
         // Install a no-op SIGUSR1 handler so that kick() -> pthread_kill(SIGUSR1)
         // causes nvmm_vcpu_run() to return EINTR instead of terminating the process.
         // IMPORTANT: SIG_IGN does NOT interrupt system calls. We need a real handler.
@@ -1362,145 +1259,131 @@ impl Linux64Guest {
             libc::sigaction(libc::SIGUSR1, &raw const sa, std::ptr::null_mut());
         }
 
-        // UNBLOCK SIGUSR1 in Main VCPU Thread
+        // UNBLOCK SIGUSR1 in Main VCPU Thread (AP threads unblock it upon spawn too)
         unsafe {
             libc::pthread_sigmask(libc::SIG_UNBLOCK, &raw const set, std::ptr::null_mut());
         }
 
-        let mut runner = VcpuRunner::new(vcpu)
-            .with_stop_flag(shutdown_flag.clone())
-            .on_msr(move |msr, is_write, val, npc| {
-                handle_msr_exit(
-                    msr,
-                    is_write,
-                    val,
-                    npc,
-                    host_tsc_hz,
-                    host_tsc_mhz,
-                    guest_mem,
-                    &injector,
-                    &lapic_msr_handle,
-                    &apic_base_msr,
-                )
-            })
-            .on_io(move |port, is_in, data, op_size, npc| {
-                let device_mgr = device_mgr_io.clone();
-                let reset_evt = reset_evt_clone.clone();
+        let (bsp, aps) = vcpus
+            .split_first_mut()
+            .ok_or_else(|| anyhow!("Missing BSP vCPU"))?;
 
-                if is_in {
-                    let len = usize::from(op_size).min(8);
-                    let mut read_data = [0xffu8; 8];
-                    let _ = device_mgr
-                        .lock()
-                        .map_err(|_| anyhow!("Failed to lock device manager"))?
-                        .pio_read(vm_device::bus::PioAddress(port), &mut read_data[..len]);
+        let bsp_result: anyhow::Result<()> = thread::scope(|scope| {
+            // Spawn one OS thread per AP (vCPU 1..num_cpus). Each AP parks in WaitForSipi
+            // until the BSP sends INIT + SIPI, then runs its own VcpuRunner and per-vCPU Lapic.
+            for ap in aps.iter_mut() {
+                let ap_id = ap.id();
+                let ap_smp = smp.clone();
+                let ap_shutdown = shutdown_flag.clone();
+                let ap_reset_evt = reset_evt.clone();
+                let ap_device_mgr = device_mgr_shared.clone();
+                let ap_ioapic = ioapic.clone();
+                let ap_backend = backend.clone();
+                let ap_guest_mem = guest_mem.clone();
+                let sig_set = set;
 
-                    let mut val = 0u64;
-                    for (i, byte) in read_data[..len].iter().enumerate() {
-                        val |= u64::from(*byte) << (i * 8);
-                    }
-
-                    let mask = if op_size >= 8 {
-                        0xffff_ffff_ffff_ffff
-                    } else {
-                        (1u64 << (op_size * 8)) - 1
-                    };
-
-                    Ok(VmAction::WriteRegMasked {
-                        reg: regs::GPR_RAX,
-                        val,
-                        mask,
-                        next_rip: npc,
+                thread::Builder::new()
+                    .name(format!("vmm-vcpu-{ap_id}"))
+                    .spawn_scoped(scope, move || {
+                        unsafe {
+                            libc::pthread_sigmask(
+                                libc::SIG_UNBLOCK,
+                                &raw const sig_set,
+                                std::ptr::null_mut(),
+                            );
+                        }
+                        if let Err(e) = run_ap_vcpu(
+                            ap,
+                            ap_backend,
+                            ap_ioapic,
+                            ap_device_mgr,
+                            &ap_guest_mem,
+                            host_tsc_hz,
+                            host_tsc_mhz,
+                            &ap_smp,
+                            &ap_shutdown,
+                            &ap_reset_evt,
+                        ) {
+                            error!("AP vCPU {ap_id} fatal error: {e}");
+                            ap_shutdown.store(true, Ordering::SeqCst);
+                            ap_smp.wake_all_for_shutdown();
+                        }
                     })
-                } else {
-                    let _ = device_mgr
-                        .lock()
-                        .map_err(|_| anyhow!("Failed to lock device manager"))?
-                        .pio_write(vm_device::bus::PioAddress(port), data);
-                    if reset_evt.load(Ordering::SeqCst) {
-                        info!("Reset Signal Detected!");
-                        return Ok(VmAction::Shutdown);
-                    }
-                    Ok(VmAction::SetRip(npc))
-                }
-            })
-            // Robust Memory Handler (LAPIC Fix)
-            .on_memory(move |gpa, is_write, inst_len, inst_bytes, value| {
-                let device_mgr = device_mgr_mem.clone();
-                let guest_mem = guest_mem_handler.clone();
-                let injector = injector_handler.clone();
+                    .with_context(|| format!("Failed to spawn AP thread vmm-vcpu-{ap_id}"))?;
+            }
 
-                let decoded = if inst_len > 0 {
-                    let clamped = std::cmp::min(usize::from(inst_len), inst_bytes.len());
-                    let inst_slice = &inst_bytes[..clamped];
-                    log::debug!("MMIO Provided: len={inst_len}, bytes={inst_slice:?}");
-                    decode_mmio_instruction(inst_slice, 0, is_write, None)
-                } else {
-                    // Manual fetch fallback when hypervisor does not provide instruction bytes
-                    let state = injector
-                        .get_state(sys::NVMM_X64_STATE_GPRS | sys::NVMM_X64_STATE_CRS)
-                        .map_err(|e| anyhow!("MMIO Fatal: failed to get GPRS/CRS: {e}"))?;
-                    decode_mmio_fallback(&guest_mem, &state, is_write)
-                };
+            // Prepare BSP (vCPU 0) per-vCPU LAPIC and MSR state (IA32_APIC_BASE BSP bit 8 set)
+            let bsp_id = bsp.id();
+            let bsp_lapic = Arc::new(Mutex::new(Lapic::new(
+                mach_ptr,
+                &raw mut bsp.raw,
+                backend.clone(),
+                Some(ioapic.clone()),
+            )));
+            let apic_base = Arc::new(Mutex::new(lapic::APIC_BASE | 0x900));
+            let apic_base_msr = apic_base.clone();
 
-                let Some(mmio) = decoded else {
-                    let rip = injector
-                        .get_state(sys::NVMM_X64_STATE_GPRS)
-                        .map(|s| s.gprs[regs::GPR_RIP])
-                        .unwrap_or(0);
-                    return Err(anyhow!(
-                        "MMIO Fatal: Failed to decode instruction at RIP {rip:#x} (GPA {gpa:#x})."
-                    ));
-                };
+            let guest_mem_handler = guest_mem.clone();
+            let injector_handler = bsp.injector();
+            let device_mgr_mem = device_mgr_shared.clone();
+            let device_mgr_io = device_mgr_shared.clone();
+            let reset_evt_clone = reset_evt.clone();
+            let injector = bsp.injector();
+            let lapic_msr_handle = bsp_lapic.clone();
+            let lapic_mem_handle = bsp_lapic.clone();
+            let smp_msr = smp.clone();
+            let smp_mem = smp.clone();
 
-                if !matches!(mmio.size, 1 | 2 | 4 | 8) {
-                    return Err(anyhow!(
-                        "Unsupported MMIO access width {} at GPA {gpa:#x}",
-                        mmio.size
-                    ));
-                }
-
-                if is_write {
-                    let val_to_write = mmio.write_val.unwrap_or(value);
-                    let val_bytes = val_to_write.to_le_bytes();
-                    device_mgr
-                        .lock()
-                        .map_err(|_| anyhow!("Failed to lock device manager"))?
-                        .mmio_write(MmioAddress(gpa), &val_bytes[..mmio.size])
-                        .map_err(|e| anyhow!("MMIO Write Error at {gpa:#x}: {e:?}"))?;
-                    Ok(VmAction::AdvanceRip(mmio.len))
-                } else {
-                    let mut data = [0u8; 8];
-                    device_mgr
-                        .lock()
-                        .map_err(|_| anyhow!("Failed to lock device manager"))?
-                        .mmio_read(MmioAddress(gpa), &mut data[..mmio.size])
-                        .map_err(|e| anyhow!("MMIO Read Error at {gpa:#x}: {e:?}"))?;
-
-                    let raw = u64::from_le_bytes(data);
-                    let val = regs::extend_mmio_read(Some(mmio.instruction), raw, mmio.size)
-                        << mmio.shift;
-                    Ok(VmAction::WriteRegAndContinue {
-                        reg: mmio.reg,
+            let mut runner = VcpuRunner::new(bsp)
+                .with_stop_flag(shutdown_flag.clone())
+                .on_msr(move |msr, is_write, val, npc| {
+                    handle_msr_exit(
+                        bsp_id,
+                        msr,
+                        is_write,
                         val,
-                        mask: mmio.mask,
-                        advance_rip: mmio.len,
-                    })
-                }
-            })
+                        npc,
+                        host_tsc_hz,
+                        host_tsc_mhz,
+                        guest_mem,
+                        &injector,
+                        &lapic_msr_handle,
+                        &apic_base_msr,
+                        &smp_msr,
+                    )
+                })
+                .on_io(move |port, is_in, data, op_size, npc| {
+                    handle_io_exit(port, is_in, data, op_size, npc, &device_mgr_io, &reset_evt_clone)
+                })
+                .on_memory(move |gpa, is_write, inst_len, inst_bytes, value| {
+                    handle_mmio_exit(
+                        bsp_id,
+                        gpa,
+                        is_write,
+                        inst_len,
+                        inst_bytes,
+                        value,
+                        &device_mgr_mem,
+                        &guest_mem_handler,
+                        &injector_handler,
+                        &lapic_mem_handle,
+                        &smp_mem,
+                    )
+                })
+                .on_unknown(|reason| {
+                    if reason == 0xffff_ffff_ffff_ffff {
+                        log::error!(
+                            "VMM: Critical hardware error or unhandled exit (0xFFFFFFFF_FFFFFFFF), stopping loop"
+                        );
+                        return Ok(VmAction::Return(VmExit::Unknown(reason)));
+                    }
+                    debug!("Unknown Exit {reason:#x}");
+                    Ok(VmAction::Continue)
+                });
 
-            .on_unknown(|reason| {
-                if reason == 0xffff_ffff_ffff_ffff {
-                    log::error!("VMM: Critical hardware error or unhandled exit (0xFFFFFFFF_FFFFFFFF), stopping loop");
-                    return Ok(VmAction::Return(VmExit::Unknown(reason)));
-                }
-                debug!("Unknown Exit {reason:#x}");
-                Ok(VmAction::Continue)
-            });
-
-        if let Some(cb) = stats_cb {
-            runner = runner.on_stats(cb);
-        }
+            if let Some(cb) = stats_cb {
+                runner = runner.on_stats(cb);
+            }
 
         macro_rules! handle_gdb {
             ($stream:expr) => {{
@@ -1670,16 +1553,388 @@ impl Linux64Guest {
                 _ => {}
             }
         }
+        // Signal all APs to exit before `thread::scope` joins them.
+        shutdown_flag.store(true, Ordering::SeqCst);
+        smp.wake_all_for_shutdown();
         Ok(())
+        });
+
+        bsp_result
     }
 }
 
-struct ShutdownGuard(Arc<AtomicBool>);
+struct ShutdownGuard<B: HypervisorBackend> {
+    flag: Arc<AtomicBool>,
+    smp: Arc<SmpCoordinator<B>>,
+}
 
-impl Drop for ShutdownGuard {
+impl<B: HypervisorBackend> Drop for ShutdownGuard<B> {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.flag.store(true, Ordering::SeqCst);
+        self.smp.wake_all_for_shutdown();
     }
+}
+
+fn configure_vcpu_cpuid<B: HypervisorBackend>(
+    vcpu: &mut Vcpu<'_, B>,
+    vcpu_id: u32,
+    num_cpus: u8,
+    host_tsc_mhz: u32,
+) -> anyhow::Result<()> {
+    let max_cores_minus_one = u32::from(num_cpus.saturating_sub(1));
+    vcpu.configure_from_host(|entry| match entry.leaf {
+        0x6 => {
+            // Advertise ARAT (Always Running APIC Timer, EAX bit 2).
+            entry.eax = 1 << 2;
+            entry.ebx = 0;
+            entry.ecx = 0;
+            entry.edx = 0;
+        }
+        0x1 => {
+            entry.ecx &= !((1 << 3)
+                | (1 << 12)
+                | (1 << 21)
+                | (1 << 24)
+                | (1 << 26)
+                | (1 << 27)
+                | (1 << 28)
+                | (1 << 29));
+            entry.edx &= !((1 << 7) | (1 << 14));
+            entry.edx |= 1 << 9; // APIC
+            if num_cpus > 1 {
+                entry.edx |= 1 << 28; // HTT (required so Linux reads EBX[23:16])
+            }
+            entry.ecx |= 1 << 31; // Hypervisor Present
+            entry.ebx = (entry.ebx & 0x0000_FFFF)
+                | (u32::from(num_cpus) << 16)
+                | ((vcpu_id & 0xFF) << 24);
+        }
+        0x4 => {
+            entry.eax = (entry.eax & !0xFC00_0000) | (max_cores_minus_one << 26);
+        }
+        0x7 => {
+            entry.ebx &= 0x100081;
+            entry.ecx = 0;
+            entry.edx = 0;
+        }
+        0xD => {
+            entry.eax = 0;
+            entry.ebx = 0;
+            entry.ecx = 0;
+            entry.edx = 0;
+        }
+        0x8000_0001 => {
+            entry.edx &= !(1 << 27); // RDTSCP
+            entry.ecx &= !(1 << 2); // SVM
+        }
+        0x8000_0008 => {
+            entry.ecx = (entry.ecx & !0xFF) | max_cores_minus_one;
+        }
+        0x8000_001e => {
+            entry.eax = 0;
+            entry.ebx = 0;
+            entry.ecx = 0;
+            entry.edx = 0;
+        }
+        _ => {}
+    })?;
+
+    vcpu.configure_cpuid(0x15, 0, 0, 0, 0, !0, !0, !0, !0)?;
+    let freq_eax = host_tsc_mhz;
+    let freq_ebx = host_tsc_mhz;
+    let freq_ecx = 100;
+    vcpu.configure_cpuid(
+        0x16, freq_eax, freq_ebx, freq_ecx, 0, !freq_eax, !freq_ebx, !freq_ecx, !0,
+    )?;
+    Ok(())
+}
+
+fn dispatch_lapic_mmio<B: HypervisorBackend>(
+    vcpu_id: u32,
+    offset: u64,
+    is_write: bool,
+    val: u32,
+    lapic: &Arc<Mutex<Lapic<B>>>,
+    smp: &Arc<SmpCoordinator<B>>,
+) -> anyhow::Result<u32> {
+    if !is_write {
+        let guard = lapic.lock().map_err(|_| anyhow!("Poisoned LAPIC lock"))?;
+        return Ok(guard.read_reg(offset));
+    }
+
+    if offset == lapic::APIC_ICR_LOW {
+        let delivery_mode = (val >> 8) & 0x7;
+        let icr_high = {
+            let mut guard = lapic.lock().map_err(|_| anyhow!("Poisoned LAPIC lock"))?;
+            let high = guard.read_reg(lapic::APIC_ICR_HIGH);
+            if matches!(delivery_mode, ICR_DELIVERY_INIT | ICR_DELIVERY_STARTUP) {
+                guard.write_reg(lapic::APIC_ICR_LOW, val & !(1 << 12));
+            } else {
+                guard.write_reg(lapic::APIC_ICR_LOW, val);
+            }
+            high
+        };
+        match delivery_mode {
+            ICR_DELIVERY_INIT => smp.handle_init(vcpu_id, val, icr_high),
+            ICR_DELIVERY_STARTUP => smp.handle_sipi(vcpu_id, val, icr_high),
+            _ => smp.kick_targets(vcpu_id, val, icr_high),
+        }
+        return Ok(0);
+    }
+
+    let mut guard = lapic.lock().map_err(|_| anyhow!("Poisoned LAPIC lock"))?;
+    guard.write_reg(offset, val);
+    Ok(0)
+}
+
+fn handle_io_exit(
+    port: u16,
+    is_in: bool,
+    data: &[u8],
+    op_size: u8,
+    npc: u64,
+    device_mgr: &Arc<Mutex<vm_device::device_manager::IoManager>>,
+    reset_evt: &Arc<AtomicBool>,
+) -> anyhow::Result<VmAction> {
+    if is_in {
+        let len = usize::from(op_size).min(8);
+        let mut read_data = [0xffu8; 8];
+        let _ = device_mgr
+            .lock()
+            .map_err(|_| anyhow!("Failed to lock device manager"))?
+            .pio_read(vm_device::bus::PioAddress(port), &mut read_data[..len]);
+
+        let mut val = 0u64;
+        for (i, byte) in read_data[..len].iter().enumerate() {
+            val |= u64::from(*byte) << (i * 8);
+        }
+
+        let mask = if op_size >= 8 {
+            0xffff_ffff_ffff_ffff
+        } else {
+            (1u64 << (op_size * 8)) - 1
+        };
+
+        Ok(VmAction::WriteRegMasked {
+            reg: regs::GPR_RAX,
+            val,
+            mask,
+            next_rip: npc,
+        })
+    } else {
+        let _ = device_mgr
+            .lock()
+            .map_err(|_| anyhow!("Failed to lock device manager"))?
+            .pio_write(vm_device::bus::PioAddress(port), data);
+        if reset_evt.load(Ordering::SeqCst) {
+            info!("Reset Signal Detected!");
+            return Ok(VmAction::Shutdown);
+        }
+        Ok(VmAction::SetRip(npc))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_mmio_exit<B: HypervisorBackend>(
+    vcpu_id: u32,
+    gpa: u64,
+    is_write: bool,
+    inst_len: u8,
+    inst_bytes: [u8; 15],
+    value: u64,
+    device_mgr: &Arc<Mutex<vm_device::device_manager::IoManager>>,
+    guest_mem: &GuestMemoryMmap,
+    injector: &crate::system::vmachine::vcpu::VcpuInjector<B>,
+    lapic: &Arc<Mutex<Lapic<B>>>,
+    smp: &Arc<SmpCoordinator<B>>,
+) -> anyhow::Result<VmAction> {
+    let decoded = if inst_len > 0 {
+        let clamped = std::cmp::min(usize::from(inst_len), inst_bytes.len());
+        let inst_slice = &inst_bytes[..clamped];
+        log::debug!("MMIO Provided: len={inst_len}, bytes={inst_slice:?}");
+        decode_mmio_instruction(inst_slice, 0, is_write, None)
+    } else {
+        let state = injector
+            .get_state(sys::NVMM_X64_STATE_GPRS | sys::NVMM_X64_STATE_CRS)
+            .map_err(|e| anyhow!("MMIO Fatal: failed to get GPRS/CRS: {e}"))?;
+        decode_mmio_fallback(guest_mem, &state, is_write)
+    };
+
+    let Some(mmio) = decoded else {
+        let rip = injector
+            .get_state(sys::NVMM_X64_STATE_GPRS)
+            .map(|s| s.gprs[regs::GPR_RIP])
+            .unwrap_or(0);
+        return Err(anyhow!(
+            "MMIO Fatal: Failed to decode instruction at RIP {rip:#x} (GPA {gpa:#x})."
+        ));
+    };
+
+    if !matches!(mmio.size, 1 | 2 | 4 | 8) {
+        return Err(anyhow!(
+            "Unsupported MMIO access width {} at GPA {gpa:#x}",
+            mmio.size
+        ));
+    }
+
+    // Per-vCPU LAPIC MMIO window (0xFEE0_0000..0xFEE0_1000)
+    if (lapic::APIC_BASE..lapic::APIC_BASE + 0x1000).contains(&gpa) {
+        let off = gpa - lapic::APIC_BASE;
+        if is_write {
+            let val_to_write = mmio.write_val.unwrap_or(value) as u32;
+            dispatch_lapic_mmio(vcpu_id, off, true, val_to_write, lapic, smp)?;
+            return Ok(VmAction::AdvanceRip(mmio.len));
+        }
+        let raw32 = dispatch_lapic_mmio(vcpu_id, off, false, 0, lapic, smp)?;
+        let val = regs::extend_mmio_read(Some(mmio.instruction), u64::from(raw32), mmio.size)
+            << mmio.shift;
+        return Ok(VmAction::WriteRegAndContinue {
+            reg: mmio.reg,
+            val,
+            mask: mmio.mask,
+            advance_rip: mmio.len,
+        });
+    }
+
+    if is_write {
+        let val_to_write = mmio.write_val.unwrap_or(value);
+        let val_bytes = val_to_write.to_le_bytes();
+        device_mgr
+            .lock()
+            .map_err(|_| anyhow!("Failed to lock device manager"))?
+            .mmio_write(MmioAddress(gpa), &val_bytes[..mmio.size])
+            .map_err(|e| anyhow!("MMIO Write Error at {gpa:#x}: {e:?}"))?;
+        Ok(VmAction::AdvanceRip(mmio.len))
+    } else {
+        let mut data = [0u8; 8];
+        device_mgr
+            .lock()
+            .map_err(|_| anyhow!("Failed to lock device manager"))?
+            .mmio_read(MmioAddress(gpa), &mut data[..mmio.size])
+            .map_err(|e| anyhow!("MMIO Read Error at {gpa:#x}: {e:?}"))?;
+
+        let raw = u64::from_le_bytes(data);
+        let val = regs::extend_mmio_read(Some(mmio.instruction), raw, mmio.size) << mmio.shift;
+        Ok(VmAction::WriteRegAndContinue {
+            reg: mmio.reg,
+            val,
+            mask: mmio.mask,
+            advance_rip: mmio.len,
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_ap_vcpu<B: HypervisorBackend + 'static>(
+    ap: &mut Vcpu<'_, B>,
+    backend: Arc<B>,
+    ioapic: Arc<Mutex<crate::devices::ioapic::Ioapic<B>>>,
+    device_mgr: Arc<Mutex<vm_device::device_manager::IoManager>>,
+    guest_mem: &GuestMemoryMmap,
+    host_tsc_hz: u64,
+    host_tsc_mhz: u32,
+    smp: &Arc<SmpCoordinator<B>>,
+    shutdown_flag: &Arc<AtomicBool>,
+    reset_evt: &Arc<AtomicBool>,
+) -> anyhow::Result<()> {
+    let ap_id = ap.id();
+    let mach_ptr = ap.machine.raw_ptr();
+    let ap_lapic = Arc::new(Mutex::new(Lapic::new(
+        mach_ptr,
+        &raw mut ap.raw,
+        backend,
+        Some(ioapic),
+    )));
+    // IA32_APIC_BASE: enabled (bit 11), BSP bit 8 = 0 for APs
+    let ap_apic_base = Arc::new(Mutex::new(lapic::APIC_BASE | 0x800));
+
+    while !shutdown_flag.load(Ordering::SeqCst) {
+        let Some(vector) = smp.wait_for_sipi(ap_id, shutdown_flag) else {
+            break;
+        };
+
+        let sipi_state = build_ap_sipi_state(vector);
+        ap.set_state(&sipi_state, sys::NVMM_X64_STATE_ALL)
+            .with_context(|| format!("AP {ap_id}: failed to load SIPI real-mode state"))?;
+        info!(
+            "SMP: AP vCPU {ap_id} entering real-mode startup at {:#x}",
+            u64::from(vector) << 12
+        );
+
+        let injector_msr = ap.injector();
+        let injector_mem = ap.injector();
+        let lapic_msr = ap_lapic.clone();
+        let lapic_mem = ap_lapic.clone();
+        let apic_base_msr = ap_apic_base.clone();
+        let smp_msr = smp.clone();
+        let smp_mem = smp.clone();
+        let dm_io = device_mgr.clone();
+        let dm_mem = device_mgr.clone();
+        let gm_mem = guest_mem.clone();
+        let reset_io = reset_evt.clone();
+
+        let mut runner = VcpuRunner::new(ap)
+            .with_stop_flag(shutdown_flag.clone())
+            .on_msr(move |msr, is_write, val, npc| {
+                handle_msr_exit(
+                    ap_id,
+                    msr,
+                    is_write,
+                    val,
+                    npc,
+                    host_tsc_hz,
+                    host_tsc_mhz,
+                    guest_mem,
+                    &injector_msr,
+                    &lapic_msr,
+                    &apic_base_msr,
+                    &smp_msr,
+                )
+            })
+            .on_io(move |port, is_in, data, op_size, npc| {
+                handle_io_exit(port, is_in, data, op_size, npc, &dm_io, &reset_io)
+            })
+            .on_memory(move |gpa, is_write, inst_len, inst_bytes, value| {
+                handle_mmio_exit(
+                    ap_id,
+                    gpa,
+                    is_write,
+                    inst_len,
+                    inst_bytes,
+                    value,
+                    &dm_mem,
+                    &gm_mem,
+                    &injector_mem,
+                    &lapic_mem,
+                    &smp_mem,
+                )
+            })
+            .on_unknown(move |reason| {
+                if reason == 0xffff_ffff_ffff_ffff {
+                    error!("AP {ap_id}: critical hardware error exit, stopping");
+                    return Ok(VmAction::Return(VmExit::Unknown(reason)));
+                }
+                debug!("AP {ap_id}: Unknown Exit {reason:#x}");
+                Ok(VmAction::Continue)
+            });
+
+        while !shutdown_flag.load(Ordering::SeqCst) && !smp.is_waiting_for_sipi(ap_id) {
+            let exit = runner.run()?;
+            if matches!(exit, VmExit::Shutdown) {
+                if reset_evt.load(Ordering::SeqCst) || shutdown_flag.load(Ordering::SeqCst) {
+                    shutdown_flag.store(true, Ordering::SeqCst);
+                    smp.wake_all_for_shutdown();
+                    return Ok(());
+                }
+                // AP halted with IF=0 (e.g. STOP_IPI during poweroff or CPU offline):
+                // park AP cleanly without killing BSP's shutdown sequence.
+                debug!("SMP: AP vCPU {ap_id} halted with IF=0, parking in WaitForSipi");
+                smp.park_ap(ap_id);
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 struct DecodedMmio {
@@ -1796,6 +2051,7 @@ fn decode_mmio_fallback<M: GuestMemory>(
 
 #[allow(clippy::too_many_arguments)]
 fn handle_msr_exit<B: HypervisorBackend>(
+    vcpu_id: u32,
     msr: u32,
     is_write: bool,
     val: u64,
@@ -1806,29 +2062,32 @@ fn handle_msr_exit<B: HypervisorBackend>(
     injector: &crate::system::vmachine::vcpu::VcpuInjector<B>,
     lapic_msr_handle: &Arc<Mutex<Lapic<B>>>,
     apic_base_msr: &Arc<Mutex<u64>>,
+    smp: &Arc<SmpCoordinator<B>>,
 ) -> anyhow::Result<VmAction> {
     // x2APIC MSRs (0x800..=0x8FF)
     if let Some(offset) = is_x2apic_msr(msr) {
-        let mut lapic = lapic_msr_handle
-            .lock()
-            .map_err(|_| anyhow!("Poisoned LAPIC lock"))?;
         if is_write {
-            if offset == 0x300 {
+            if offset == lapic::APIC_ICR_LOW {
                 let low = (val & 0xFFFF_FFFF) as u32;
                 let high = (val >> 32) as u32;
-                lapic.write_reg(0x310, high);
-                lapic.write_reg(0x300, low);
+                {
+                    let mut lapic = lapic_msr_handle
+                        .lock()
+                        .map_err(|_| anyhow!("Poisoned LAPIC lock"))?;
+                    lapic.write_reg(lapic::APIC_ICR_HIGH, high);
+                }
+                dispatch_lapic_mmio(vcpu_id, lapic::APIC_ICR_LOW, true, low, lapic_msr_handle, smp)?;
             } else {
-                lapic.write_reg(offset, val as u32);
+                dispatch_lapic_mmio(vcpu_id, offset, true, val as u32, lapic_msr_handle, smp)?;
             }
             return Ok(VmAction::SetRip(npc));
         }
-        let val64 = if offset == 0x300 {
-            let low = lapic.read_reg(0x300);
-            let high = lapic.read_reg(0x310);
+        let val64 = if offset == lapic::APIC_ICR_LOW {
+            let low = dispatch_lapic_mmio(vcpu_id, lapic::APIC_ICR_LOW, false, 0, lapic_msr_handle, smp)?;
+            let high = dispatch_lapic_mmio(vcpu_id, lapic::APIC_ICR_HIGH, false, 0, lapic_msr_handle, smp)?;
             (u64::from(high) << 32) | u64::from(low)
         } else {
-            u64::from(lapic.read_reg(offset))
+            u64::from(dispatch_lapic_mmio(vcpu_id, offset, false, 0, lapic_msr_handle, smp)?)
         };
         return Ok(VmAction::WriteRdmsr {
             val: val64,

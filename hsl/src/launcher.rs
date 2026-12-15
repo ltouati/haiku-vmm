@@ -19,6 +19,7 @@ pub struct VmmCliConfig {
     pub kernel: PathBuf,
     pub disk: PathBuf,
     pub memory_mib: u64,
+    pub num_cpus: u8,
     pub share_dir: Option<PathBuf>,
     pub cloud_init: Option<PathBuf>,
     pub init_path: String,
@@ -120,6 +121,8 @@ impl VmLauncher for VmmCliLauncher {
             .arg(&self.cfg.disk)
             .arg("--memory")
             .arg(self.cfg.memory_mib.to_string())
+            .arg("--cpus")
+            .arg(self.cfg.num_cpus.clamp(1, 15).to_string())
             .arg("--cmdline")
             .arg(format!(
                 "console=ttyS0 root=/dev/vda rw init={} reboot=k panic=1 pci=conf1",

@@ -598,17 +598,14 @@ mod tests {
         });
 
         // Setup Machine & VCPU
-        let mut test_machine = Machine {
-            raw: crate::system::backend::NvmmMachineHandle(Box::new(unsafe { std::mem::zeroed() })),
-            device_mgr: Arc::new(std::sync::Mutex::new(
-                vm_device::device_manager::IoManager::new(),
-            )),
-            backend: backend.clone(),
-        };
+        let test_machine = Machine::new(
+            crate::system::backend::NvmmMachineHandle(Box::new(unsafe { std::mem::zeroed() })),
+            backend.clone(),
+        );
 
         let mut vcpu = Vcpu {
             _id: 0,
-            machine: &mut test_machine,
+            machine: &test_machine,
             raw: crate::system::backend::NvmmVcpuHandle(Box::new(unsafe { std::mem::zeroed() })),
             tid: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             halted: Arc::new(std::sync::Mutex::new(false)),
@@ -666,17 +663,14 @@ mod tests {
             0
         });
 
-        let mut test_machine = Machine {
-            raw: crate::system::backend::NvmmMachineHandle(Box::new(unsafe { std::mem::zeroed() })),
-            device_mgr: Arc::new(std::sync::Mutex::new(
-                vm_device::device_manager::IoManager::new(),
-            )),
-            backend: backend.clone(),
-        };
+        let test_machine = Machine::new(
+            crate::system::backend::NvmmMachineHandle(Box::new(unsafe { std::mem::zeroed() })),
+            backend.clone(),
+        );
 
         let mut vcpu = Vcpu {
             _id: 0,
-            machine: &mut test_machine,
+            machine: &test_machine,
             raw: crate::system::backend::NvmmVcpuHandle(Box::new(unsafe { std::mem::zeroed() })),
             tid: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             halted: Arc::new(std::sync::Mutex::new(false)),
@@ -719,17 +713,14 @@ mod tests {
             0
         });
 
-        let mut test_machine = Machine {
-            raw: crate::system::backend::NvmmMachineHandle(Box::new(unsafe { std::mem::zeroed() })),
-            device_mgr: Arc::new(std::sync::Mutex::new(
-                vm_device::device_manager::IoManager::new(),
-            )),
-            backend: backend.clone(),
-        };
+        let test_machine = Machine::new(
+            crate::system::backend::NvmmMachineHandle(Box::new(unsafe { std::mem::zeroed() })),
+            backend.clone(),
+        );
 
         let mut vcpu = Vcpu {
             _id: 0,
-            machine: &mut test_machine,
+            machine: &test_machine,
             raw: crate::system::backend::NvmmVcpuHandle(Box::new(unsafe { std::mem::zeroed() })),
             tid: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             halted: Arc::new(std::sync::Mutex::new(false)),
@@ -783,16 +774,13 @@ mod tests {
             0
         });
 
-        let mut test_machine = Machine {
-            backend: backend.clone(),
-            raw: crate::system::backend::NvmmMachineHandle(Box::new(unsafe { std::mem::zeroed() })),
-            device_mgr: Arc::new(std::sync::Mutex::new(
-                vm_device::device_manager::IoManager::new(),
-            )),
-        };
+        let test_machine = Machine::new(
+            crate::system::backend::NvmmMachineHandle(Box::new(unsafe { std::mem::zeroed() })),
+            backend.clone(),
+        );
         let mut vcpu = Vcpu {
             _id: 0,
-            machine: &mut test_machine,
+            machine: &test_machine,
             raw: crate::system::backend::NvmmVcpuHandle(Box::new(unsafe { std::mem::zeroed() })),
             tid: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             halted: Arc::new(std::sync::Mutex::new(false)),

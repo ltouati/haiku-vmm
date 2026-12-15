@@ -167,7 +167,7 @@ pub fn write_mp_table(mem: &GuestMemoryMmap, base_addr: u64, cpus: u8) -> anyhow
     config.entry_count += 1;
 
     // 4. Add IOAPIC Entry
-    let ioapic_id = 2; // ID 2 (cpus are 0, 1..)
+    let ioapic_id = crate::os::acpi::IOAPIC_ID; // ID 15 (collision-free with vCPUs 0..=14)
     let ioapic_entry = MpIoApicEntry {
         type_: 2,
         ioapic_id,

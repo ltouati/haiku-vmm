@@ -18,7 +18,7 @@ use vm_memory::{Bytes, GuestAddress, GuestMemory};
 /// A Virtual CPU.
 pub struct Vcpu<'a, B: HypervisorBackend> {
     pub(crate) _id: u32,
-    pub machine: &'a mut Machine<B>,
+    pub machine: &'a Machine<B>,
     pub(crate) raw: B::VcpuHandle,
     pub(crate) tid: Arc<AtomicUsize>,
     pub(crate) halted: Arc<Mutex<bool>>,
@@ -29,12 +29,17 @@ pub struct Vcpu<'a, B: HypervisorBackend> {
 unsafe impl<B: HypervisorBackend> Send for Vcpu<'_, B> {}
 
 impl<'a, B: HypervisorBackend> Vcpu<'a, B> {
+    #[must_use]
+    pub fn id(&self) -> u32 {
+        self._id
+    }
+
     /// Retrieve CPU State.
     pub fn get_state(&mut self, flags: u64) -> Result<NvmmX64State> {
         unsafe {
             self.machine
                 .backend
-                .get_vcpu_state(&mut self.machine.raw, &mut self.raw, flags)
+                .get_vcpu_state(&mut *self.machine.raw_ptr(), &mut self.raw, flags)
         }
     }
 
@@ -60,7 +65,7 @@ impl<'a, B: HypervisorBackend> Vcpu<'a, B> {
     ) -> Result<()> {
         unsafe {
             self.machine.backend.configure_cpuid(
-                &mut self.machine.raw,
+                &mut *self.machine.raw_ptr(),
                 &mut self.raw,
                 leaf,
                 set_eax,
@@ -146,7 +151,7 @@ impl<'a, B: HypervisorBackend> Vcpu<'a, B> {
         unsafe {
             self.machine
                 .backend
-                .set_vcpu_state(&mut self.machine.raw, &mut self.raw, state, flags)
+                .set_vcpu_state(&mut *self.machine.raw_ptr(), &mut self.raw, state, flags)
         }
     }
 
@@ -155,7 +160,7 @@ impl<'a, B: HypervisorBackend> Vcpu<'a, B> {
         unsafe {
             self.machine
                 .backend
-                .request_interrupt_window(&mut self.machine.raw, &mut self.raw)
+                .request_interrupt_window(&mut *self.machine.raw_ptr(), &mut self.raw)
         }
     }
 
@@ -169,7 +174,7 @@ impl<'a, B: HypervisorBackend> Vcpu<'a, B> {
     pub fn injector(&self) -> VcpuInjector<B> {
         // Unsafe: Getting pointers to handles.
         // B::MachineHandle is owned by Machine. Machine is assumed pinned/stable during run.
-        let mach_ptr = (&raw const self.machine.raw).cast_mut();
+        let mach_ptr = self.machine.raw_ptr();
         let vcpu_ptr = (&raw const self.raw).cast_mut();
 
         VcpuInjector {
@@ -196,7 +201,7 @@ impl<'a, B: HypervisorBackend> Vcpu<'a, B> {
             let exit_result = self
                 .machine
                 .backend
-                .vcpu_run(&mut self.machine.raw, &mut self.raw);
+                .vcpu_run(&mut *self.machine.raw_ptr(), &mut self.raw);
 
             match exit_result {
                 Ok(exit) => {
@@ -316,14 +321,12 @@ impl<B: HypervisorBackend> VcpuInjector<B> {
         debug!("VMM: Stopping VCPU");
         let tid = self.tid.load(Ordering::Relaxed);
         if tid != 0 {
-            // Avoid signaling ourselves if we are running on the VCPU thread
-            // (e.g. during on_pre_run)
             let current_tid = unsafe { usize::try_from(libc::pthread_self()).unwrap() };
-            if current_tid == tid {
-                return Ok(());
+            if current_tid != tid {
+                unsafe {
+                    libc::pthread_kill(tid as libc::pthread_t, libc::SIGUSR1);
+                }
             }
-        } else {
-            panic!("VCPU thread not running!");
         }
         Ok(())
     }
@@ -516,13 +519,10 @@ mod tests {
         // Machine and Vcpu creation needing mocked handles.
         // Machine<MockBackend>
 
-        let mut test_machine = Machine {
-            raw: crate::system::backend::NvmmMachineHandle(Box::new(unsafe { std::mem::zeroed() })),
-            device_mgr: Arc::new(std::sync::Mutex::new(
-                vm_device::device_manager::IoManager::new(),
-            )),
-            backend: backend.clone(),
-        };
+        let test_machine = Machine::new(
+            crate::system::backend::NvmmMachineHandle(Box::new(unsafe { std::mem::zeroed() })),
+            backend.clone(),
+        );
 
         // Create Vcpu
         let mut vcpu = test_machine.create_vcpu(0).expect("Failed to create vcpu");

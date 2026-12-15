@@ -4,8 +4,7 @@ use crate::system::{Machine, VmmSystem};
 use anyhow::Result;
 use log::debug;
 use std::io;
-use std::sync::{Arc, Mutex};
-use vm_device::device_manager::IoManager;
+use std::sync::Arc;
 
 /// Represents the Global NVMM System.
 pub struct NVMMSystem;
@@ -44,10 +43,6 @@ impl VmmSystem for NVMMSystem {
             }
         }
 
-        Ok(Machine {
-            raw: NvmmMachineHandle(raw_box),
-            device_mgr: Arc::new(Mutex::new(IoManager::new())),
-            backend: Arc::new(NvmmBackend),
-        })
+        Ok(Machine::new(NvmmMachineHandle(raw_box), Arc::new(NvmmBackend)))
     }
 }

@@ -28,6 +28,10 @@ struct Args {
     #[arg(long, default_value_t = 512)]
     memory: u64,
 
+    /// Number of guest vCPUs (1..=15)
+    #[arg(long, default_value_t = 1)]
+    cpus: u8,
+
     /// Path to a raw disk image
     #[arg(short, long)]
     disk: Option<PathBuf>,
@@ -151,6 +155,12 @@ fn main() -> anyhow::Result<()> {
     // Clone kernel path for debug thread
     let debug_kernel_path = args.kernel.clone();
 
+    anyhow::ensure!(
+        (1..=vmm::os::smp::MAX_VCPUS).contains(&args.cpus),
+        "--cpus must be between 1 and {}",
+        vmm::os::smp::MAX_VCPUS
+    );
+
     // Use Linux64Guest to setup the machine
     let mut guest = Linux64Guest::new(
         args.kernel,
@@ -158,7 +168,8 @@ fn main() -> anyhow::Result<()> {
         args.memory,
         args.disk,
         args.initrd,
-    );
+    )
+    .with_cpus(args.cpus);
     if let Some(share_spec) = args.share {
         let (tag, path) = if let Some((t, p)) = share_spec.split_once(':')
             && !t.is_empty()
@@ -240,10 +251,10 @@ fn main() -> anyhow::Result<()> {
         );
         guest = guest.with_vsock(vsock_path);
     }
-    let (guest_mem, mut vcpu) = guest.load(&mut machine)?;
+    let (guest_mem, mut vcpus) = guest.load(&mut machine)?;
 
-    // Create injector for the signal thread
-    let injector = vcpu.injector();
+    // Create injector for the signal thread (BSP vCPU 0)
+    let injector = vcpus[0].injector();
     let guest_mem_thread = guest_mem.clone();
 
     // Spawn SIGHUP Handler
@@ -331,7 +342,7 @@ fn main() -> anyhow::Result<()> {
         });
 
         if let Err(e) = guest.run(
-            &mut vcpu,
+            &mut vcpus,
             &guest_mem,
             Some(stats_cb),
             Some(console_writer),
@@ -351,7 +362,7 @@ fn main() -> anyhow::Result<()> {
         let _raw_guard = ui::RawMode::enable(false).ok();
 
         if let Err(e) = guest.run(
-            &mut vcpu,
+            &mut vcpus,
             &guest_mem,
             None,
             None,

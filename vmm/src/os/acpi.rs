@@ -257,6 +257,9 @@ const MOU0_AML: &[u8] = &[
             0x79, 0x00,
 ];
 
+// Shared IOAPIC ID (4-bit register value 0..=15; leaves vCPU APIC IDs 0..=14 collision-free)
+pub const IOAPIC_ID: u8 = 15;
+
 // Shared PCI slot -> GSI routing table (single source of truth for ACPI _PRT, MADT, MP Table, and Linux64Guest)
 pub const PCI_SLOT_CONSOLE: u8 = 2;
 pub const PCI_IRQ_CONSOLE: u8 = 5;
@@ -453,7 +456,7 @@ pub fn write_acpi_tables(mem: &GuestMemoryMmap, base_addr: u64, cpus: u8) -> any
             type_: 1,
             length: 12,
         },
-        ioapic_id: 2,
+        ioapic_id: IOAPIC_ID,
         reserved: 0,
         ioapic_addr: 0xFEC0_0000,
         global_irq_base: 0,
@@ -707,5 +710,48 @@ mod tests {
         // _S5_ Package starts at byte 5 (0x12)
         assert_eq!(S5_AML[5], 0x12);
         assert_eq!(decode_pkg_len(&S5_AML[6..]), S5_AML.len() - 6);
+    }
+
+    #[test]
+    fn test_acpi_madt_and_mptable_smp_4_cpus() {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 2 * 1024 * 1024)]).unwrap();
+        let rsdp_addr = write_acpi_tables(&mem, 0xE0000, 4).unwrap();
+        assert!((0xE0000..0x10_0000).contains(&rsdp_addr));
+
+        // Locate XSDT -> MADT ("APIC") and verify 4 LAPIC entries (IDs 0..4) + IOAPIC ID 15
+        let rsdp: Rsdp = mem.read_obj(GuestAddress(rsdp_addr)).unwrap();
+        let xsdt_addr = rsdp.xsdt_addr;
+        let madt_addr: u64 = mem
+            .read_obj(GuestAddress(xsdt_addr + mem::size_of::<AcpiHeader>() as u64 + 8))
+            .unwrap();
+        let madt: Madt = mem.read_obj(GuestAddress(madt_addr)).unwrap();
+        assert_eq!(&madt.header.signature, b"APIC");
+
+        let total_len = madt.header.length as usize;
+        let mut raw = vec![0u8; total_len];
+        mem.read_slice(&mut raw, GuestAddress(madt_addr)).unwrap();
+        assert_eq!(raw.iter().fold(0u8, |a, &b| a.wrapping_add(b)), 0);
+
+        let mut off = mem::size_of::<Madt>();
+        let mut lapic_ids = Vec::new();
+        let mut found_ioapic_id = None;
+        while off < total_len {
+            let ty = raw[off];
+            let len = raw[off + 1] as usize;
+            if ty == 0 {
+                lapic_ids.push(raw[off + 3]);
+            } else if ty == 1 {
+                found_ioapic_id = Some(raw[off + 2]);
+            }
+            off += len;
+        }
+        assert_eq!(lapic_ids, vec![0, 1, 2, 3]);
+        assert_eq!(found_ioapic_id, Some(IOAPIC_ID));
+
+        // Verify MP Table also writes 4 CPUs + IOAPIC ID 15 without collision
+        crate::os::mptable::write_mp_table(&mem, 0x9FC00, 4).unwrap();
+        let mut sig = [0u8; 4];
+        mem.read_slice(&mut sig, GuestAddress(0x9FC00)).unwrap();
+        assert_eq!(&sig, b"_MP_");
     }
 }

@@ -1,9 +1,9 @@
 #![allow(clippy::cast_possible_truncation)]
 use crate::system::backend::HypervisorBackend;
-use crate::system::nvmm::sys::NvmmCpuid;
 use crate::system::vmachine::vcpu::Vcpu;
 use anyhow::{Result, anyhow};
 use log::debug;
+use std::cell::UnsafeCell;
 use std::io;
 use std::sync::{Arc, Mutex};
 use vm_device::device_manager::IoManager;
@@ -13,27 +13,41 @@ use vm_memory::{
 
 /// A Virtual Machine instance.
 pub struct Machine<B: HypervisorBackend> {
-    pub(crate) raw: B::MachineHandle,
+    pub(crate) raw: UnsafeCell<B::MachineHandle>,
     pub device_mgr: Arc<Mutex<IoManager>>,
     pub(crate) backend: Arc<B>,
 }
 
 impl<B: HypervisorBackend> Drop for Machine<B> {
     fn drop(&mut self) {
-        unsafe { self.backend.machine_destroy(&mut self.raw) };
+        unsafe { self.backend.machine_destroy(self.raw.get_mut()) };
     }
 }
 
 unsafe impl<B: HypervisorBackend> Send for Machine<B> {}
+unsafe impl<B: HypervisorBackend> Sync for Machine<B> {}
 
 impl<B: HypervisorBackend> Machine<B> {
-    pub fn create_vcpu(&mut self, id: u32) -> Result<Vcpu<'_, B>> {
+    #[must_use]
+    pub fn new(raw: B::MachineHandle, backend: Arc<B>) -> Self {
+        Self {
+            raw: UnsafeCell::new(raw),
+            device_mgr: Arc::new(Mutex::new(IoManager::new())),
+            backend,
+        }
+    }
+
+    pub(crate) fn raw_ptr(&self) -> *mut B::MachineHandle {
+        self.raw.get()
+    }
+
+    pub fn create_vcpu(&self, id: u32) -> Result<Vcpu<'_, B>> {
         let mut vcpu_handle = self.backend.create_vcpu_handle();
 
-        debug!("Calling nvmm_vcpu_create...");
+        debug!("Calling nvmm_vcpu_create(id={id})...");
         if unsafe {
             self.backend
-                .vcpu_create(&mut self.raw, NvmmCpuid::default(), &mut vcpu_handle)
+                .vcpu_create(&mut *self.raw.get(), id, &mut vcpu_handle)
         } != 0
         {
             return Err(io::Error::last_os_error().into());
@@ -62,14 +76,14 @@ impl<B: HypervisorBackend> Machine<B> {
 
             // Register HVA
             debug!("Calling nvmm_hva_map...");
-            if unsafe { self.backend.hva_map(&mut self.raw, host_ptr as usize, size) } != 0 {
+            if unsafe { self.backend.hva_map(self.raw.get_mut(), host_ptr as usize, size) } != 0 {
                 return Err(io::Error::last_os_error().into());
             }
             // Map to GPA
             debug!("Calling nvmm_gpa_map...");
             if unsafe {
                 self.backend
-                    .gpa_map(&mut self.raw, host_ptr as usize, base, size, 7)
+                    .gpa_map(self.raw.get_mut(), host_ptr as usize, base, size, 7)
             } != 0
             {
                 return Err(io::Error::last_os_error().into());
