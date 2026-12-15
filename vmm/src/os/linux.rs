@@ -103,6 +103,7 @@ const VIRTIO_VSOCK_MMIO_BAR0: u32 = 0xE000_4000;
 const VIRTIO_FS_IRQ: u8 = PCI_IRQ_FS;
 const VIRTIO_FS_SLOT: u8 = PCI_SLOT_FS;
 const VIRTIO_FS_MMIO_BAR0: u32 = 0xE000_8000;
+const VIRTIO_NET_MMIO_BAR0: u32 = 0xE000_C000;
 
 pub struct Linux64Guest {
     pub kernel_path: PathBuf,
@@ -898,9 +899,17 @@ impl Linux64Guest {
                     .context("VirtIO-9P PCI IO")?;
             }
 
-            // Initialize VirtIO-Net (PCI Legacy, Slot 6, IRQ 11, IO BAR 0xC400)
+            // Initialize VirtIO-Net (Modern PCI 1.0, Slot 6, IRQ 11, MMIO BAR0 0xE000_C000)
             if let Some(net_cfg) = self.net_config.as_ref() {
-                info!("Initializing VirtIO-Net (PCI Legacy): {net_cfg:?}");
+                anyhow::ensure!(
+                    self.memory_size_mib.saturating_mul(1024 * 1024)
+                        <= u64::from(VIRTIO_BALLOON_MMIO_BAR0),
+                    "Guest RAM ({} MiB) overlaps Modern PCI MMIO window at {VIRTIO_BALLOON_MMIO_BAR0:#x}",
+                    self.memory_size_mib
+                );
+                info!(
+                    "Initializing VirtIO-Net (Modern PCI 1.0, Slot {VIRTIO_NET_SLOT}, IRQ {VIRTIO_NET_IRQ}, BAR0 {VIRTIO_NET_MMIO_BAR0:#x}): {net_cfg:?}"
+                );
                 let backend = net_cfg.build_backend()?;
                 let mut net_dev = VirtioNetDevice::<B>::new(net_cfg.guest_mac(), backend)?;
                 net_dev.set_memory(guest_mem.clone());
@@ -916,10 +925,10 @@ impl Linux64Guest {
                     }
                 });
 
-                let virtio_pci_net = Arc::new(Mutex::new(VirtioPciDevice::new(
+                let virtio_pci_net = Arc::new(Mutex::new(VirtioPciModernDevice::new(
                     net_dev,
                     VIRTIO_NET_IRQ,
-                    0xC400,
+                    VIRTIO_NET_MMIO_BAR0,
                     ack_handler,
                 )));
 
@@ -929,12 +938,15 @@ impl Linux64Guest {
                     .add_device(VIRTIO_NET_SLOT, virtio_pci_net.clone());
 
                 device_mgr
-                    .register_pio(
-                        PioRange::new(PioAddress(0xC400), 0x100)
-                            .map_err(|e| anyhow!("Invalid PIO Range: {e:?}"))?,
+                    .register_mmio(
+                        MmioRange::new(
+                            MmioAddress(u64::from(VIRTIO_NET_MMIO_BAR0)),
+                            u64::from(MODERN_BAR_SIZE),
+                        )
+                        .map_err(|e| anyhow!("Invalid MMIO Range: {e:?}"))?,
                         virtio_pci_net,
                     )
-                    .context("VirtIO-Net PCI IO")?;
+                    .context("VirtIO-Net Modern PCI MMIO")?;
             }
 
             // Initialize Cloud-Init NoCloud CIDATA Seed Disk (Read-Only VirtIO-Blk, Slot 7, IRQ 5, IO BAR 0xC500)
