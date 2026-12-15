@@ -1,0 +1,10 @@
+[package]
+name = "hsl-agent"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Lightweight Linux guest agent daemon for HSL (Haiku Subsystem for Linux)"
+
+[dependencies]
+hsl-proto = { path = "../hsl-proto" }
+libc = "1.0.0-alpha.1"

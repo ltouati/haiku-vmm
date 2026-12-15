@@ -1,0 +1,936 @@
+// SPDX-License-Identifier: MIT
+//! Linux guest agent library for HSL (multiplexed PTY & piped command execution).
+
+#[cfg(target_os = "linux")]
+pub mod pty;
+
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use hsl_proto::{Frame, PROTOCOL_VERSION, WinSize, read_frame, write_frame};
+
+const MAX_SESSIONS_PER_CONN: usize = 64;
+const STREAM_CHUNK_SIZE: usize = 16 * 1024;
+const DEFAULT_PATH_ENV: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// Cloneable handle that stops a running `AgentServer` immediately (waking `poll(2)`).
+#[derive(Clone)]
+pub struct ShutdownHandle {
+    stop: Arc<AtomicBool>,
+    wake_tx: Arc<OwnedFd>,
+}
+
+impl ShutdownHandle {
+    pub fn request_shutdown(&self) {
+        self.stop.store(true, Ordering::Release);
+        let b = 1u8;
+        let _ = unsafe {
+            libc::write(
+                self.wake_tx.as_raw_fd(),
+                (&raw const b).cast::<libc::c_void>(),
+                1,
+            )
+        };
+    }
+
+    #[must_use]
+    pub fn is_requested(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+}
+
+fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Event-driven TCP server accepting multiplexed `hsl-proto` connections.
+pub struct AgentServer {
+    listener: TcpListener,
+    addr: SocketAddr,
+    wake_rx: OwnedFd,
+    shutdown: ShutdownHandle,
+}
+
+impl AgentServer {
+    pub fn bind(addr: &str) -> io::Result<Self> {
+        let listener = TcpListener::bind(addr)?;
+        listener.set_nonblocking(true)?;
+        let local = listener.local_addr()?;
+
+        let mut fds = [-1i32; 2];
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let wake_rx = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let wake_tx = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        set_nonblocking(wake_rx.as_raw_fd())?;
+        set_nonblocking(wake_tx.as_raw_fd())?;
+
+        Ok(Self {
+            listener,
+            addr: local,
+            wake_rx,
+            shutdown: ShutdownHandle {
+                stop: Arc::new(AtomicBool::new(false)),
+                wake_tx: Arc::new(wake_tx),
+            },
+        })
+    }
+
+    #[must_use]
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    #[must_use]
+    pub fn shutdown_handle(&self) -> ShutdownHandle {
+        self.shutdown.clone()
+    }
+
+    /// Block in `poll(2)` accepting incoming `hsld` connections until shutdown is requested.
+    pub fn run_until_stopped(&self) -> io::Result<()> {
+        let mut pfds = [
+            libc::pollfd {
+                fd: self.listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: self.wake_rx.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+
+        while !self.shutdown.is_requested() {
+            pfds[0].revents = 0;
+            pfds[1].revents = 0;
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if self.shutdown.is_requested() {
+                break;
+            }
+            if (pfds[0].revents & libc::POLLIN) != 0 {
+                loop {
+                    match self.listener.accept() {
+                        Ok((stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_nodelay(true);
+                            let sh = self.shutdown.clone();
+                            let _ = thread::Builder::new()
+                                .name("hsl-agent-conn".to_string())
+                                .spawn(move || {
+                                    let _ = handle_connection(stream, sh);
+                                });
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+enum SessionStdin {
+    Pipe(Option<ChildStdin>),
+    Pty(Arc<OwnedFd>),
+}
+
+struct ActiveSession {
+    pid: i32,
+    is_pty: bool,
+    stdin: SessionStdin,
+}
+
+type SharedWriter = Arc<Mutex<TcpStream>>;
+type SessionTable = Arc<Mutex<HashMap<u32, ActiveSession>>>;
+
+fn send_frame(writer: &SharedWriter, frame: &Frame) -> io::Result<()> {
+    let mut guard = writer
+        .lock()
+        .map_err(|_| io::Error::other("poisoned writer lock"))?;
+    write_frame(&mut *guard, frame)
+}
+
+/// Handle a single multiplexed `hsl-proto` TCP connection.
+pub fn handle_connection(mut reader: TcpStream, shutdown: ShutdownHandle) -> io::Result<()> {
+    let writer_stream = reader.try_clone()?;
+    let writer: SharedWriter = Arc::new(Mutex::new(writer_stream));
+    let sessions: SessionTable = Arc::new(Mutex::new(HashMap::new()));
+
+    // 1. Require Hello handshake first.
+    match read_frame(&mut reader)? {
+        Some(Frame::Hello { version }) if version == PROTOCOL_VERSION => {
+            send_frame(
+                &writer,
+                &Frame::HelloAck {
+                    version: PROTOCOL_VERSION,
+                    ok: true,
+                },
+            )?;
+        }
+        Some(Frame::Hello { .. }) => {
+            let _ = send_frame(
+                &writer,
+                &Frame::HelloAck {
+                    version: PROTOCOL_VERSION,
+                    ok: false,
+                },
+            );
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "protocol version mismatch",
+            ));
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected Hello handshake",
+            ));
+        }
+    }
+
+    // 2. Dispatch multiplexed control & I/O frames.
+    let loop_res: io::Result<()> = (|| {
+        while let Some(frame) = read_frame(&mut reader)? {
+            match frame {
+                Frame::Ping => {
+                    send_frame(&writer, &Frame::Pong)?;
+                }
+                Frame::Shutdown => {
+                    shutdown.request_shutdown();
+                    break;
+                }
+                Frame::OpenSession {
+                    id,
+                    argv,
+                    env,
+                    cwd,
+                    pty,
+                } => {
+                    if let Err(e) = open_session(
+                        id,
+                        argv,
+                        env,
+                        cwd,
+                        pty,
+                        Arc::clone(&writer),
+                        Arc::clone(&sessions),
+                    ) {
+                        send_frame(
+                            &writer,
+                            &Frame::SessionOpened {
+                                id,
+                                ok: false,
+                                error: e.to_string(),
+                            },
+                        )?;
+                    }
+                }
+                Frame::Stdin { id, data } => {
+                    write_session_stdin(&sessions, id, &data);
+                }
+                Frame::Resize { id, rows, cols } => {
+                    resize_session(&sessions, id, rows, cols);
+                }
+                Frame::Signal { id, sig } => {
+                    signal_session(&sessions, id, sig);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    })();
+
+    // 3. Clean up any active child sessions if the client disconnected abruptly.
+    if let Ok(mut map) = sessions.lock() {
+        for (_, sess) in map.drain() {
+            let target = if sess.is_pty { -sess.pid } else { sess.pid };
+            unsafe {
+                libc::kill(target, libc::SIGHUP);
+                libc::kill(target, libc::SIGTERM);
+            }
+        }
+    }
+
+    loop_res
+}
+
+fn dir_is_traversable(p: &Path) -> bool {
+    p.is_dir() && std::fs::read_dir(p).is_ok()
+}
+
+fn resolve_cwd(requested: &str) -> PathBuf {
+    if !requested.is_empty() {
+        let p = Path::new(requested);
+        if dir_is_traversable(p) {
+            return p.to_path_buf();
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let p = PathBuf::from(home);
+        if dir_is_traversable(&p) {
+            return p;
+        }
+    }
+    PathBuf::from("/")
+}
+
+fn build_base_command(argv: &[String], env: &[(String, String)], cwd: &str) -> io::Result<Command> {
+    let prog = argv
+        .first()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty argv"))?;
+    let mut cmd = Command::new(prog);
+    cmd.args(&argv[1..]);
+    cmd.current_dir(resolve_cwd(cwd));
+    if std::env::var_os("PATH").is_none() {
+        cmd.env("PATH", DEFAULT_PATH_ENV);
+    }
+    if std::env::var_os("HOME").is_none() {
+        cmd.env("HOME", "/root");
+    }
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    Ok(cmd)
+}
+
+fn open_session(
+    id: u32,
+    argv: Vec<String>,
+    env: Vec<(String, String)>,
+    cwd: String,
+    pty_opt: Option<WinSize>,
+    writer: SharedWriter,
+    sessions: SessionTable,
+) -> io::Result<()> {
+    {
+        let guard = sessions
+            .lock()
+            .map_err(|_| io::Error::other("poisoned session lock"))?;
+        if guard.len() >= MAX_SESSIONS_PER_CONN {
+            return Err(io::Error::other("MAX_SESSIONS_PER_CONN exceeded"));
+        }
+        if guard.contains_key(&id) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("duplicate session id {id}"),
+            ));
+        }
+    }
+
+    match pty_opt {
+        None => spawn_piped_session(id, &argv, &env, &cwd, writer, sessions),
+        Some(ws) => {
+            #[cfg(target_os = "linux")]
+            {
+                spawn_pty_session(id, &argv, &env, &cwd, ws, writer, sessions)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = ws;
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "PTY sessions are only supported on Linux",
+                ))
+            }
+        }
+    }
+}
+
+fn spawn_piped_session(
+    id: u32,
+    argv: &[String],
+    env: &[(String, String)],
+    cwd: &str,
+    writer: SharedWriter,
+    sessions: SessionTable,
+) -> io::Result<()> {
+    let mut cmd = build_base_command(argv, env, cwd)?;
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn()?;
+    let pid = child.id() as i32;
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    sessions
+        .lock()
+        .map_err(|_| io::Error::other("poisoned session lock"))?
+        .insert(
+            id,
+            ActiveSession {
+                pid,
+                is_pty: false,
+                stdin: SessionStdin::Pipe(stdin),
+            },
+        );
+
+    // Emit SessionOpened strictly BEFORE spawning reader/waiter threads so clients
+    // always observe SessionOpened prior to any Stdout/Stderr/Exit frames.
+    send_frame(
+        &writer,
+        &Frame::SessionOpened {
+            id,
+            ok: true,
+            error: String::new(),
+        },
+    )?;
+
+    let out_thread = stdout.map(|mut r| {
+        let w = Arc::clone(&writer);
+        thread::spawn(move || pump_reader_to_frame(&mut r, &w, id, false))
+    });
+    let err_thread = stderr.map(|mut r| {
+        let w = Arc::clone(&writer);
+        thread::spawn(move || pump_reader_to_frame(&mut r, &w, id, true))
+    });
+
+    thread::spawn(move || {
+        wait_and_finish(id, child, out_thread, err_thread, writer, sessions);
+    });
+
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_pty_session(
+    id: u32,
+    argv: &[String],
+    env: &[(String, String)],
+    cwd: &str,
+    ws: WinSize,
+    writer: SharedWriter,
+    sessions: SessionTable,
+) -> io::Result<()> {
+    let (master, slave) = pty::open_pty(ws)?;
+    let slave_raw = slave.as_raw_fd();
+
+    let mut cmd = build_base_command(argv, env, cwd)?;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    // SAFETY: pre_exec only calls async-signal-safe POSIX syscalls (setsid, ioctl, dup2, close).
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::ioctl(slave_raw, libc::TIOCSCTTY as _, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            for target_fd in 0..=2 {
+                if libc::dup2(slave_raw, target_fd) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            if slave_raw > 2 {
+                libc::close(slave_raw);
+            }
+            Ok(())
+        });
+    }
+
+    let child = cmd.spawn()?;
+    // Parent closes slave fd immediately so master receives EIO/EOF when child exits.
+    drop(slave);
+
+    let pid = child.id() as i32;
+    let master_arc = Arc::new(master);
+    let master_for_reader = Arc::clone(&master_arc);
+
+    sessions
+        .lock()
+        .map_err(|_| io::Error::other("poisoned session lock"))?
+        .insert(
+            id,
+            ActiveSession {
+                pid,
+                is_pty: true,
+                stdin: SessionStdin::Pty(master_arc),
+            },
+        );
+
+    // Emit SessionOpened strictly BEFORE spawning reader/waiter threads.
+    send_frame(
+        &writer,
+        &Frame::SessionOpened {
+            id,
+            ok: true,
+            error: String::new(),
+        },
+    )?;
+
+    let w_clone = Arc::clone(&writer);
+    let reader_thread = thread::spawn(move || {
+        let mut buf = [0u8; STREAM_CHUNK_SIZE];
+        loop {
+            let n = unsafe {
+                libc::read(
+                    master_for_reader.as_raw_fd(),
+                    buf.as_mut_ptr().cast::<libc::c_void>(),
+                    buf.len(),
+                )
+            };
+            if n > 0 {
+                if send_frame(
+                    &w_clone,
+                    &Frame::Stdout {
+                        id,
+                        data: buf[..n as usize].to_vec(),
+                    },
+                )
+                .is_err()
+                {
+                    break;
+                }
+            } else if n == 0 {
+                break;
+            } else {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                // Linux PTY master returns EIO once all slave fds are closed.
+                break;
+            }
+        }
+    });
+
+    thread::spawn(move || {
+        wait_and_finish(id, child, Some(reader_thread), None, writer, sessions);
+    });
+
+    Ok(())
+}
+
+fn pump_reader_to_frame<R: Read>(reader: &mut R, writer: &SharedWriter, id: u32, is_stderr: bool) {
+    let mut buf = [0u8; STREAM_CHUNK_SIZE];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let frame = if is_stderr {
+                    Frame::Stderr {
+                        id,
+                        data: buf[..n].to_vec(),
+                    }
+                } else {
+                    Frame::Stdout {
+                        id,
+                        data: buf[..n].to_vec(),
+                    }
+                };
+                if send_frame(writer, &frame).is_err() {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+}
+
+fn wait_and_finish(
+    id: u32,
+    mut child: Child,
+    out_thread: Option<thread::JoinHandle<()>>,
+    err_thread: Option<thread::JoinHandle<()>>,
+    writer: SharedWriter,
+    sessions: SessionTable,
+) {
+    let status = child.wait();
+    // Always drain stdout/stderr/PTY readers BEFORE sending Exit so no output is lost.
+    if let Some(t) = out_thread {
+        let _ = t.join();
+    }
+    if let Some(t) = err_thread {
+        let _ = t.join();
+    }
+    if let Ok(mut map) = sessions.lock() {
+        map.remove(&id);
+    }
+    let code = match status {
+        Ok(st) => st
+            .code()
+            .unwrap_or_else(|| st.signal().map_or(1, |sig| 128 + sig)),
+        Err(_) => 1,
+    };
+    let _ = send_frame(&writer, &Frame::Exit { id, code });
+}
+
+fn write_session_stdin(sessions: &SessionTable, id: u32, data: &[u8]) {
+    let Ok(mut map) = sessions.lock() else {
+        return;
+    };
+    let Some(sess) = map.get_mut(&id) else {
+        return;
+    };
+    match &mut sess.stdin {
+        SessionStdin::Pipe(pipe_opt) => {
+            if data.is_empty() {
+                *pipe_opt = None;
+            } else if let Some(stdin) = pipe_opt.as_mut() {
+                let _ = stdin.write_all(data);
+                let _ = stdin.flush();
+            }
+        }
+        SessionStdin::Pty(master) => {
+            if !data.is_empty() {
+                let mut written = 0usize;
+                while written < data.len() {
+                    let n = unsafe {
+                        libc::write(
+                            master.as_raw_fd(),
+                            data[written..].as_ptr().cast::<libc::c_void>(),
+                            data.len() - written,
+                        )
+                    };
+                    if n > 0 {
+                        written += n as usize;
+                    } else if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn resize_session(sessions: &SessionTable, id: u32, rows: u16, cols: u16) {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(map) = sessions.lock() else {
+            return;
+        };
+        if let Some(sess) = map.get(&id)
+            && let SessionStdin::Pty(master) = &sess.stdin
+        {
+            let _ = pty::resize_pty(master.as_raw_fd(), rows, cols);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (sessions, id, rows, cols);
+    }
+}
+
+fn signal_session(sessions: &SessionTable, id: u32, sig: i32) {
+    let Ok(map) = sessions.lock() else {
+        return;
+    };
+    if let Some(sess) = map.get(&id) {
+        let target = if sess.is_pty { -sess.pid } else { sess.pid };
+        unsafe {
+            libc::kill(target, sig);
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn spawn_test_server() -> (SocketAddr, ShutdownHandle, thread::JoinHandle<()>) {
+        let srv = AgentServer::bind("127.0.0.1:0").expect("bind test server");
+        let addr = srv.local_addr();
+        let sh = srv.shutdown_handle();
+        let join = thread::spawn(move || {
+            let _ = srv.run_until_stopped();
+        });
+        (addr, sh, join)
+    }
+
+    #[test]
+    fn test_agent_handshake_ping_and_piped_command_io_and_exit_codes() {
+        let (addr, sh, join) = spawn_test_server();
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+        write_frame(
+            &mut s,
+            &Frame::Hello {
+                version: PROTOCOL_VERSION,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_frame(&mut s).unwrap(),
+            Some(Frame::HelloAck {
+                version: PROTOCOL_VERSION,
+                ok: true
+            })
+        );
+
+        write_frame(&mut s, &Frame::Ping).unwrap();
+        assert_eq!(read_frame(&mut s).unwrap(), Some(Frame::Pong));
+
+        write_frame(
+            &mut s,
+            &Frame::OpenSession {
+                id: 1,
+                argv: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "cat; echo err-msg >&2; exit 42".into(),
+                ],
+                env: vec![("HSL_TEST_VAR".into(), "ok".into())],
+                cwd: "/tmp".into(),
+                pty: None,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            read_frame(&mut s).unwrap(),
+            Some(Frame::SessionOpened {
+                id: 1,
+                ok: true,
+                error: String::new()
+            })
+        );
+
+        write_frame(
+            &mut s,
+            &Frame::Stdin {
+                id: 1,
+                data: b"hello-pipe\n".to_vec(),
+            },
+        )
+        .unwrap();
+        write_frame(&mut s, &Frame::Stdin { id: 1, data: vec![] }).unwrap();
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut exit_code = None;
+        while let Some(frame) = read_frame(&mut s).unwrap() {
+            match frame {
+                Frame::Stdout { id: 1, data } => out.extend_from_slice(&data),
+                Frame::Stderr { id: 1, data } => err.extend_from_slice(&data),
+                Frame::Exit { id: 1, code } => {
+                    exit_code = Some(code);
+                    break;
+                }
+                other => panic!("Unexpected frame: {other:?}"),
+            }
+        }
+        assert_eq!(out, b"hello-pipe\n");
+        assert_eq!(err, b"err-msg\n");
+        assert_eq!(exit_code, Some(42));
+
+        drop(s);
+        sh.request_shutdown();
+        join.join().unwrap();
+    }
+
+    #[test]
+    fn test_agent_concurrent_multiplexed_sessions() {
+        let (addr, sh, join) = spawn_test_server();
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+        write_frame(
+            &mut s,
+            &Frame::Hello {
+                version: PROTOCOL_VERSION,
+            },
+        )
+        .unwrap();
+        let _ = read_frame(&mut s).unwrap();
+
+        for id in [10u32, 20u32] {
+            write_frame(
+                &mut s,
+                &Frame::OpenSession {
+                    id,
+                    argv: vec!["/bin/sh".into(), "-c".into(), format!("echo session-{id}")],
+                    env: vec![],
+                    cwd: "/nonexistent-dir-should-fallback".into(),
+                    pty: None,
+                },
+            )
+            .unwrap();
+        }
+
+        let mut outs: HashMap<u32, Vec<u8>> = HashMap::new();
+        let mut exits: HashMap<u32, i32> = HashMap::new();
+        while exits.len() < 2 {
+            match read_frame(&mut s).unwrap().unwrap() {
+                Frame::SessionOpened { ok, .. } => assert!(ok),
+                Frame::Stdout { id, data } => outs.entry(id).or_default().extend_from_slice(&data),
+                Frame::Exit { id, code } => {
+                    exits.insert(id, code);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(outs[&10], b"session-10\n");
+        assert_eq!(outs[&20], b"session-20\n");
+        assert_eq!(exits[&10], 0);
+        assert_eq!(exits[&20], 0);
+
+        drop(s);
+        sh.request_shutdown();
+        join.join().unwrap();
+    }
+
+    #[test]
+    fn test_agent_pty_winsize_resize_and_sigint() {
+        let (addr, sh, join) = spawn_test_server();
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+        write_frame(
+            &mut s,
+            &Frame::Hello {
+                version: PROTOCOL_VERSION,
+            },
+        )
+        .unwrap();
+        let _ = read_frame(&mut s).unwrap();
+
+        // 1. Verify PTY reports initial WinSize (30x100), then after Resize (45x140)
+        write_frame(
+            &mut s,
+            &Frame::OpenSession {
+                id: 3,
+                argv: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "stty size; read line; stty size".into(),
+                ],
+                env: vec![("TERM".into(), "xterm-256color".into())],
+                cwd: "/tmp".into(),
+                pty: Some(WinSize {
+                    rows: 30,
+                    cols: 100,
+                }),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            read_frame(&mut s).unwrap(),
+            Some(Frame::SessionOpened {
+                id: 3,
+                ok: true,
+                error: String::new()
+            })
+        );
+
+        let mut pty_out = Vec::new();
+        while !String::from_utf8_lossy(&pty_out).contains("30 100") {
+            match read_frame(&mut s).unwrap().unwrap() {
+                Frame::Stdout { id: 3, data } => pty_out.extend_from_slice(&data),
+                other => panic!("Unexpected frame while waiting for initial stty: {other:?}"),
+            }
+        }
+
+        write_frame(
+            &mut s,
+            &Frame::Resize {
+                id: 3,
+                rows: 45,
+                cols: 140,
+            },
+        )
+        .unwrap();
+        write_frame(
+            &mut s,
+            &Frame::Stdin {
+                id: 3,
+                data: b"go\n".to_vec(),
+            },
+        )
+        .unwrap();
+
+        let mut exit_code = None;
+        while let Some(frame) = read_frame(&mut s).unwrap() {
+            match frame {
+                Frame::Stdout { id: 3, data } => pty_out.extend_from_slice(&data),
+                Frame::Exit { id: 3, code } => {
+                    exit_code = Some(code);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let text = String::from_utf8_lossy(&pty_out);
+        assert!(text.contains("30 100"), "missing initial size in: {text}");
+        assert!(text.contains("45 140"), "missing resized size in: {text}");
+        assert_eq!(exit_code, Some(0));
+
+        // 2. Verify Frame::Signal(SIGTERM) terminates a long-running child promptly
+        write_frame(
+            &mut s,
+            &Frame::OpenSession {
+                id: 4,
+                argv: vec!["/bin/sleep".into(), "30".into()],
+                env: vec![],
+                cwd: "/tmp".into(),
+                pty: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_frame(&mut s).unwrap(),
+            Some(Frame::SessionOpened {
+                id: 4,
+                ok: true,
+                error: String::new()
+            })
+        );
+        write_frame(
+            &mut s,
+            &Frame::Signal {
+                id: 4,
+                sig: libc::SIGTERM,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_frame(&mut s).unwrap(),
+            Some(Frame::Exit {
+                id: 4,
+                code: 128 + libc::SIGTERM
+            })
+        );
+
+        // 3. Frame::Shutdown wakes AgentServer cleanly without external connect hack
+        write_frame(&mut s, &Frame::Shutdown).unwrap();
+        drop(s);
+        join.join().unwrap();
+        assert!(sh.is_requested());
+    }
+}
