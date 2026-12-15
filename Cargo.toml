@@ -2,6 +2,7 @@
 members = [
     "vmm",
     "vmm-cli",
-    "linux-loader"
+    "linux-loader",
+    "hsl-proto"
 ]
 resolver = "2"
