@@ -37,6 +37,7 @@ pub mod virtio_console;
 pub mod virtio_net;
 
 pub mod virtio_pci;
+pub mod virtio_pci_modern;
 pub mod virtio_rng;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
