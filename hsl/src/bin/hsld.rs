@@ -115,7 +115,7 @@ struct Args {
     #[arg(long, default_value_t = DEFAULT_DISK_SIZE_GB)]
     disk_size_gb: u64,
 
-    /// Linux distro to auto-download on first boot if `--disk` does not exist (`ubuntu` or `alpine`)
+    /// Linux distro to auto-download on first boot if `--disk` does not exist (`ubuntu`, `ubuntu-latest`, `ubuntu-YY.MM`, or `alpine`)
     #[arg(long, default_value = "ubuntu")]
     distro: String,
 
@@ -234,7 +234,7 @@ fn main() -> anyhow::Result<()> {
         saved_args.push("--disk-size-gb".into());
         saved_args.push(args.disk_size_gb.to_string());
         saved_args.push("--distro".into());
-        saved_args.push(distro.as_str().into());
+        saved_args.push(distro.as_str());
         saved_args.push("--bootstrap-initrd".into());
         saved_args.push(bootstrap_initrd_abs.to_string_lossy().into_owned());
         saved_args.push("--hsl-agent".into());

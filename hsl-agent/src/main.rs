@@ -70,6 +70,73 @@ fn maybe_auto_resize_root() {
 #[cfg(not(target_os = "linux"))]
 fn maybe_auto_resize_root() {}
 
+#[cfg(target_os = "linux")]
+fn configure_guest_network_native() {
+    use std::mem::zeroed;
+    use std::net::Ipv4Addr;
+
+    fn make_sockaddr_in(ip: Ipv4Addr) -> libc::sockaddr {
+        let mut sa: libc::sockaddr_in = unsafe { zeroed() };
+        sa.sin_family = libc::AF_INET as libc::sa_family_t;
+        sa.sin_addr = libc::in_addr {
+            s_addr: u32::from_ne_bytes(ip.octets()),
+        };
+        unsafe { std::mem::transmute(sa) }
+    }
+
+    fn set_iface_ip_and_up(fd: libc::c_int, name: &str, ip: Ipv4Addr, mask: Ipv4Addr) -> bool {
+        let mut ifr: libc::ifreq = unsafe { zeroed() };
+        for (i, b) in name.bytes().take(libc::IFNAMSIZ - 1).enumerate() {
+            ifr.ifr_name[i] = b as libc::c_char;
+        }
+        ifr.ifr_ifru.ifru_addr = make_sockaddr_in(ip);
+        if unsafe { libc::ioctl(fd, libc::SIOCSIFADDR as libc::Ioctl, &raw mut ifr) } != 0 {
+            return false;
+        }
+        ifr.ifr_ifru.ifru_netmask = make_sockaddr_in(mask);
+        let _ = unsafe { libc::ioctl(fd, libc::SIOCSIFNETMASK as libc::Ioctl, &raw mut ifr) };
+        if unsafe { libc::ioctl(fd, libc::SIOCGIFFLAGS as libc::Ioctl, &raw mut ifr) } == 0 {
+            let flags = unsafe { ifr.ifr_ifru.ifru_flags };
+            ifr.ifr_ifru.ifru_flags = flags | (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
+            let _ = unsafe { libc::ioctl(fd, libc::SIOCSIFFLAGS as libc::Ioctl, &raw mut ifr) };
+        }
+        true
+    }
+
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+    if fd < 0 {
+        return;
+    }
+
+    let _ = set_iface_ip_and_up(
+        fd,
+        "lo",
+        Ipv4Addr::new(127, 0, 0, 1),
+        Ipv4Addr::new(255, 0, 0, 0),
+    );
+
+    if set_iface_ip_and_up(
+        fd,
+        "eth0",
+        Ipv4Addr::new(10, 0, 2, 15),
+        Ipv4Addr::new(255, 255, 255, 0),
+    ) {
+        let mut rt: libc::rtentry = unsafe { zeroed() };
+        rt.rt_dst = make_sockaddr_in(Ipv4Addr::UNSPECIFIED);
+        rt.rt_genmask = make_sockaddr_in(Ipv4Addr::UNSPECIFIED);
+        rt.rt_gateway = make_sockaddr_in(Ipv4Addr::new(10, 0, 2, 2));
+        rt.rt_flags = (libc::RTF_UP | libc::RTF_GATEWAY) as libc::c_ushort;
+        let _ = unsafe { libc::ioctl(fd, libc::SIOCADDRT as libc::Ioctl, &raw mut rt) };
+    }
+
+    unsafe {
+        libc::close(fd);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn configure_guest_network_native() {}
+
 /// Minimal PID 1 Linux guest bootstrap: mount virtual filesystems, configure `eth0`
 /// for `UserNetBackend` (`10.0.2.15/24`, gw `10.0.2.2`, dns `10.0.2.3`), and mount
 /// the Haiku VirtIO-9P host drive at `/mnt/boot`.
@@ -95,10 +162,7 @@ fn bootstrap_guest_init() {
         let _ = fs::set_permissions("/tmp/.X11-unix", fs::Permissions::from_mode(0o1777));
     }
 
-    run_best_effort("ip", &["link", "set", "lo", "up"]);
-    run_best_effort("ip", &["link", "set", "eth0", "up"]);
-    run_best_effort("ip", &["addr", "replace", "10.0.2.15/24", "dev", "eth0"]);
-    run_best_effort("ip", &["route", "replace", "default", "via", "10.0.2.2"]);
+    configure_guest_network_native();
     let _ = fs::write("/etc/resolv.conf", "nameserver 10.0.2.3\n");
 
     run_best_effort(

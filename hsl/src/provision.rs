@@ -18,8 +18,13 @@ use anyhow::{Context, bail};
 
 pub const DEFAULT_DISK_SIZE_GB: u64 = 64;
 pub const DEFAULT_CACHE_DIR: &str = "/boot/home/config/settings/hsl/cache";
-pub const DISTRO_UBUNTU_URL: &str = "https://cdimage.ubuntu.com/ubuntu-base/releases/22.04/release/ubuntu-base-22.04.5-base-amd64.tar.gz";
-pub const DISTRO_ALPINE_URL: &str = "https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/x86_64/alpine-minirootfs-3.20.3-x86_64.tar.gz";
+pub const UBUNTU_RELEASES_INDEX_URL: &str = "https://cdimage.ubuntu.com/ubuntu-base/releases/";
+pub const ALPINE_LATEST_YAML_URL: &str =
+    "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/latest-releases.yaml";
+pub const ALPINE_LATEST_BASE_URL: &str =
+    "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/";
+pub const DISTRO_UBUNTU_FALLBACK_URL: &str = "https://cdimage.ubuntu.com/ubuntu-base/releases/26.04/release/ubuntu-base-26.04.1-base-amd64.tar.gz";
+pub const DISTRO_ALPINE_FALLBACK_URL: &str = "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/alpine-minirootfs-3.25.1-x86_64.tar.gz";
 
 const MIN_DISK_SIZE_GB: u64 = 1;
 const MAX_DISK_SIZE_GB: u64 = 16 * 1024; // 16 TiB
@@ -27,44 +32,217 @@ const GIB: u64 = 1024 * 1024 * 1024;
 
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Distro {
-    Ubuntu,
+    /// Latest released Ubuntu Base LTS (dynamically discovered, e.g. 26.04.1).
+    UbuntuLts,
+    /// Latest released Ubuntu Base including interim releases (e.g. 26.10).
+    UbuntuLatest,
+    /// Specific Ubuntu Base release series (`YY.MM`, e.g. `26.04`, `24.04`, `26.10`).
+    UbuntuSeries(String),
+    /// Latest stable Alpine Linux minirootfs (dynamically discovered, e.g. 3.25.1).
     Alpine,
+}
+
+fn is_valid_ubuntu_series(s: &str) -> bool {
+    let Some((yy, mm)) = s.split_once('.') else {
+        return false;
+    };
+    yy.len() == 2
+        && mm.len() == 2
+        && yy.bytes().all(|b| b.is_ascii_digit())
+        && (mm == "04" || mm == "10")
 }
 
 impl Distro {
     pub fn parse(name: &str) -> anyhow::Result<Self> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "ubuntu" | "ubuntu-22.04" | "jammy" => Ok(Self::Ubuntu),
-            "alpine" | "alpine-3.20" => Ok(Self::Alpine),
-            other => bail!("unsupported distro '{other}' (expected 'ubuntu' or 'alpine')"),
+        let lower = name.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "ubuntu" | "ubuntu-lts" => Ok(Self::UbuntuLts),
+            "ubuntu-latest" | "ubuntu-interim" => Ok(Self::UbuntuLatest),
+            "alpine" | "alpine-latest" => Ok(Self::Alpine),
+            _ => {
+                if let Some(series) = lower.strip_prefix("ubuntu-")
+                    && is_valid_ubuntu_series(series)
+                {
+                    return Ok(Self::UbuntuSeries(series.to_string()));
+                }
+                bail!(
+                    "unsupported distro '{name}' (expected 'ubuntu', 'ubuntu-latest', 'ubuntu-YY.MM', or 'alpine')"
+                );
+            }
         }
     }
 
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> String {
         match self {
-            Self::Ubuntu => "ubuntu",
-            Self::Alpine => "alpine",
+            Self::UbuntuLts => "ubuntu".to_string(),
+            Self::UbuntuLatest => "ubuntu-latest".to_string(),
+            Self::UbuntuSeries(s) => format!("ubuntu-{s}"),
+            Self::Alpine => "alpine".to_string(),
         }
     }
 
     #[must_use]
-    pub const fn rootfs_url(self) -> &'static str {
+    pub fn fallback_url(&self) -> String {
         match self {
-            Self::Ubuntu => DISTRO_UBUNTU_URL,
-            Self::Alpine => DISTRO_ALPINE_URL,
+            Self::UbuntuLts | Self::UbuntuLatest => DISTRO_UBUNTU_FALLBACK_URL.to_string(),
+            Self::UbuntuSeries(s) => {
+                format!("{UBUNTU_RELEASES_INDEX_URL}{s}/release/ubuntu-base-{s}-base-amd64.tar.gz")
+            }
+            Self::Alpine => DISTRO_ALPINE_FALLBACK_URL.to_string(),
+        }
+    }
+}
+
+fn parse_version_tuple(ver: &str) -> Option<Vec<u32>> {
+    let parts: Vec<u32> = ver
+        .split('.')
+        .map(|p| p.parse::<u32>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    if parts.is_empty() { None } else { Some(parts) }
+}
+
+/// Extract release series directories (`YY.MM`, e.g. `26.04`, `26.10`) from the Ubuntu
+/// `cdimage` HTML directory index, sorted newest-first.
+fn parse_ubuntu_release_dirs(html: &str, lts_only: bool) -> Vec<String> {
+    let mut found: Vec<(u32, u32, String)> = Vec::new();
+    let mut rest = html;
+    while let Some(pos) = rest.find("href=\"") {
+        rest = &rest[pos + 6..];
+        let Some(end) = rest.find('"') else {
+            break;
+        };
+        let href = &rest[..end];
+        rest = &rest[end + 1..];
+        let Some(trimmed) = href.strip_suffix('/') else {
+            continue;
+        };
+        if !is_valid_ubuntu_series(trimmed) {
+            continue;
+        }
+        let Some((yy_s, mm_s)) = trimmed.split_once('.') else {
+            continue;
+        };
+        let (Ok(yy), Ok(mm)) = (yy_s.parse::<u32>(), mm_s.parse::<u32>()) else {
+            continue;
+        };
+        if lts_only && !(mm == 4 && yy.is_multiple_of(2)) {
+            continue;
+        }
+        if !found.iter().any(|(_, _, s)| s == trimmed) {
+            found.push((yy, mm, trimmed.to_string()));
+        }
+    }
+    found.sort_by_key(|a| std::cmp::Reverse((a.0, a.1)));
+    found.into_iter().map(|(_, _, s)| s).collect()
+}
+
+/// Extract the highest-version `ubuntu-base-*-base-amd64.tar.gz` filename from a release
+/// HTML index page.
+fn parse_latest_ubuntu_tarball(html: &str) -> Option<String> {
+    let mut best: Option<(Vec<u32>, String)> = None;
+    let mut rest = html;
+    let prefix = "ubuntu-base-";
+    let suffix = "-base-amd64.tar.gz";
+    while let Some(pos) = rest.find(prefix) {
+        let after = &rest[pos + prefix.len()..];
+        if let Some(end) = after.find(suffix) {
+            let ver_str = &after[..end];
+            if !ver_str.is_empty()
+                && ver_str.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                && let Some(ver) = parse_version_tuple(ver_str)
+            {
+                let fname = format!("{prefix}{ver_str}{suffix}");
+                if best.as_ref().is_none_or(|(bver, _)| ver > *bver) {
+                    best = Some((ver, fname));
+                }
+            }
+            rest = &after[end + suffix.len()..];
+        } else {
+            break;
+        }
+    }
+    best.map(|(_, f)| f)
+}
+
+/// Parse Alpine's `latest-releases.yaml` for the `alpine-minirootfs` tarball filename.
+fn parse_alpine_latest_yaml(yaml: &str) -> Option<String> {
+    let mut in_minirootfs = false;
+    for line in yaml.lines() {
+        let trimmed = line.trim().trim_start_matches('-').trim();
+        if let Some(flavor) = trimmed.strip_prefix("flavor:") {
+            in_minirootfs = flavor.trim() == "alpine-minirootfs";
+        } else if in_minirootfs && let Some(file_val) = trimmed.strip_prefix("file:") {
+            let fname = file_val.trim().trim_matches('"').trim_matches('\'');
+            if fname.starts_with("alpine-minirootfs-")
+                && fname.ends_with(".tar.gz")
+                && !fname.contains('/')
+            {
+                return Some(fname.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn curl_fetch_text(url: &str) -> Option<String> {
+    let out = Command::new("curl")
+        .args(["-fsSL", "--max-time", "15", url])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8(out.stdout).ok()
+}
+
+/// Resolve the latest official `(download_url, cache_filename)` for `distro`, falling back
+/// cleanly to the pinned latest known release if the index query fails.
+fn resolve_distro_download(distro: &Distro) -> (String, String) {
+    match distro {
+        Distro::Alpine => {
+            if let Some(yaml) = curl_fetch_text(ALPINE_LATEST_YAML_URL)
+                && let Some(fname) = parse_alpine_latest_yaml(&yaml)
+            {
+                return (format!("{ALPINE_LATEST_BASE_URL}{fname}"), fname);
+            }
+        }
+        Distro::UbuntuSeries(series) => {
+            let rel_url = format!("{UBUNTU_RELEASES_INDEX_URL}{series}/release/");
+            if let Some(html) = curl_fetch_text(&rel_url)
+                && let Some(fname) = parse_latest_ubuntu_tarball(&html)
+            {
+                return (format!("{rel_url}{fname}"), fname);
+            }
+        }
+        Distro::UbuntuLts | Distro::UbuntuLatest => {
+            let lts_only = matches!(distro, Distro::UbuntuLts);
+            if let Some(index_html) = curl_fetch_text(UBUNTU_RELEASES_INDEX_URL) {
+                for series in parse_ubuntu_release_dirs(&index_html, lts_only)
+                    .into_iter()
+                    .take(4)
+                {
+                    let rel_url = format!("{UBUNTU_RELEASES_INDEX_URL}{series}/release/");
+                    if let Some(html) = curl_fetch_text(&rel_url)
+                        && let Some(fname) = parse_latest_ubuntu_tarball(&html)
+                    {
+                        return (format!("{rel_url}{fname}"), fname);
+                    }
+                }
+            }
         }
     }
 
-    #[must_use]
-    pub const fn cache_filename(self) -> &'static str {
-        match self {
-            Self::Ubuntu => "ubuntu-base-22.04.5-base-amd64.tar.gz",
-            Self::Alpine => "alpine-minirootfs-3.20.3-x86_64.tar.gz",
-        }
-    }
+    let url = distro.fallback_url();
+    let fname = url
+        .rsplit('/')
+        .next()
+        .unwrap_or("rootfs.tar.gz")
+        .to_string();
+    (url, fname)
 }
 
 /// Configuration for automatic first-boot QCOW2 disk provisioning.
@@ -192,7 +370,8 @@ fn resolve_or_download_tarball(cfg: &ProvisionConfig) -> anyhow::Result<PathBuf>
             cfg.cache_dir.display()
         )
     })?;
-    let cached = cfg.cache_dir.join(cfg.distro.cache_filename());
+    let (url, cache_filename) = resolve_distro_download(&cfg.distro);
+    let cached = cfg.cache_dir.join(&cache_filename);
     if cached.is_file() && fs::metadata(&cached).is_ok_and(|m| m.len() > 0) {
         eprintln!(
             "hsl-provision: using cached {} rootfs '{}'",
@@ -202,7 +381,6 @@ fn resolve_or_download_tarball(cfg: &ProvisionConfig) -> anyhow::Result<PathBuf>
         return Ok(cached);
     }
 
-    let url = cfg.distro.rootfs_url();
     let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = cfg
         .cache_dir
@@ -216,7 +394,7 @@ fn resolve_or_download_tarball(cfg: &ProvisionConfig) -> anyhow::Result<PathBuf>
     let status = Command::new("curl")
         .args(["-fSL", "--retry", "2", "-o"])
         .arg(&tmp)
-        .arg(url)
+        .arg(&url)
         .stdin(Stdio::null())
         .status()
         .context("failed to execute `curl` to download Linux rootfs (pass --rootfs-tar to use a local tarball)")?;
@@ -437,13 +615,59 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
-    fn test_distro_parse_and_urls() {
-        assert_eq!(Distro::parse("ubuntu").unwrap(), Distro::Ubuntu);
-        assert_eq!(Distro::parse("Jammy").unwrap(), Distro::Ubuntu);
+    fn test_distro_parse_and_dynamic_parsers() {
+        assert_eq!(Distro::parse("ubuntu").unwrap(), Distro::UbuntuLts);
+        assert_eq!(
+            Distro::parse("ubuntu-latest").unwrap(),
+            Distro::UbuntuLatest
+        );
+        assert_eq!(
+            Distro::parse("ubuntu-26.04").unwrap(),
+            Distro::UbuntuSeries("26.04".into())
+        );
         assert_eq!(Distro::parse("alpine").unwrap(), Distro::Alpine);
         assert!(Distro::parse("windows").is_err());
-        assert!(Distro::Ubuntu.rootfs_url().ends_with(".tar.gz"));
-        assert!(Distro::Alpine.rootfs_url().ends_with(".tar.gz"));
+        assert!(Distro::parse("ubuntu-26.07").is_err());
+        assert!(Distro::UbuntuLts.fallback_url().ends_with(".tar.gz"));
+        assert!(Distro::Alpine.fallback_url().ends_with(".tar.gz"));
+
+        let index_html = r#"
+            <a href="22.04/">22.04/</a>
+            <a href="24.04/">24.04/</a>
+            <a href="25.10/">25.10/</a>
+            <a href="26.04/">26.04/</a>
+            <a href="26.10/">26.10/</a>
+            <a href="27.04/">27.04/</a>
+        "#;
+        assert_eq!(
+            parse_ubuntu_release_dirs(index_html, true),
+            vec!["26.04", "24.04", "22.04"]
+        );
+        assert_eq!(
+            parse_ubuntu_release_dirs(index_html, false),
+            vec!["27.04", "26.10", "26.04", "25.10", "24.04", "22.04"]
+        );
+
+        let rel_html = r#"
+            <a href="ubuntu-base-26.04-base-amd64.tar.gz">old</a>
+            <a href="ubuntu-base-26.04.2-base-amd64.tar.gz">new</a>
+            <a href="ubuntu-base-26.04.1-base-amd64.tar.gz">mid</a>
+        "#;
+        assert_eq!(
+            parse_latest_ubuntu_tarball(rel_html).as_deref(),
+            Some("ubuntu-base-26.04.2-base-amd64.tar.gz")
+        );
+
+        let alpine_yaml = r#"
+- flavor: alpine-standard
+  file: alpine-standard-3.25.1-x86_64.iso
+- flavor: alpine-minirootfs
+  file: alpine-minirootfs-3.25.1-x86_64.tar.gz
+"#;
+        assert_eq!(
+            parse_alpine_latest_yaml(alpine_yaml).as_deref(),
+            Some("alpine-minirootfs-3.25.1-x86_64.tar.gz")
+        );
     }
 
     #[test]
@@ -508,7 +732,7 @@ mod tests {
             disk: disk.clone(),
             disk_size_gb: 64,
             memory_mib: 512,
-            distro: Distro::Ubuntu,
+            distro: Distro::UbuntuLts,
             rootfs_tar: None,
             bootstrap_initrd: dir.path().join("initrd"),
             hsl_agent: dir.path().join("hsl-agent"),
