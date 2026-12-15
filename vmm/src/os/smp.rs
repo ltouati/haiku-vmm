@@ -302,7 +302,11 @@ pub fn build_ap_sipi_state(vector: u8) -> NvmmX64State {
         selector: 0,
         base: 0,
         limit: 0xFFFF,
-        attrib: 0x0083, // 16-bit busy TSS, S=0, P=1 (matches nvmm_x86_resetstate)
+        // 32/64-bit busy TSS (type=11, S=0, P=1): valid in real mode, 32-bit
+        // protected mode, and IA-32e 64-bit long mode. On Intel VMX hardware,
+        // a 16-bit busy TSS (type=3 / 0x0083) causes #GP / VM-entry failure
+        // when Linux trampoline_64.S enables CR0.PG + EFER.LME before LTR.
+        attrib: 0x008B,
     };
 
     state.segs[regs::SEG_CS] = cs;
@@ -324,10 +328,14 @@ pub fn build_ap_sipi_state(vector: u8) -> NvmmX64State {
     state.crs[regs::CR2] = 0;
     state.crs[regs::CR3] = 0;
     state.crs[regs::CR4] = 0;
-    state.crs[4] = 0; // CR8
-    state.crs[5] = 1; // XCR0
+    state.crs[regs::CR8] = 0;
+    state.crs[regs::XCR0] = 1;
+
+    state.drs[regs::DR6] = 0xFFFF_0FF0;
+    state.drs[regs::DR7] = 0x0000_0400;
 
     state.msrs[regs::MSR_EFER] = 0;
+    state.msrs[regs::MSR_PAT] = 0x0007_0406_0007_0406;
     state.fpu.fx_cw = 0x037F;
     state.fpu.fx_mxcsr = 0x1F80;
 
@@ -423,12 +431,18 @@ mod tests {
         assert_eq!(st.segs[regs::SEG_CS].limit, 0xFFFF);
         assert_eq!(st.segs[regs::SEG_CS].attrib, 0x009B);
         assert_eq!(st.segs[regs::SEG_DS].attrib, 0x0093);
-        assert_eq!(st.segs[regs::SEG_TR].attrib, 0x0083);
+        // Intel VMX requires 32/64-bit busy TSS (type=11 -> 0x008B) so APs can
+        // enable CR0.PG + EFER.LME into IA-32e mode before loading a TSS via LTR.
+        assert_eq!(st.segs[regs::SEG_TR].attrib, 0x008B);
         assert_eq!(st.gprs[regs::GPR_RIP], 0);
         assert_eq!(st.gprs[regs::GPR_RFLAGS], 0x2);
         assert_eq!(st.crs[regs::CR0], 0x6000_0010);
         assert_eq!(st.crs[regs::CR3], 0);
         assert_eq!(st.crs[regs::CR4], 0);
+        assert_eq!(st.crs[regs::XCR0], 1);
+        assert_eq!(st.drs[regs::DR6], 0xFFFF_0FF0);
+        assert_eq!(st.drs[regs::DR7], 0x0000_0400);
         assert_eq!(st.msrs[regs::MSR_EFER], 0);
+        assert_eq!(st.msrs[regs::MSR_PAT], 0x0007_0406_0007_0406);
     }
 }

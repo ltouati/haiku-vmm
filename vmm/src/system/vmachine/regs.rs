@@ -201,6 +201,10 @@ pub const CR4: usize = 3;
 pub const CR8: usize = 4;
 pub const XCR0: usize = 5;
 
+// DR Indices (NVMM ABI)
+pub const DR6: usize = 4;
+pub const DR7: usize = 5;
+
 // MSR Indices (NetBSD/Haiku NVMM convention)
 pub const MSR_EFER: usize = 0;
 pub const MSR_STAR: usize = 1;
@@ -208,6 +212,7 @@ pub const MSR_LSTAR: usize = 2;
 pub const MSR_CSTAR: usize = 3;
 pub const MSR_SFMASK: usize = 4;
 pub const MSR_KERNEL_GS_BASE: usize = 5;
+pub const MSR_PAT: usize = 9;
 
 // CR0 Bits
 pub const CR0_PE: u64 = 1 << 0;
