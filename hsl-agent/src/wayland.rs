@@ -777,15 +777,20 @@ struct XdgPositionerState {
     anchor_y: i32,
     anchor_w: i32,
     anchor_h: i32,
+    anchor: u32,
+    gravity: u32,
+    constraint_adjustment: u32,
     offset_x: i32,
     offset_y: i32,
 }
 
 struct XdgPopupState {
+    xdg_surface_id: u32,
     surface_id: u32,
     parent_xdg_surface_id: u32,
     x: i32,
     y: i32,
+    grabbed: bool,
 }
 
 struct XdgSurfaceState {
@@ -1128,6 +1133,7 @@ struct WaylandClient {
     surface_children: HashMap<u32, Vec<u32>>,
     positioners: HashMap<u32, XdgPositionerState>,
     popups: HashMap<u32, XdgPopupState>,
+    popup_order: Vec<u32>,
     xdg_surfaces: HashMap<u32, XdgSurfaceState>,
     toplevels: HashMap<u32, XdgToplevelState>,
     window_to_toplevel: HashMap<u32, u32>,
@@ -1136,6 +1142,7 @@ struct WaylandClient {
     keyboards: Vec<u32>,
     focused_kb_surface: Option<u32>,
     focused_ptr_surface: Option<u32>,
+    last_ptr_pos: (f32, f32),
 }
 
 impl WaylandClient {
@@ -1159,6 +1166,7 @@ impl WaylandClient {
             surface_children: HashMap::new(),
             positioners: HashMap::new(),
             popups: HashMap::new(),
+            popup_order: Vec::new(),
             xdg_surfaces: HashMap::new(),
             toplevels: HashMap::new(),
             window_to_toplevel: HashMap::new(),
@@ -1167,6 +1175,7 @@ impl WaylandClient {
             keyboards: Vec::new(),
             focused_kb_surface: None,
             focused_ptr_surface: None,
+            last_ptr_pos: (0.0, 0.0),
         })
     }
 
@@ -1630,8 +1639,29 @@ impl WaylandClient {
                     pos.anchor_h = h;
                 }
             }
+            (ObjKind::XdgPositioner, 3) => {
+                // set_anchor(anchor: u32)
+                let anchor = r.u32()?;
+                if let Some(pos) = self.positioners.get_mut(&obj_id) {
+                    pos.anchor = anchor;
+                }
+            }
+            (ObjKind::XdgPositioner, 4) => {
+                // set_gravity(gravity: u32)
+                let gravity = r.u32()?;
+                if let Some(pos) = self.positioners.get_mut(&obj_id) {
+                    pos.gravity = gravity;
+                }
+            }
             (ObjKind::XdgPositioner, 5) => {
-                // set_offset(x, y)
+                // set_constraint_adjustment(constraint_adjustment: u32)
+                let adj = r.u32()?;
+                if let Some(pos) = self.positioners.get_mut(&obj_id) {
+                    pos.constraint_adjustment = adj;
+                }
+            }
+            (ObjKind::XdgPositioner, 6) => {
+                // set_offset(x: i32, y: i32)
                 let x = r.i32()?;
                 let y = r.i32()?;
                 if let Some(pos) = self.positioners.get_mut(&obj_id) {
@@ -1692,21 +1722,39 @@ impl WaylandClient {
                 let pos = self.positioners.get(&pos_id).copied().unwrap_or_default();
                 let pw = if pos.width > 0 { pos.width } else { 200 };
                 let ph = if pos.height > 0 { pos.height } else { 150 };
-                let px = pos.anchor_x.saturating_add(pos.offset_x);
-                let py = pos
+                let mut px = pos.anchor_x.saturating_add(pos.offset_x);
+                let mut py = pos
                     .anchor_y
                     .saturating_add(pos.anchor_h)
                     .saturating_add(pos.offset_y);
+                // Keep constrained popups (e.g. right-click context menus) inside the toplevel window.
+                if pos.constraint_adjustment != 0
+                    && let Some(tl_id) = self.find_toplevel_for_xdg_surface(parent_xs)
+                    && let Some(tl) = self.toplevels.get(&tl_id)
+                    && tl.last_sent_size.0 > 0
+                    && tl.last_sent_size.1 > 0
+                {
+                    let (par_x, par_y) = self.xdg_surface_window_origin(parent_xs);
+                    let max_x = (tl.last_sent_size.0 as i32).saturating_sub(pw).max(0);
+                    let max_y = (tl.last_sent_size.1 as i32).saturating_sub(ph).max(0);
+                    let abs_x = par_x.saturating_add(px).clamp(0, max_x);
+                    let abs_y = par_y.saturating_add(py).clamp(0, max_y);
+                    px = abs_x.saturating_sub(par_x);
+                    py = abs_y.saturating_sub(par_y);
+                }
                 self.insert_obj(popup_id, ObjKind::XdgPopup)?;
                 self.popups.insert(
                     popup_id,
                     XdgPopupState {
+                        xdg_surface_id: obj_id,
                         surface_id: surf_id,
                         parent_xdg_surface_id: parent_xs,
                         x: px,
                         y: py,
+                        grabbed: false,
                     },
                 );
+                self.popup_order.push(popup_id);
                 let serial = self.next_serial();
                 let mut pc = WlMsgWriter::new(popup_id, 0);
                 pc.i32(px).i32(py).i32(pw).i32(ph);
@@ -1772,22 +1820,37 @@ impl WaylandClient {
                 }
             }
 
-            // xdg_popup destroy
+            // xdg_popup destroy & grab
             (ObjKind::XdgPopup, 0) => {
+                let dirty = self.popups.get(&obj_id).and_then(|p| {
+                    let f = self.surfaces.get(&p.surface_id)?.last_frame.as_ref()?;
+                    let (ox, oy) = self.popup_surface_window_origin(obj_id);
+                    Some((ox, oy, f.width as i32, f.height as i32))
+                });
                 let removed = self.popups.remove(&obj_id);
+                self.popup_order.retain(|&id| id != obj_id);
                 let parent_tl = removed
                     .as_ref()
                     .and_then(|p| self.find_toplevel_for_xdg_surface(p.parent_xdg_surface_id));
-                let dirty = removed.and_then(|p| {
-                    let f = self.surfaces.get(&p.surface_id)?.last_frame.as_ref()?;
-                    Some((p.x, p.y, f.width as i32, f.height as i32))
-                });
+                if let Some(p) = removed
+                    && self.focused_ptr_surface == Some(p.surface_id)
+                {
+                    self.focused_ptr_surface = None;
+                }
                 self.objects.remove(&obj_id);
                 self.send_delete_id(obj_id)?;
                 if let Some(tl_id) = parent_tl {
                     let dirty_slice = dirty.map(|r| [r]);
                     let _ =
                         self.present_toplevel(tl_id, dirty_slice.as_ref().map(|a| a.as_slice()));
+                }
+            }
+            (ObjKind::XdgPopup, 1) => {
+                // grab(seat: object, serial: u32)
+                let _seat = r.u32()?;
+                let _serial = r.u32()?;
+                if let Some(pop) = self.popups.get_mut(&obj_id) {
+                    pop.grabbed = true;
                 }
             }
 
@@ -2090,11 +2153,69 @@ impl WaylandClient {
         }
     }
 
+    /// Origin of an `xdg_surface`'s window geometry in its owning toplevel's window coords.
+    fn xdg_surface_window_origin(&self, mut xs_id: u32) -> (i32, i32) {
+        let mut x = 0i32;
+        let mut y = 0i32;
+        for _ in 0..16 {
+            let Some(xs) = self.xdg_surfaces.get(&xs_id) else {
+                break;
+            };
+            if xs.toplevel_id.is_some() {
+                break;
+            }
+            let Some(pop_id) = xs.popup_id else {
+                break;
+            };
+            let Some(pop) = self.popups.get(&pop_id) else {
+                break;
+            };
+            x = x.saturating_add(pop.x);
+            y = y.saturating_add(pop.y);
+            xs_id = pop.parent_xdg_surface_id;
+        }
+        (x, y)
+    }
+
+    /// Top-left of a popup's `wl_surface` buffer in its owning toplevel's window coords
+    /// (subtracting the popup's own CSD `window_geometry` inset if set).
+    fn popup_surface_window_origin(&self, popup_id: u32) -> (i32, i32) {
+        let Some(pop) = self.popups.get(&popup_id) else {
+            return (0, 0);
+        };
+        let (gx, gy) = match self
+            .xdg_surfaces
+            .get(&pop.xdg_surface_id)
+            .and_then(|xs| xs.window_geometry)
+        {
+            Some((x, y, _, _)) if x >= 0 && y >= 0 => (x, y),
+            _ => (0, 0),
+        };
+        let (win_x, win_y) = self.xdg_surface_window_origin(pop.xdg_surface_id);
+        (win_x.saturating_sub(gx), win_y.saturating_sub(gy))
+    }
+
     fn collect_popup_layers(&self, root_xs_id: u32, out: &mut Vec<(u32, i32, i32)>) {
-        for pop in self.popups.values() {
-            if pop.parent_xdg_surface_id == root_xs_id {
-                out.push((pop.surface_id, pop.x, pop.y));
-                self.collect_subsurface_layers(pop.surface_id, pop.x, pop.y, 1, out);
+        self.collect_popup_layers_depth(root_xs_id, 0, out);
+    }
+
+    fn collect_popup_layers_depth(
+        &self,
+        parent_xs_id: u32,
+        depth: u8,
+        out: &mut Vec<(u32, i32, i32)>,
+    ) {
+        if depth >= 8 {
+            return;
+        }
+        for &pop_id in &self.popup_order {
+            if let Some(pop) = self.popups.get(&pop_id)
+                && pop.parent_xdg_surface_id == parent_xs_id
+            {
+                let (ox, oy) = self.popup_surface_window_origin(pop_id);
+                out.push((pop.surface_id, ox, oy));
+                self.collect_subsurface_layers(pop.surface_id, ox, oy, 1, out);
+                self.collect_popup_layers_depth(pop.xdg_surface_id, depth + 1, out);
             }
         }
     }
@@ -2385,8 +2506,9 @@ impl WaylandClient {
 
         let (off_x, off_y) = if surf_id == tl.surface_id {
             (-crop_x, -crop_y)
-        } else if let Some(pop) = self.popups.values().find(|p| p.surface_id == surf_id) {
-            (pop.x, pop.y)
+        } else if let Some((&pop_id, _)) = self.popups.iter().find(|(_, p)| p.surface_id == surf_id)
+        {
+            self.popup_surface_window_origin(pop_id)
         } else {
             let mut cur = surf_id;
             let mut ox = 0i32;
@@ -2408,8 +2530,9 @@ impl WaylandClient {
             if cur == tl.surface_id {
                 (ox.saturating_sub(crop_x), oy.saturating_sub(crop_y))
             } else {
-                let pop = self.popups.values().find(|p| p.surface_id == cur)?;
-                (ox.saturating_add(pop.x), oy.saturating_add(pop.y))
+                let (&pop_id, _) = self.popups.iter().find(|(_, p)| p.surface_id == cur)?;
+                let (px, py) = self.popup_surface_window_origin(pop_id);
+                (ox.saturating_add(px), oy.saturating_add(py))
             }
         };
 
@@ -2550,6 +2673,82 @@ impl WaylandClient {
         Ok(())
     }
 
+    /// Hit-test a pointer position `(wx, wy)` in window coordinates against topmost open
+    /// popups first, falling back to the toplevel root surface.
+    /// Returns `(target_surface_id, surface_local_x, surface_local_y, hit_popup_id)`.
+    fn hit_test_pointer(
+        &self,
+        window_id: u32,
+        wx: f32,
+        wy: f32,
+    ) -> Option<(u32, f32, f32, Option<u32>)> {
+        let &tl_id = self.window_to_toplevel.get(&window_id)?;
+        let tl = self.toplevels.get(&tl_id)?;
+
+        for &pop_id in self.popup_order.iter().rev() {
+            let Some(pop) = self.popups.get(&pop_id) else {
+                continue;
+            };
+            if self.find_toplevel_for_xdg_surface(pop.xdg_surface_id) != Some(tl_id) {
+                continue;
+            }
+            let Some(frame) = self
+                .surfaces
+                .get(&pop.surface_id)
+                .and_then(|s| s.last_frame.as_ref())
+            else {
+                continue;
+            };
+            let (win_x, win_y) = self.xdg_surface_window_origin(pop.xdg_surface_id);
+            let (vis_w, vis_h) = match self
+                .xdg_surfaces
+                .get(&pop.xdg_surface_id)
+                .and_then(|xs| xs.window_geometry)
+            {
+                Some((_, _, gw, gh)) if gw > 0 && gh > 0 => (gw as i32, gh as i32),
+                _ => (frame.width as i32, frame.height as i32),
+            };
+            if wx >= win_x as f32
+                && wx < (win_x + vis_w) as f32
+                && wy >= win_y as f32
+                && wy < (win_y + vis_h) as f32
+            {
+                let (surf_ox, surf_oy) = self.popup_surface_window_origin(pop_id);
+                return Some((
+                    pop.surface_id,
+                    wx - surf_ox as f32,
+                    wy - surf_oy as f32,
+                    Some(pop_id),
+                ));
+            }
+        }
+
+        let (ox, oy) = self.window_geometry_offset(window_id);
+        Some((tl.surface_id, wx + ox, wy + oy, None))
+    }
+
+    fn set_pointer_focus(&mut self, surf_id: u32, sx: f32, sy: f32) -> io::Result<()> {
+        if self.focused_ptr_surface == Some(surf_id) {
+            return Ok(());
+        }
+        if let Some(prev) = self.focused_ptr_surface.take() {
+            let s_lv = self.next_serial();
+            for &ptr in &self.pointers.clone() {
+                let mut lv = WlMsgWriter::new(ptr, 1);
+                lv.u32(s_lv).u32(prev);
+                self.send_wl(lv.finish())?;
+            }
+        }
+        let s_ent = self.next_serial();
+        for &ptr in &self.pointers.clone() {
+            let mut ent = WlMsgWriter::new(ptr, 0);
+            ent.u32(s_ent).u32(surf_id).fixed(sx).fixed(sy);
+            self.send_wl(ent.finish())?;
+        }
+        self.focused_ptr_surface = Some(surf_id);
+        Ok(())
+    }
+
     fn handle_host_event(&mut self, ev: GuiHostMsg) -> io::Result<()> {
         let ts = self.timestamp_ms();
         match ev {
@@ -2614,63 +2813,32 @@ impl WaylandClient {
                 }
             }
             GuiHostMsg::PointerEnter { window_id, x, y } => {
-                let Some(surf_id) = self
-                    .window_to_toplevel
-                    .get(&window_id)
-                    .and_then(|tl| self.toplevels.get(tl))
-                    .map(|t| t.surface_id)
-                else {
+                self.last_ptr_pos = (x, y);
+                let Some((surf_id, sx, sy, _)) = self.hit_test_pointer(window_id, x, y) else {
                     return Ok(());
                 };
-                let (ox, oy) = self.window_geometry_offset(window_id);
-                let (sx, sy) = (x + ox, y + oy);
-                let serial = self.next_serial();
+                self.set_pointer_focus(surf_id, sx, sy)?;
                 for &ptr in &self.pointers.clone() {
-                    let mut ent = WlMsgWriter::new(ptr, 0);
-                    ent.u32(serial).u32(surf_id).fixed(sx).fixed(sy);
-                    self.send_wl(ent.finish())?;
                     self.send_wl(WlMsgWriter::new(ptr, 5).finish())?;
                 }
-                self.focused_ptr_surface = Some(surf_id);
             }
-            GuiHostMsg::PointerLeave { window_id } => {
-                let Some(surf_id) = self
-                    .window_to_toplevel
-                    .get(&window_id)
-                    .and_then(|tl| self.toplevels.get(tl))
-                    .map(|t| t.surface_id)
-                else {
-                    return Ok(());
-                };
-                let serial = self.next_serial();
-                for &ptr in &self.pointers.clone() {
-                    let mut lv = WlMsgWriter::new(ptr, 1);
-                    lv.u32(serial).u32(surf_id);
-                    self.send_wl(lv.finish())?;
-                    self.send_wl(WlMsgWriter::new(ptr, 5).finish())?;
-                }
-                if self.focused_ptr_surface == Some(surf_id) {
-                    self.focused_ptr_surface = None;
+            GuiHostMsg::PointerLeave { window_id: _ } => {
+                if let Some(surf_id) = self.focused_ptr_surface.take() {
+                    let serial = self.next_serial();
+                    for &ptr in &self.pointers.clone() {
+                        let mut lv = WlMsgWriter::new(ptr, 1);
+                        lv.u32(serial).u32(surf_id);
+                        self.send_wl(lv.finish())?;
+                        self.send_wl(WlMsgWriter::new(ptr, 5).finish())?;
+                    }
                 }
             }
             GuiHostMsg::PointerMotion { window_id, x, y } => {
-                let (ox, oy) = self.window_geometry_offset(window_id);
-                let (sx, sy) = (x + ox, y + oy);
-                if let Some(surf_id) = self
-                    .window_to_toplevel
-                    .get(&window_id)
-                    .and_then(|tl| self.toplevels.get(tl))
-                    .map(|t| t.surface_id)
-                    && self.focused_ptr_surface != Some(surf_id)
-                {
-                    let serial = self.next_serial();
-                    for &ptr in &self.pointers.clone() {
-                        let mut ent = WlMsgWriter::new(ptr, 0);
-                        ent.u32(serial).u32(surf_id).fixed(sx).fixed(sy);
-                        self.send_wl(ent.finish())?;
-                    }
-                    self.focused_ptr_surface = Some(surf_id);
-                }
+                self.last_ptr_pos = (x, y);
+                let Some((surf_id, sx, sy, _)) = self.hit_test_pointer(window_id, x, y) else {
+                    return Ok(());
+                };
+                self.set_pointer_focus(surf_id, sx, sy)?;
                 for &ptr in &self.pointers.clone() {
                     let mut m = WlMsgWriter::new(ptr, 2);
                     m.u32(ts).fixed(sx).fixed(sy);
@@ -2683,21 +2851,32 @@ impl WaylandClient {
                 button,
                 pressed,
             } => {
-                // Ensure pointer focus is on this window before delivering click.
-                if let Some(surf_id) = self
-                    .window_to_toplevel
-                    .get(&window_id)
-                    .and_then(|tl| self.toplevels.get(tl))
-                    .map(|t| t.surface_id)
-                    && self.focused_ptr_surface != Some(surf_id)
+                let (wx, wy) = self.last_ptr_pos;
+                let hit = self.hit_test_pointer(window_id, wx, wy);
+                // If clicking outside an active grabbed popup, dismiss it via xdg_popup.popup_done.
+                if pressed
+                    && let Some(&tl_id) = self.window_to_toplevel.get(&window_id)
+                    && hit.is_none_or(|(_, _, _, pop)| pop.is_none())
                 {
-                    let serial = self.next_serial();
-                    for &ptr in &self.pointers.clone() {
-                        let mut ent = WlMsgWriter::new(ptr, 0);
-                        ent.u32(serial).u32(surf_id).fixed(0.0).fixed(0.0);
-                        self.send_wl(ent.finish())?;
+                    let to_dismiss: Vec<u32> = self
+                        .popup_order
+                        .iter()
+                        .rev()
+                        .copied()
+                        .filter(|pid| {
+                            self.popups.get(pid).is_some_and(|p| {
+                                p.grabbed
+                                    && self.find_toplevel_for_xdg_surface(p.xdg_surface_id)
+                                        == Some(tl_id)
+                            })
+                        })
+                        .collect();
+                    for pid in to_dismiss {
+                        self.send_wl(WlMsgWriter::new(pid, 1).finish())?;
                     }
-                    self.focused_ptr_surface = Some(surf_id);
+                }
+                if let Some((surf_id, sx, sy, _)) = hit {
+                    self.set_pointer_focus(surf_id, sx, sy)?;
                 }
                 let serial = self.next_serial();
                 for &ptr in &self.pointers.clone() {
@@ -3764,6 +3943,7 @@ mod tests {
         let host_sock = tmp_dir.join("host-gui.sock");
         let wl_sock = tmp_dir.join("wayland-0");
 
+        let (f2_seen_tx, f2_seen_rx) = std::sync::mpsc::channel::<()>();
         let host_listener = UnixListener::bind(&host_sock).unwrap();
         let bridge =
             WaylandBridge::start(wl_sock.clone(), GuiHostEndpoint::Unix(host_sock.clone()))
@@ -3813,6 +3993,7 @@ mod tests {
                 }
                 other => panic!("expected popup open partial WindowFrame, got {other:?}"),
             }
+            let _ = f2_seen_tx.send(());
 
             // 3. Popup shrinks to 6x2 (red) -> dirty rect MUST cover old 6x6 at (4, 3) so rows 2..6
             //    revert to blue root pixels while rows 0..2 are red!
@@ -3976,12 +4157,13 @@ mod tests {
         let _ = wl_recv_one(cfd); // popup configure
         let _ = wl_recv_one(cfd); // xdg_surface configure
 
-        // Commit 6x6 popup
+        // Commit 6x6 popup and wait for host to receive f2 before shrinking (same rect would coalesce).
         let mut ap1 = WlMsgWriter::new(23, 1);
         ap1.u32(32).i32(0).i32(0);
         send_with_opt_fd(cfd, &ap1.finish(), None).unwrap();
         send_with_opt_fd(cfd, &WlMsgWriter::new(23, 6).finish(), None).unwrap();
         assert_eq!(wl_recv_one(cfd).0, 32);
+        f2_seen_rx.recv().unwrap();
 
         // Shrink popup to 6x2 with damage only on the new 6x2 area
         let mut ap2 = WlMsgWriter::new(23, 1);
@@ -4159,6 +4341,259 @@ mod tests {
         );
 
         let _ = done_tx.send(());
+        drop(client);
+        host_thread.join().unwrap();
+        drop(bridge);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_wayland_xdg_positioner_constraint_adjustment_and_popup_interaction() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "hsl-wl-rclick-test-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let host_sock = tmp_dir.join("host-gui.sock");
+        let wl_sock = tmp_dir.join("wayland-0");
+
+        let host_listener = UnixListener::bind(&host_sock).unwrap();
+        let bridge =
+            WaylandBridge::start(wl_sock.clone(), GuiHostEndpoint::Unix(host_sock.clone()))
+                .expect("start WaylandBridge");
+
+        let host_thread = thread::spawn(move || {
+            let (mut conn, _) = host_listener.accept().unwrap();
+            let _ = read_gui_guest_msg(&mut conn).unwrap();
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::HelloAck {
+                    version: GUI_PROTOCOL_VERSION,
+                    ok: true,
+                    screen_width: 1920,
+                    screen_height: 1080,
+                },
+            )
+            .unwrap();
+
+            // WindowCreate(20x16) + initial root frame
+            let wid = match read_gui_guest_msg(&mut conn).unwrap() {
+                GuiGuestMsg::WindowCreate { window_id, .. } => window_id,
+                other => panic!("expected WindowCreate, got {other:?}"),
+            };
+            let _ = read_gui_guest_msg(&mut conn).unwrap(); // root frame
+            let _ = read_gui_guest_msg(&mut conn).unwrap(); // popup frame
+
+            // Hover inside the clamped popup at (12, 8) -> should enter popup surface 23
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::PointerMotion {
+                    window_id: wid,
+                    x: 12.0,
+                    y: 8.0,
+                },
+            )
+            .unwrap();
+            // Click outside the popup at (1, 1) -> should emit xdg_popup.popup_done
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::PointerMotion {
+                    window_id: wid,
+                    x: 1.0,
+                    y: 1.0,
+                },
+            )
+            .unwrap();
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::PointerButton {
+                    window_id: wid,
+                    button: BTN_LEFT,
+                    pressed: true,
+                },
+            )
+            .unwrap();
+
+            let _ = read_gui_guest_msg(&mut conn);
+        });
+
+        let client = UnixStream::connect(&wl_sock).unwrap();
+        let cfd = client.as_raw_fd();
+
+        let mut gr = WlMsgWriter::new(1, 1);
+        gr.u32(2);
+        send_with_opt_fd(cfd, &gr.finish(), None).unwrap();
+        for (g, iface, ver, id) in [
+            (GLOBAL_COMPOSITOR, "wl_compositor", 4u32, 10u32),
+            (GLOBAL_SHM, "wl_shm", 1, 11),
+            (GLOBAL_XDG_WM_BASE, "xdg_wm_base", 2, 12),
+            (GLOBAL_SEAT, "wl_seat", 5, 13),
+        ] {
+            let mut b = WlMsgWriter::new(2, 0);
+            b.u32(g).string(iface).u32(ver).u32(id);
+            send_with_opt_fd(cfd, &b.finish(), None).unwrap();
+        }
+        let mut gp_ptr = WlMsgWriter::new(13, 0);
+        gp_ptr.u32(14);
+        send_with_opt_fd(cfd, &gp_ptr.finish(), None).unwrap();
+        let mut sync = WlMsgWriter::new(1, 0);
+        sync.u32(3);
+        send_with_opt_fd(cfd, &sync.finish(), None).unwrap();
+        loop {
+            if wl_recv_one(cfd).0 == 3 {
+                break;
+            }
+        }
+
+        // Root 20x16 toplevel surface 20
+        let mut cs = WlMsgWriter::new(10, 0);
+        cs.u32(20);
+        send_with_opt_fd(cfd, &cs.finish(), None).unwrap();
+        let mut gxs = WlMsgWriter::new(12, 2);
+        gxs.u32(21).u32(20);
+        send_with_opt_fd(cfd, &gxs.finish(), None).unwrap();
+        let mut gtl = WlMsgWriter::new(21, 1);
+        gtl.u32(22);
+        send_with_opt_fd(cfd, &gtl.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(20, 6).finish(), None).unwrap();
+        loop {
+            let (oid, op, _, _) = wl_recv_one(cfd);
+            if oid == 21 && op == 0 {
+                break;
+            }
+        }
+
+        // Pool with root (20x16) and popup (14x12 with window_geometry(2,1,10,10))
+        let root_bytes = 20 * 16 * 4;
+        let pop_bytes = 14 * 12 * 4;
+        let pool_data = vec![0xFFu8; root_bytes + pop_bytes];
+        let memfd_raw = unsafe {
+            libc::syscall(
+                libc::SYS_memfd_create,
+                c"wl-rclick-buf".as_ptr(),
+                libc::MFD_CLOEXEC,
+            ) as RawFd
+        };
+        let memfd = unsafe { OwnedFd::from_raw_fd(memfd_raw) };
+        unsafe {
+            libc::write(
+                memfd.as_raw_fd(),
+                pool_data.as_ptr().cast(),
+                pool_data.len(),
+            )
+        };
+        let mut cp = WlMsgWriter::new(11, 0);
+        cp.u32(30).i32(pool_data.len() as i32);
+        send_with_opt_fd(cfd, &cp.finish(), Some(memfd.as_raw_fd())).unwrap();
+        for (bid, off, w, h) in [(31u32, 0usize, 20i32, 16i32), (32, root_bytes, 14, 12)] {
+            let mut b = WlMsgWriter::new(30, 0);
+            b.u32(bid)
+                .i32(off as i32)
+                .i32(w)
+                .i32(h)
+                .i32(w * 4)
+                .u32(WL_SHM_FORMAT_ARGB8888);
+            send_with_opt_fd(cfd, &b.finish(), None).unwrap();
+        }
+        let mut ar = WlMsgWriter::new(20, 1);
+        ar.u32(31).i32(0).i32(0);
+        send_with_opt_fd(cfd, &ar.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(20, 6).finish(), None).unwrap();
+        assert_eq!(wl_recv_one(cfd).0, 31);
+
+        // Right-click popup using exact Chrome xdg_positioner opcodes (including opcode 5 = 1 u32!)
+        let mut pcs = WlMsgWriter::new(10, 0);
+        pcs.u32(23);
+        send_with_opt_fd(cfd, &pcs.finish(), None).unwrap();
+        let mut pxs = WlMsgWriter::new(12, 2);
+        pxs.u32(24).u32(23);
+        send_with_opt_fd(cfd, &pxs.finish(), None).unwrap();
+        let mut gpos = WlMsgWriter::new(12, 1);
+        gpos.u32(25);
+        send_with_opt_fd(cfd, &gpos.finish(), None).unwrap();
+        let mut pa = WlMsgWriter::new(25, 2);
+        pa.i32(14).i32(10).i32(1).i32(1);
+        send_with_opt_fd(cfd, &pa.finish(), None).unwrap();
+        let mut ps = WlMsgWriter::new(25, 1);
+        ps.i32(10).i32(10);
+        send_with_opt_fd(cfd, &ps.finish(), None).unwrap();
+        let mut pan = WlMsgWriter::new(25, 3); // set_anchor
+        pan.u32(6);
+        send_with_opt_fd(cfd, &pan.finish(), None).unwrap();
+        let mut pgr = WlMsgWriter::new(25, 4); // set_gravity
+        pgr.u32(8);
+        send_with_opt_fd(cfd, &pgr.finish(), None).unwrap();
+        let mut pcadj = WlMsgWriter::new(25, 5); // set_constraint_adjustment (4 bytes!)
+        pcadj.u32(41);
+        send_with_opt_fd(cfd, &pcadj.finish(), None).unwrap();
+        let mut poff = WlMsgWriter::new(25, 6); // set_offset (8 bytes!)
+        poff.i32(0).i32(0);
+        send_with_opt_fd(cfd, &poff.finish(), None).unwrap();
+
+        let mut gp = WlMsgWriter::new(24, 2);
+        gp.u32(26).u32(21).u32(25);
+        send_with_opt_fd(cfd, &gp.finish(), None).unwrap();
+        let mut grab = WlMsgWriter::new(26, 1);
+        grab.u32(13).u32(1);
+        send_with_opt_fd(cfd, &grab.finish(), None).unwrap();
+        let mut pgeom = WlMsgWriter::new(24, 3);
+        pgeom.i32(2).i32(1).i32(10).i32(10);
+        send_with_opt_fd(cfd, &pgeom.finish(), None).unwrap();
+
+        // Verify popup configure clamped (14, 11) of size (10, 10) inside (20, 16) -> (10, 6)!
+        let (oid, op, payload, _) = wl_recv_one(cfd);
+        assert_eq!((oid, op), (26, 0));
+        let mut r = WlArgReader::new(&payload);
+        assert_eq!(
+            (
+                r.i32().unwrap(),
+                r.i32().unwrap(),
+                r.i32().unwrap(),
+                r.i32().unwrap()
+            ),
+            (10, 6, 10, 10)
+        );
+        let _ = wl_recv_one(cfd); // xdg_surface.configure
+
+        // Commit popup frame
+        let mut ap = WlMsgWriter::new(23, 1);
+        ap.u32(32).i32(0).i32(0);
+        send_with_opt_fd(cfd, &ap.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(23, 6).finish(), None).unwrap();
+        assert_eq!(wl_recv_one(cfd).0, 32);
+
+        // Verify pointer enters popup surface 23 with local coords (12 - (10-2), 8 - (6-1)) = (4, 3)
+        // AND subsequent click outside sends xdg_popup#26.popup_done (op 1).
+        let mut saw_popup_enter = false;
+        let mut saw_popup_done = false;
+        for _ in 0..24 {
+            let (oid, op, payload, _) = wl_recv_one(cfd);
+            if oid == 14 && op == 0 {
+                let mut r = WlArgReader::new(&payload);
+                let _serial = r.u32().unwrap();
+                let surf = r.u32().unwrap();
+                let fx = r.i32().unwrap();
+                let fy = r.i32().unwrap();
+                if surf == 23 {
+                    assert_eq!((fx, fy), (4 * 256, 3 * 256));
+                    saw_popup_enter = true;
+                }
+            }
+            if oid == 26 && op == 1 {
+                saw_popup_done = true;
+                break;
+            }
+        }
+        assert!(
+            saw_popup_enter,
+            "expected wl_pointer.enter on popup surface 23"
+        );
+        assert!(
+            saw_popup_done,
+            "expected xdg_popup.popup_done on outside click"
+        );
+
         drop(client);
         host_thread.join().unwrap();
         drop(bridge);
