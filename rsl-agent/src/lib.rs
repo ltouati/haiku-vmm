@@ -438,7 +438,7 @@ impl AgentServer {
                                 continue;
                             }
                             if active_conns
-                                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                                     (n < MAX_CONCURRENT_AGENT_CONNS).then_some(n + 1)
                                 })
                                 .is_err()
@@ -503,7 +503,7 @@ impl AgentServer {
                             continue;
                         }
                         if active_conns
-                            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                                 (n < MAX_CONCURRENT_AGENT_CONNS).then_some(n + 1)
                             })
                             .is_err()

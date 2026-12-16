@@ -50,7 +50,7 @@ struct TunnelSlotGuard;
 impl TunnelSlotGuard {
     fn try_acquire() -> Option<Self> {
         ACTIVE_TUNNELS
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < MAX_CONCURRENT_TUNNELS).then_some(n + 1)
             })
             .ok()

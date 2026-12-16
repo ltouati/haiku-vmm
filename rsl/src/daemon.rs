@@ -1039,7 +1039,7 @@ fn run_accept_loop(listener: UnixListener, wake_rx: OwnedFd, daemon: Arc<DaemonI
                 match listener.accept() {
                     Ok((stream, _)) => {
                         if active_clients
-                            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                                 (n < MAX_DAEMON_CLIENTS).then_some(n + 1)
                             })
                             .is_err()

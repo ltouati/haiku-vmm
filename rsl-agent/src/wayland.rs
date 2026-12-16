@@ -56,7 +56,7 @@ struct ClipboardIoGuard;
 impl ClipboardIoGuard {
     fn try_acquire() -> Option<Self> {
         ACTIVE_CLIPBOARD_IO
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < MAX_CONCURRENT_CLIPBOARD_IO).then_some(n + 1)
             })
             .ok()
@@ -630,7 +630,7 @@ impl SharedHostBridge {
             let unsent = num_strips - sent;
             let _ = self
                 .in_flight_shm
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
                     Some(v.saturating_sub(unsent))
                 });
         }
@@ -885,7 +885,7 @@ impl SharedHostBridge {
                         && window_id != 0
                         && seq != 0
                     {
-                        let _ = self.in_flight_shm.try_update(
+                        let _ = self.in_flight_shm.fetch_update(
                             Ordering::AcqRel,
                             Ordering::Acquire,
                             |v| Some(v.saturating_sub(1)),
@@ -4600,7 +4600,7 @@ impl WaylandBridge {
                     match listener.accept() {
                         Ok((stream, _)) => {
                             if active_clients
-                                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                                     (n < MAX_WL_CLIENTS).then_some(n + 1)
                                 })
                                 .is_err()
