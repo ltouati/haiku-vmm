@@ -382,6 +382,9 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
         if let Some(stats_handler) = self.stats_handler.as_mut() {
             stats_handler(VmStatsEvent::Exit(exit.kind()));
         }
+        if !matches!(exit, VmExit::Unknown(_)) {
+            self.unknown_exit_count = 0;
+        }
 
         let action = match exit {
             VmExit::Io {
@@ -445,7 +448,7 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
             }
             VmExit::Interrupted => VmAction::Return(VmExit::Interrupted),
             VmExit::Unknown(0) => {
-                // NVMM on Haiku might return NONE(0) for unhandled instructions like MSRs.
+                // NVMM on RenkuOS might return NONE(0) for unhandled instructions like MSRs.
                 // We attempt to decode the instruction and skip it if it's a known safe-to-ignore instruction (like some MSR ops).
                 self.handle_unknown_exit(0)?
             }
@@ -527,21 +530,25 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
     }
 
     fn handle_unknown_exit(&mut self, reason: u64) -> Result<VmAction> {
+        const MAX_CONSECUTIVE_UNKNOWN_EXITS: u64 = 64;
         let rip = self.vcpu.get_rip().unwrap_or(0);
 
-        // Loop Detection Logic
-        if rip == self.last_unknown_rip {
-            self.unknown_exit_count += 1;
-        } else {
-            self.last_unknown_rip = rip;
-            self.unknown_exit_count = 1;
-        }
+        // Consecutive unknown-exit tracking (reset on every non-Unknown exit).
+        self.unknown_exit_count = self.unknown_exit_count.saturating_add(1);
+        self.last_unknown_rip = rip;
 
-        if self.unknown_exit_count > 1 && self.unknown_exit_count.is_multiple_of(1000) {
-            log::warn!(
-                "Unknown Exit Loop detected at {rip:#x} count={} reason={reason:#x}",
+        if reason == u64::MAX {
+            error!(
+                "VMM: Critical hardware error or unhandled exit (0xFFFFFFFF_FFFFFFFF) at RIP={rip:#x}, stopping loop"
+            );
+            return Ok(VmAction::Return(VmExit::Unknown(reason)));
+        }
+        if self.unknown_exit_count >= MAX_CONSECUTIVE_UNKNOWN_EXITS {
+            error!(
+                "VMM: Too many consecutive unknown exits ({}) at RIP={rip:#x} reason={reason:#x}, stopping loop",
                 self.unknown_exit_count
             );
+            return Ok(VmAction::Return(VmExit::Unknown(reason)));
         }
 
         if self.unknown_exit_count <= 1
@@ -607,10 +614,12 @@ mod tests {
             _id: 0,
             machine: &test_machine,
             raw: crate::system::backend::NvmmVcpuHandle(Box::new(unsafe { std::mem::zeroed() })),
-            tid: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            tid: Arc::new(std::sync::Mutex::new(0)),
+            local_tid: 0,
             halted: Arc::new(std::sync::Mutex::new(false)),
             condvar: Arc::new(std::sync::Condvar::new()),
             interrupt_request_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            dump_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         // Point exit struct to a local variable (since run() checks it)
         let mut exit_struct = Box::new(unsafe { std::mem::zeroed::<NvmmX64Exit>() });
@@ -672,10 +681,12 @@ mod tests {
             _id: 0,
             machine: &test_machine,
             raw: crate::system::backend::NvmmVcpuHandle(Box::new(unsafe { std::mem::zeroed() })),
-            tid: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            tid: Arc::new(std::sync::Mutex::new(0)),
+            local_tid: 0,
             halted: Arc::new(std::sync::Mutex::new(false)),
             condvar: Arc::new(std::sync::Condvar::new()),
             interrupt_request_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            dump_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         let mut exit_struct = Box::new(unsafe { std::mem::zeroed::<NvmmX64Exit>() });
         let mut event_struct = Box::new(unsafe { std::mem::zeroed::<NvmmX64Event>() });
@@ -722,10 +733,12 @@ mod tests {
             _id: 0,
             machine: &test_machine,
             raw: crate::system::backend::NvmmVcpuHandle(Box::new(unsafe { std::mem::zeroed() })),
-            tid: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            tid: Arc::new(std::sync::Mutex::new(0)),
+            local_tid: 0,
             halted: Arc::new(std::sync::Mutex::new(false)),
             condvar: Arc::new(std::sync::Condvar::new()),
             interrupt_request_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            dump_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         let mut exit_struct = Box::new(unsafe { std::mem::zeroed::<NvmmX64Exit>() });
         let mut event_struct = Box::new(unsafe { std::mem::zeroed::<NvmmX64Event>() });
@@ -782,10 +795,12 @@ mod tests {
             _id: 0,
             machine: &test_machine,
             raw: crate::system::backend::NvmmVcpuHandle(Box::new(unsafe { std::mem::zeroed() })),
-            tid: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            tid: Arc::new(std::sync::Mutex::new(0)),
+            local_tid: 0,
             halted: Arc::new(std::sync::Mutex::new(false)),
             condvar: Arc::new(std::sync::Condvar::new()),
             interrupt_request_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            dump_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         let mut exit_struct = Box::new(unsafe { std::mem::zeroed::<NvmmX64Exit>() });
         let mut event_struct = Box::new(unsafe { std::mem::zeroed::<NvmmX64Event>() });

@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex};
 use virtio_bindings::virtio_config::VIRTIO_F_VERSION_1;
 use virtio_bindings::virtio_ring::VRING_DESC_F_WRITE;
 use virtio_device::{VirtioConfig, VirtioDeviceActions, VirtioDeviceType, VirtioMmioDevice};
-use virtio_queue::{Queue, QueueOwnedT, QueueT};
+use virtio_queue::{Queue, QueueT};
 
-use vm_memory::{Bytes, GuestMemoryMmap};
+use vm_memory::{Address, Bytes, GuestMemoryMmap};
 
 use crate::devices::pic::Pic;
 use crate::devices::virtio::{DeviceType, default_signal_interrupt, signal_level_interrupt};
@@ -106,10 +106,14 @@ impl<B: HypervisorBackend> ConsoleDevice<B> {
         self.state.lock().expect("Poisoned lock").level_trigger = enabled;
     }
 
-    /// Queue input data from Host to be sent to Guest.
+    /// Queue input data from Host to be sent to Guest (bounded at 64 KiB).
     pub fn queue_input(&mut self, data: &[u8]) {
+        const MAX_CONSOLE_RX_BUFFER: usize = 64 * 1024;
         let mut state = self.state.lock().expect("Poisoned lock");
-        state.rx_buffer.extend(data);
+        let avail = MAX_CONSOLE_RX_BUFFER.saturating_sub(state.rx_buffer.len());
+        if avail > 0 {
+            state.rx_buffer.extend(&data[..data.len().min(avail)]);
+        }
         // Try to process RX immediately
         let mem_opt = state.guest_mem.clone();
         let pic = state.pic.clone();
@@ -123,7 +127,7 @@ impl<B: HypervisorBackend> ConsoleDevice<B> {
         }
     }
 
-    /// Process RX queue synchronously.
+    /// Process RX queue synchronously (bounded to one queue pass).
     fn process_rx_inner(state: &mut SharedState<B>, mem: &GuestMemoryMmap) -> bool {
         let queue = match state.config.queues.first_mut() {
             Some(q) => q,
@@ -135,11 +139,16 @@ impl<B: HypervisorBackend> ConsoleDevice<B> {
         }
 
         let mut used_any = false;
+        let mut budget = usize::from(queue.size()).max(1);
 
-        while let Some(chain) = queue.iter(mem).ok().and_then(|mut i| i.next()) {
+        while budget > 0 {
             if state.rx_buffer.is_empty() {
                 break;
             }
+            let Some(chain) = queue.pop_descriptor_chain(mem) else {
+                break;
+            };
+            budget -= 1;
 
             let head_index = chain.head_index();
             let mut total_written = 0;
@@ -169,10 +178,10 @@ impl<B: HypervisorBackend> ConsoleDevice<B> {
                 }
             }
 
+            let _ = queue.add_used(mem, head_index, total_written as u32);
+            used_any = true;
             if total_written > 0 {
                 log::debug!("VirtIO Console: Received {total_written} bytes from host");
-                let _ = queue.add_used(mem, head_index, total_written as u32);
-                used_any = true;
             }
         }
 
@@ -215,21 +224,13 @@ impl<B: HypervisorBackend> VirtioDeviceActions for ConsoleDevice<B> {
 
 impl<B: HypervisorBackend> Borrow<VirtioConfig<Queue>> for ConsoleDevice<B> {
     fn borrow(&self) -> &VirtioConfig<Queue> {
-        unsafe {
-            let guard = self.state.lock().expect("Poisoned lock");
-            let ptr = &raw const guard.config;
-            &*ptr
-        }
+        unreachable!("VirtioPciDevice uses VirtioConfigAccess")
     }
 }
 
 impl<B: HypervisorBackend> BorrowMut<VirtioConfig<Queue>> for ConsoleDevice<B> {
     fn borrow_mut(&mut self) -> &mut VirtioConfig<Queue> {
-        unsafe {
-            let mut guard = self.state.lock().expect("Poisoned lock");
-            let ptr = &raw mut guard.config;
-            &mut *ptr
-        }
+        unreachable!("VirtioPciDevice uses VirtioConfigAccess")
     }
 }
 
@@ -268,32 +269,45 @@ impl<B: HypervisorBackend> VirtioMmioDevice for ConsoleDevice<B> {
                     let mut completions = Vec::new();
 
                     crate::devices::virtio::consume_queue_iterator(queue, &mem, |chain| {
+                        const MAX_CONSOLE_TX_BYTES: usize = 64 * 1024;
                         let head_index = chain.head_index();
-                        let mut data = Vec::new();
+                        let mut stack_buf = [0u8; 4096];
+                        let mut total_sent = 0usize;
 
-                        for desc in chain {
-                            if (desc.flags()
-                                & virtio_bindings::virtio_ring::VRING_DESC_F_WRITE as u16)
-                                != 0
-                            {
-                                continue;
-                            }
-
-                            let len = desc.len() as usize;
-                            let mut buf = vec![0u8; len];
-                            if mem.read_slice(&mut buf, desc.addr()).is_ok() {
-                                data.extend(buf);
-                            }
-                        }
-
-                        // Synchronous Write
                         {
                             let mut out = out_shared.lock().expect("Poisoned output lock");
-                            let _ = out.write_all(&data);
+                            'descs: for desc in chain {
+                                if (desc.flags()
+                                    & virtio_bindings::virtio_ring::VRING_DESC_F_WRITE as u16)
+                                    != 0
+                                {
+                                    continue;
+                                }
+
+                                let mut remaining = (desc.len() as usize)
+                                    .min(MAX_CONSOLE_TX_BYTES.saturating_sub(total_sent));
+                                let mut offset = 0u64;
+                                while remaining > 0 {
+                                    let chunk = remaining.min(stack_buf.len());
+                                    let Some(addr) = desc.addr().checked_add(offset) else {
+                                        break 'descs;
+                                    };
+                                    if mem.read_slice(&mut stack_buf[..chunk], addr).is_err() {
+                                        break 'descs;
+                                    }
+                                    let _ = out.write_all(&stack_buf[..chunk]);
+                                    total_sent += chunk;
+                                    offset += chunk as u64;
+                                    remaining -= chunk;
+                                }
+                                if total_sent >= MAX_CONSOLE_TX_BYTES {
+                                    break;
+                                }
+                            }
                             let _ = out.flush();
                         }
 
-                        log::debug!("VirtIO Console TX: Sent {} bytes to host", data.len());
+                        log::debug!("VirtIO Console TX: Sent {total_sent} bytes to host");
                         potential_interrupt = true;
                         completions.push(head_index);
                     });

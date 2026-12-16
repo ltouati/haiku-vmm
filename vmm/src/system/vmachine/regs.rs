@@ -205,7 +205,7 @@ pub const XCR0: usize = 5;
 pub const DR6: usize = 4;
 pub const DR7: usize = 5;
 
-// MSR Indices (NetBSD/Haiku NVMM convention)
+// MSR Indices (RenkuOS/NetBSD NVMM convention)
 pub const MSR_EFER: usize = 0;
 pub const MSR_STAR: usize = 1;
 pub const MSR_LSTAR: usize = 2;

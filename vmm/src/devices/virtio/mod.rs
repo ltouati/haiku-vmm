@@ -27,6 +27,7 @@ const VIRTIO_MSI_NO_VECTOR: u16 = 0xffff;
 #[cfg(test)]
 mod console_test;
 pub mod cidata;
+pub mod fs_confinement;
 pub mod fuse_proto;
 pub mod msix;
 pub mod net_backend;
@@ -44,6 +45,74 @@ pub mod virtio_pci;
 pub mod virtio_pci_modern;
 pub mod virtio_rng;
 pub mod virtio_vsock;
+
+/// Bind a `0600` Unix domain listener at `path` without a `bind()->chmod()` permission race
+/// and without following symlinks or unlinking non-socket files.
+pub fn bind_private_unix_listener(
+    path: &std::path::Path,
+) -> anyhow::Result<std::os::unix::net::UnixListener> {
+    use std::fs;
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.file_type().is_socket() {
+                anyhow::bail!(
+                    "Refusing to overwrite non-socket path '{}' when binding Unix listener",
+                    path.display()
+                );
+            }
+            if UnixStream::connect(path).is_ok() {
+                anyhow::bail!(
+                    "Unix socket '{}' is already in use by another process",
+                    path.display()
+                );
+            }
+            fs::remove_file(path)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+
+    // Bind inside a private 0700 sibling staging directory, chmod 0600, then atomically rename
+    // into place so no local process can ever connect during a permissive bind->chmod window.
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let stage_dir = parent.join(format!(".vmm-sock-{}-{seq}", std::process::id()));
+    let stage_sock = stage_dir.join("s");
+    // Ensure staged path fits within standard Unix sockaddr_un sun_path limit (104 bytes on RenkuOS/BSD).
+    let use_staged = stage_sock.as_os_str().as_encoded_bytes().len() < 100
+        && fs::DirBuilder::new().mode(0o700).create(&stage_dir).is_ok();
+
+    if use_staged {
+        let res = (|| -> anyhow::Result<UnixListener> {
+            let listener = UnixListener::bind(&stage_sock)?;
+            fs::set_permissions(&stage_sock, fs::Permissions::from_mode(0o600))?;
+            fs::rename(&stage_sock, path)?;
+            Ok(listener)
+        })();
+        let _ = fs::remove_file(&stage_sock);
+        let _ = fs::remove_dir(&stage_dir);
+        return res;
+    }
+
+    let listener = UnixListener::bind(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]

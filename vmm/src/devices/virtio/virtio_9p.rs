@@ -1,6 +1,6 @@
 //! High-performance, zero-copy VirtIO-9P (`9P2000.L`) host filesystem sharing device.
 //!
-//! Exposes a host directory (e.g. a Haiku host drive or `/boot/home`) read-write to the
+//! Exposes a host directory (e.g. a RenkuOS host drive or `/boot/home`) read-write to the
 //! Linux guest via the kernel's built-in `9pnet_virtio` + `9p` driver:
 //!   `mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576,cache=loose <tag> /mnt`
 //!
@@ -17,12 +17,9 @@
 
 use std::borrow::{Borrow, BorrowMut};
 use std::collections::HashMap;
-use std::ffi::CString;
-use std::fs::{self, File, Metadata};
+use std::fs::File;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, symlink};
-use std::os::unix::io::{AsRawFd, FromRawFd};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -32,6 +29,10 @@ use virtio_queue::{Queue, QueueT};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
 
 use crate::devices::pic::Pic;
+use crate::devices::virtio::fs_confinement::{
+    ConfinedRoot, HOST_UTIME_NOW, HOST_UTIME_OMIT, SAFE_DIR_MODE_MASK, SAFE_FILE_MODE_MASK,
+    StatMeta, fstat_fd,
+};
 use crate::devices::virtio::p9_proto::{
     LINUX_EBADF, LINUX_EEXIST, LINUX_EINVAL, LINUX_EIO, LINUX_EISDIR, LINUX_ELOOP, LINUX_EMFILE,
     LINUX_ENOENT, LINUX_ENOTDIR, LINUX_EOPNOTSUPP, P9_DOTL_ACCMODE, P9_DOTL_AT_REMOVEDIR,
@@ -40,8 +41,8 @@ use crate::devices::virtio::p9_proto::{
     P9_RFSYNC, P9_RGETATTR, P9_RGETLOCK, P9_RLCREATE, P9_RLINK, P9_RLOCK, P9_RLOPEN, P9_RMKDIR,
     P9_RREAD, P9_RREADDIR, P9_RREADLINK, P9_RREMOVE, P9_RRENAME, P9_RRENAMEAT, P9_RSETATTR,
     P9_RSTATFS, P9_RSYMLINK, P9_RUNLINKAT, P9_RVERSION, P9_RWALK, P9_RWRITE, P9_SETATTR_ATIME,
-    P9_SETATTR_ATIME_SET, P9_SETATTR_GID, P9_SETATTR_MODE, P9_SETATTR_MTIME, P9_SETATTR_MTIME_SET,
-    P9_SETATTR_SIZE, P9_SETATTR_UID, P9_TATTACH, P9_TAUTH, P9_TCLUNK, P9_TFLUSH, P9_TFSYNC,
+    P9_SETATTR_ATIME_SET, P9_SETATTR_MODE, P9_SETATTR_MTIME, P9_SETATTR_MTIME_SET,
+    P9_SETATTR_SIZE, P9_TATTACH, P9_TAUTH, P9_TCLUNK, P9_TFLUSH, P9_TFSYNC,
     P9_TGETATTR, P9_TGETLOCK, P9_TLCREATE, P9_TLINK, P9_TLOCK, P9_TLOPEN, P9_TMKDIR, P9_TMKNOD,
     P9_TREAD, P9_TREADDIR, P9_TREADLINK, P9_TREMOVE, P9_TRENAME, P9_TRENAMEAT, P9_TSETATTR,
     P9_TSTATFS, P9_TSYMLINK, P9_TUNLINKAT, P9_TVERSION, P9_TWALK, P9_TWRITE, P9_TXATTRCREATE,
@@ -59,23 +60,24 @@ const VIRTIO_9P_F_MOUNT_TAG: u64 = 0;
 /// Virtqueue size: 256 descriptors (supports up to ~1 MiB scatter-gather per request).
 const P9_QUEUE_SIZE: u16 = 256;
 
+/// Maximum descriptors accepted per virtqueue chain (defends against indirect table floods).
+const MAX_DESCS_PER_CHAIN: usize = 512;
+
 /// `V9FS_MAGIC` reported in `Rstatfs`.
 const V9FS_MAGIC: u32 = 0x0102_1997;
 
 /// Overhead of `Twrite` (23 bytes) rounded up to 24 bytes when computing `iounit`.
 const P9_IOHDR_SIZE: u32 = 24;
 
-/// Maximum concurrent fids allowed per VirtIO-9P device to prevent guest RAM/FD exhaustion.
+/// Maximum concurrent fids allowed per VirtIO-9P device to prevent guest RAM exhaustion.
 const MAX_FIDS: usize = 65_536;
 
-#[cfg(target_os = "haiku")]
-const HOST_UTIME_NOW: libc::c_long = 1_000_000_000;
-#[cfg(target_os = "haiku")]
-const HOST_UTIME_OMIT: libc::c_long = 1_000_000_001;
-#[cfg(not(target_os = "haiku"))]
-const HOST_UTIME_NOW: libc::c_long = libc::UTIME_NOW;
-#[cfg(not(target_os = "haiku"))]
-const HOST_UTIME_OMIT: libc::c_long = libc::UTIME_OMIT;
+/// Maximum simultaneously open host regular-file descriptors (kept well below `RLIMIT_NOFILE`).
+const MAX_OPEN_FILES: usize = 256;
+
+/// Maximum entries cached for a single directory snapshot and across all fids combined.
+const MAX_DIR_ENTRIES: usize = 16_384;
+const MAX_TOTAL_DIR_CACHE_ENTRIES: usize = 65_536;
 
 struct CachedDirEntry {
     qid: Qid,
@@ -98,21 +100,18 @@ impl FidEntry {
         }
     }
 
-    fn metadata(&self) -> Result<Metadata, u32> {
+    fn metadata(&self, root: &ConfinedRoot) -> Result<StatMeta, u32> {
         if let Some(f) = &self.file {
-            f.metadata().map_err(|e| io_error_to_linux_errno(&e))
+            fstat_fd(f.as_raw_fd()).map_err(|e| io_error_to_linux_errno(&e))
         } else {
-            fs::symlink_metadata(&self.path).map_err(|e| io_error_to_linux_errno(&e))
+            root.lstat(&self.path)
+                .map_err(|e| io_error_to_linux_errno(&e))
         }
     }
 }
 
-fn metadata_to_qid(meta: &Metadata) -> Qid {
-    Qid::from_mode_ino_mtime(meta.mode(), meta.ino(), meta.mtime(), meta.ctime())
-}
-
-fn path_to_cstring(path: &Path) -> Result<CString, u32> {
-    CString::new(path.as_os_str().as_bytes()).map_err(|_| LINUX_EINVAL)
+fn stat_to_qid(meta: &StatMeta) -> Qid {
+    Qid::from_mode_ino_mtime(meta.mode, meta.ino, meta.mtime, meta.ctime)
 }
 
 fn validate_child_name(name: &str) -> Result<&str, u32> {
@@ -131,10 +130,12 @@ struct DescSeg {
 
 /// Core 9P2000.L filesystem server state (decoupled from VirtIO transport for unit testing).
 struct P9Server {
-    root_dir: PathBuf,
+    root: ConfinedRoot,
     msize: u32,
     remap_root_id: Option<(u32, u32)>,
     fids: HashMap<u32, FidEntry>,
+    open_file_count: usize,
+    total_dir_cache_entries: usize,
     // Reusable scratch buffers to eliminate per-request heap allocations on the hot path
     out_segs: Vec<DescSeg>,
     in_segs: Vec<DescSeg>,
@@ -145,18 +146,14 @@ struct P9Server {
 
 impl P9Server {
     fn new(root_dir: PathBuf) -> anyhow::Result<Self> {
-        let canonical = fs::canonicalize(&root_dir)?;
-        if !canonical.is_dir() {
-            return Err(anyhow::anyhow!(
-                "VirtIO-9P shared path is not a directory: {}",
-                canonical.display()
-            ));
-        }
+        let root = ConfinedRoot::open(root_dir)?;
         Ok(Self {
-            root_dir: canonical,
+            root,
             msize: P9_MAX_MSIZE,
             remap_root_id: None,
             fids: HashMap::with_capacity(256),
+            open_file_count: 0,
+            total_dir_cache_entries: 0,
             out_segs: Vec::with_capacity(256),
             in_segs: Vec::with_capacity(256),
             req_buf: Vec::with_capacity(8192),
@@ -165,9 +162,24 @@ impl P9Server {
         })
     }
 
+    fn root_dir(&self) -> &Path {
+        self.root.root_path()
+    }
+
     fn reset(&mut self) {
         self.fids.clear();
+        self.open_file_count = 0;
+        self.total_dir_cache_entries = 0;
         self.msize = P9_MAX_MSIZE;
+    }
+
+    fn clear_fid_resources(&mut self, entry: &mut FidEntry) {
+        if entry.file.take().is_some() {
+            self.open_file_count = self.open_file_count.saturating_sub(1);
+        }
+        if let Some(cache) = entry.dir_cache.take() {
+            self.total_dir_cache_entries = self.total_dir_cache_entries.saturating_sub(cache.len());
+        }
     }
 
     fn iounit(&self) -> u32 {
@@ -179,17 +191,18 @@ impl P9Server {
         if comp.is_empty() || comp.contains('/') || comp.contains('\0') {
             return Err(LINUX_EINVAL);
         }
+        let root_dir = self.root_dir();
         if comp == "." {
             return Ok(cur.to_path_buf());
         }
         if comp == ".." {
-            if cur == self.root_dir {
-                return Ok(self.root_dir.clone());
+            if cur == root_dir {
+                return Ok(root_dir.to_path_buf());
             }
-            return Ok(cur.parent().unwrap_or(&self.root_dir).to_path_buf());
+            return Ok(cur.parent().unwrap_or(root_dir).to_path_buf());
         }
         let next = cur.join(comp);
-        if !next.starts_with(&self.root_dir) {
+        if !next.starts_with(root_dir) {
             return Err(LINUX_EINVAL);
         }
         Ok(next)
@@ -254,7 +267,8 @@ impl P9Server {
     }
 
     fn total_len(segs: &[DescSeg]) -> usize {
-        segs.iter().map(|s| s.len).sum()
+        segs.iter()
+            .fold(0usize, |acc, s| acc.saturating_add(s.len))
     }
 
     /// Handle one complete VirtIO descriptor chain and return `used_len`.
@@ -266,7 +280,17 @@ impl P9Server {
         self.out_segs.clear();
         self.in_segs.clear();
 
+        let mut desc_count = 0usize;
         for desc in chain.by_ref() {
+            desc_count += 1;
+            if desc_count > MAX_DESCS_PER_CHAIN {
+                if !self.in_segs.is_empty() {
+                    let len = encode_rlerror(&mut self.resp_buf, 0, LINUX_EINVAL);
+                    return Self::write_in_bytes(mem, &self.in_segs, 0, &self.resp_buf[..len])
+                        .unwrap_or(0) as u32;
+                }
+                return 0;
+            }
             let seg = DescSeg {
                 addr: desc.addr(),
                 len: desc.len() as usize,
@@ -360,6 +384,11 @@ impl P9Server {
         // Rread header is 11 bytes: size[4] + type[1] + tag[2] + count[4]
         const RREAD_HDR_LEN: usize = P9_HDR_SIZE + 4;
         let in_cap = Self::total_len(&self.in_segs);
+        if in_cap < RREAD_HDR_LEN {
+            let len = encode_rlerror(&mut self.resp_buf, tag, LINUX_EINVAL);
+            return Self::write_in_bytes(mem, &self.in_segs, 0, &self.resp_buf[..len]).unwrap_or(0)
+                as u32;
+        }
         let max_data = in_cap
             .saturating_sub(RREAD_HDR_LEN)
             .min((self.msize as usize).saturating_sub(RREAD_HDR_LEN))
@@ -509,7 +538,8 @@ impl P9Server {
         };
 
         let out_avail = Self::total_len(&self.out_segs).saturating_sub(TWRITE_DATA_OFF);
-        let to_write_total = req_count.min(out_avail);
+        let max_write = (self.msize as usize).saturating_sub(TWRITE_DATA_OFF);
+        let to_write_total = req_count.min(out_avail).min(max_write);
 
         let mut total_written = 0usize;
         let mut skip = TWRITE_DATA_OFF;
@@ -675,13 +705,17 @@ impl P9Server {
         if !self.fids.contains_key(&fid) && self.fids.len() >= MAX_FIDS {
             return Err(LINUX_EMFILE);
         }
-        self.fids.insert(fid, entry);
+        if let Some(mut old) = self.fids.insert(fid, entry) {
+            self.clear_fid_resources(&mut old);
+        }
         Ok(())
     }
 
     fn invalidate_dir_cache(&mut self, fid: u32) {
-        if let Some(entry) = self.fids.get_mut(&fid) {
-            entry.dir_cache = None;
+        if let Some(entry) = self.fids.get_mut(&fid)
+            && let Some(cache) = entry.dir_cache.take()
+        {
+            self.total_dir_cache_entries = self.total_dir_cache_entries.saturating_sub(cache.len());
         }
     }
 
@@ -696,9 +730,12 @@ impl P9Server {
         if fid == P9_NOFID {
             return Err(LINUX_EINVAL);
         }
-        let meta = fs::symlink_metadata(&self.root_dir).map_err(|e| io_error_to_linux_errno(&e))?;
-        let qid = metadata_to_qid(&meta);
-        self.insert_fid(fid, FidEntry::new(self.root_dir.clone()))?;
+        let meta = self
+            .root
+            .lstat(self.root_dir())
+            .map_err(|e| io_error_to_linux_errno(&e))?;
+        let qid = stat_to_qid(&meta);
+        self.insert_fid(fid, FidEntry::new(self.root_dir().to_path_buf()))?;
 
         let mut w = P9Writer::begin(&mut self.resp_buf, P9_RATTACH, tag);
         w.write_qid(qid);
@@ -721,8 +758,10 @@ impl P9Server {
 
         let start_path = self.fids.get(&fid).ok_or(LINUX_ENOENT)?.path.clone();
         let mut cur_path = start_path;
-        let mut cur_is_symlink = fs::symlink_metadata(&cur_path)
-            .map(|m| m.file_type().is_symlink())
+        let mut cur_is_symlink = self
+            .root
+            .lstat(&cur_path)
+            .map(|m| m.is_symlink())
             .unwrap_or(false);
         let mut wqids = Vec::with_capacity(nwname);
 
@@ -744,10 +783,10 @@ impl P9Server {
                     break;
                 }
             };
-            match fs::symlink_metadata(&next) {
+            match self.root.lstat(&next) {
                 Ok(meta) => {
-                    cur_is_symlink = meta.file_type().is_symlink();
-                    wqids.push(metadata_to_qid(&meta));
+                    cur_is_symlink = meta.is_symlink();
+                    wqids.push(stat_to_qid(&meta));
                     cur_path = next;
                 }
                 Err(e) => {
@@ -762,11 +801,10 @@ impl P9Server {
         // Per 9P spec: install newfid only if all names were walked (including nwname == 0)
         if wqids.len() == nwname {
             if newfid == fid {
-                if let Some(entry) = self.fids.get_mut(&fid) {
-                    entry.path = cur_path;
-                    entry.file = None;
-                    entry.dir_cache = None;
+                if let Some(mut old) = self.fids.remove(&fid) {
+                    self.clear_fid_resources(&mut old);
                 }
+                self.fids.insert(fid, FidEntry::new(cur_path));
             } else {
                 self.insert_fid(newfid, FidEntry::new(cur_path))?;
             }
@@ -786,33 +824,46 @@ impl P9Server {
         let p9_flags = r.read_u32()?;
         let iounit = self.iounit();
 
-        let entry = self.fids.get_mut(&fid).ok_or(LINUX_ENOENT)?;
-        let meta = fs::symlink_metadata(&entry.path).map_err(|e| io_error_to_linux_errno(&e))?;
+        let (entry_path, already_open) = {
+            let e = self.fids.get(&fid).ok_or(LINUX_ENOENT)?;
+            (e.path.clone(), e.file.is_some())
+        };
+        let meta = self
+            .root
+            .lstat(&entry_path)
+            .map_err(|e| io_error_to_linux_errno(&e))?;
 
-        let qid = if meta.file_type().is_symlink() {
+        let qid = if meta.is_symlink() {
             // Never follow host symlinks on open (guest resolves via Treadlink)
             return Err(LINUX_ELOOP);
         } else if meta.is_dir() {
             if (p9_flags & P9_DOTL_ACCMODE) != P9_DOTL_RDONLY {
                 return Err(LINUX_EISDIR);
             }
-            entry.file = None;
-            entry.dir_cache = None;
-            metadata_to_qid(&meta)
+            if let Some(mut entry) = self.fids.remove(&fid) {
+                self.clear_fid_resources(&mut entry);
+                self.fids.insert(fid, entry);
+            }
+            stat_to_qid(&meta)
         } else if (p9_flags & P9_DOTL_DIRECTORY) != 0 {
             return Err(LINUX_ENOTDIR);
         } else {
-            let cpath = path_to_cstring(&entry.path)?;
-            let host_flags = p9_flags_to_host_open(p9_flags) | libc::O_CLOEXEC | libc::O_NOFOLLOW;
-            let fd = unsafe { libc::open(cpath.as_ptr(), host_flags, 0o644) };
-            if fd < 0 {
-                return Err(io_error_to_linux_errno(&io::Error::last_os_error()));
+            if !already_open && self.open_file_count >= MAX_OPEN_FILES {
+                return Err(LINUX_EMFILE);
             }
-            let file = unsafe { File::from_raw_fd(fd) };
-            let fmeta = file.metadata().map_err(|e| io_error_to_linux_errno(&e))?;
-            entry.file = Some(file);
-            entry.dir_cache = None;
-            metadata_to_qid(&fmeta)
+            let host_flags = p9_flags_to_host_open(p9_flags);
+            let file = self
+                .root
+                .open_regular_file(&entry_path, host_flags, None)
+                .map_err(|e| io_error_to_linux_errno(&e))?;
+            let fmeta = fstat_fd(file.as_raw_fd()).map_err(|e| io_error_to_linux_errno(&e))?;
+            if let Some(mut entry) = self.fids.remove(&fid) {
+                self.clear_fid_resources(&mut entry);
+                entry.file = Some(file);
+                self.open_file_count += 1;
+                self.fids.insert(fid, entry);
+            }
+            stat_to_qid(&fmeta)
         };
 
         let mut w = P9Writer::begin(&mut self.resp_buf, P9_RLOPEN, tag);
@@ -830,29 +881,28 @@ impl P9Server {
         let _gid = r.read_u32()?;
         let iounit = self.iounit();
 
-        let parent_path = self.fids.get(&fid).ok_or(LINUX_ENOENT)?.path.clone();
-        let child_path = self.walk_step(&parent_path, &name)?;
-        let cpath = path_to_cstring(&child_path)?;
-        let host_flags =
-            p9_flags_to_host_open(p9_flags) | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW;
-        let fd = unsafe {
-            libc::open(
-                cpath.as_ptr(),
-                host_flags,
-                libc::c_uint::from((mode & 0o7777) as u16),
-            )
+        let (parent_path, already_open) = {
+            let e = self.fids.get(&fid).ok_or(LINUX_ENOENT)?;
+            (e.path.clone(), e.file.is_some())
         };
-        if fd < 0 {
-            return Err(io_error_to_linux_errno(&io::Error::last_os_error()));
+        if !already_open && self.open_file_count >= MAX_OPEN_FILES {
+            return Err(LINUX_EMFILE);
         }
-        let file = unsafe { File::from_raw_fd(fd) };
-        let meta = file.metadata().map_err(|e| io_error_to_linux_errno(&e))?;
-        let qid = metadata_to_qid(&meta);
+        let child_path = self.walk_step(&parent_path, &name)?;
+        let host_flags = p9_flags_to_host_open(p9_flags);
+        let file = self
+            .root
+            .open_regular_file(&child_path, host_flags, Some(mode & SAFE_FILE_MODE_MASK))
+            .map_err(|e| io_error_to_linux_errno(&e))?;
+        let meta = fstat_fd(file.as_raw_fd()).map_err(|e| io_error_to_linux_errno(&e))?;
+        let qid = stat_to_qid(&meta);
 
-        if let Some(entry) = self.fids.get_mut(&fid) {
+        if let Some(mut entry) = self.fids.remove(&fid) {
+            self.clear_fid_resources(&mut entry);
             entry.path = child_path;
             entry.file = Some(file);
-            entry.dir_cache = None;
+            self.open_file_count += 1;
+            self.fids.insert(fid, entry);
         }
 
         let mut w = P9Writer::begin(&mut self.resp_buf, P9_RLCREATE, tag);
@@ -867,27 +917,27 @@ impl P9Server {
         let req_mask = r.read_u64()?;
 
         let entry = self.fids.get(&fid).ok_or(LINUX_ENOENT)?;
-        let meta = entry.metadata()?;
-        let qid = metadata_to_qid(&meta);
-        let (uid, gid) = self.map_host_ids(meta.uid(), meta.gid());
+        let meta = entry.metadata(&self.root)?;
+        let qid = stat_to_qid(&meta);
+        let (uid, gid) = self.map_host_ids(meta.uid, meta.gid);
 
         let mut w = P9Writer::begin(&mut self.resp_buf, P9_RGETATTR, tag);
         w.write_u64(req_mask & P9_GETATTR_BASIC);
         w.write_qid(qid);
-        w.write_u32(meta.mode());
+        w.write_u32(meta.mode);
         w.write_u32(uid);
         w.write_u32(gid);
-        w.write_u64(meta.nlink());
-        w.write_u64(meta.rdev());
-        w.write_u64(meta.size());
-        w.write_u64(meta.blksize().max(4096));
-        w.write_u64(meta.blocks());
-        w.write_u64(meta.atime() as u64);
-        w.write_u64(meta.atime_nsec() as u64);
-        w.write_u64(meta.mtime() as u64);
-        w.write_u64(meta.mtime_nsec() as u64);
-        w.write_u64(meta.ctime() as u64);
-        w.write_u64(meta.ctime_nsec() as u64);
+        w.write_u64(meta.nlink);
+        w.write_u64(meta.rdev);
+        w.write_u64(meta.size);
+        w.write_u64(meta.blksize.max(4096));
+        w.write_u64(meta.blocks);
+        w.write_u64(meta.atime as u64);
+        w.write_u64(meta.atime_nsec as u64);
+        w.write_u64(meta.mtime as u64);
+        w.write_u64(meta.mtime_nsec as u64);
+        w.write_u64(meta.ctime as u64);
+        w.write_u64(meta.ctime_nsec as u64);
         w.write_u64(0); // btime_sec
         w.write_u64(0); // btime_nsec
         w.write_u64(0); // gen
@@ -900,20 +950,18 @@ impl P9Server {
         let fid = r.read_u32()?;
         let valid = r.read_u32()?;
         let mode = r.read_u32()?;
-        let uid = r.read_u32()?;
-        let gid = r.read_u32()?;
+        let _uid = r.read_u32()?;
+        let _gid = r.read_u32()?;
         let size = r.read_u64()?;
         let atime_sec = r.read_u64()?;
         let atime_nsec = r.read_u64()?;
         let mtime_sec = r.read_u64()?;
         let mtime_nsec = r.read_u64()?;
-        let (mapped_uid, mapped_gid) = self.unmap_guest_ids(uid, gid);
 
-        let entry = self.fids.get_mut(&fid).ok_or(LINUX_ENOENT)?;
-        let cpath = path_to_cstring(&entry.path)?;
-        let is_symlink = fs::symlink_metadata(&entry.path)
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false);
+        let entry = self.fids.get(&fid).ok_or(LINUX_ENOENT)?;
+        let entry_path = entry.path.clone();
+        let meta = entry.metadata(&self.root)?;
+        let is_symlink = meta.is_symlink();
 
         if (valid & P9_SETATTR_SIZE) != 0 {
             if is_symlink {
@@ -922,16 +970,10 @@ impl P9Server {
             if let Some(f) = &entry.file {
                 f.set_len(size).map_err(|e| io_error_to_linux_errno(&e))?;
             } else {
-                let fd = unsafe {
-                    libc::open(
-                        cpath.as_ptr(),
-                        libc::O_WRONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-                    )
-                };
-                if fd < 0 {
-                    return Err(io_error_to_linux_errno(&io::Error::last_os_error()));
-                }
-                let f = unsafe { File::from_raw_fd(fd) };
+                let f = self
+                    .root
+                    .open_regular_file(&entry_path, libc::O_WRONLY, None)
+                    .map_err(|e| io_error_to_linux_errno(&e))?;
                 f.set_len(size).map_err(|e| io_error_to_linux_errno(&e))?;
             }
         }
@@ -940,41 +982,25 @@ impl P9Server {
             if is_symlink {
                 return Err(LINUX_EOPNOTSUPP);
             }
-            let m = (mode & 0o7777) as libc::mode_t;
-            let rc = if let Some(f) = &entry.file {
-                unsafe { libc::fchmod(f.as_raw_fd(), m) }
+            let mask = if meta.is_dir() {
+                SAFE_DIR_MODE_MASK
             } else {
-                unsafe { libc::chmod(cpath.as_ptr(), m) }
+                SAFE_FILE_MODE_MASK
             };
-            if rc != 0 {
-                return Err(io_error_to_linux_errno(&io::Error::last_os_error()));
+            let m = (mode & mask) as libc::mode_t;
+            if let Some(f) = &entry.file {
+                if unsafe { libc::fchmod(f.as_raw_fd(), m) } != 0 {
+                    return Err(io_error_to_linux_errno(&io::Error::last_os_error()));
+                }
+            } else {
+                self.root
+                    .chmod(&entry_path, mode & mask)
+                    .map_err(|e| io_error_to_linux_errno(&e))?;
             }
         }
 
-        if (valid & (P9_SETATTR_UID | P9_SETATTR_GID)) != 0 {
-            let new_uid = if (valid & P9_SETATTR_UID) != 0 {
-                mapped_uid as libc::uid_t
-            } else {
-                u32::MAX as libc::uid_t
-            };
-            let new_gid = if (valid & P9_SETATTR_GID) != 0 {
-                mapped_gid as libc::gid_t
-            } else {
-                u32::MAX as libc::gid_t
-            };
-            let rc = if let Some(f) = &entry.file {
-                unsafe { libc::fchown(f.as_raw_fd(), new_uid, new_gid) }
-            } else {
-                unsafe { libc::lchown(cpath.as_ptr(), new_uid, new_gid) }
-            };
-            if rc != 0 {
-                let err = io::Error::last_os_error();
-                // Allow EPERM on unprivileged hosts only if caller wasn't explicitly changing ownership
-                if err.raw_os_error() != Some(libc::EPERM) {
-                    return Err(io_error_to_linux_errno(&err));
-                }
-            }
-        }
+        // Security: guest-initiated host UID/GID changes (`P9_SETATTR_UID`/`P9_SETATTR_GID`)
+        // are intentionally ignored so guests cannot alter host file ownership without UID namespaces.
 
         if (valid & (P9_SETATTR_ATIME | P9_SETATTR_MTIME)) != 0 {
             let atime = if (valid & P9_SETATTR_ATIME) == 0 {
@@ -1010,20 +1036,14 @@ impl P9Server {
                 }
             };
             let times = [atime, mtime];
-            let rc = if let Some(f) = &entry.file {
-                unsafe { libc::futimens(f.as_raw_fd(), times.as_ptr()) }
-            } else {
-                unsafe {
-                    libc::utimensat(
-                        libc::AT_FDCWD,
-                        cpath.as_ptr(),
-                        times.as_ptr(),
-                        libc::AT_SYMLINK_NOFOLLOW,
-                    )
+            if let Some(f) = &entry.file {
+                if unsafe { libc::futimens(f.as_raw_fd(), times.as_ptr()) } != 0 {
+                    return Err(io_error_to_linux_errno(&io::Error::last_os_error()));
                 }
-            };
-            if rc != 0 {
-                return Err(io_error_to_linux_errno(&io::Error::last_os_error()));
+            } else {
+                self.root
+                    .utimens(&entry_path, times)
+                    .map_err(|e| io_error_to_linux_errno(&e))?;
             }
         }
 
@@ -1042,52 +1062,70 @@ impl P9Server {
             .min(in_cap.saturating_sub(RREADDIR_HDR_LEN))
             .min((self.msize as usize).saturating_sub(RREADDIR_HDR_LEN));
 
-        let root_dir = self.root_dir.clone();
-        let entry = self.fids.get_mut(&fid).ok_or(LINUX_ENOENT)?;
+        let (entry_path, need_refresh) = {
+            let e = self.fids.get(&fid).ok_or(LINUX_ENOENT)?;
+            (e.path.clone(), offset == 0 || e.dir_cache.is_none())
+        };
 
         // Refresh directory snapshot when offset == 0 or cache is empty
-        if offset == 0 || entry.dir_cache.is_none() {
-            let mut items = Vec::new();
-            let cur_meta =
-                fs::symlink_metadata(&entry.path).map_err(|e| io_error_to_linux_errno(&e))?;
+        if need_refresh {
+            self.invalidate_dir_cache(fid);
+            let cur_meta = self
+                .root
+                .lstat(&entry_path)
+                .map_err(|e| io_error_to_linux_errno(&e))?;
+            if !cur_meta.is_dir() {
+                return Err(LINUX_ENOTDIR);
+            }
+            let budget = MAX_DIR_ENTRIES
+                .min(MAX_TOTAL_DIR_CACHE_ENTRIES.saturating_sub(self.total_dir_cache_entries));
+            if budget < 2 {
+                return Err(LINUX_EMFILE);
+            }
+            let children = self
+                .root
+                .read_dir_entries(&entry_path, budget.saturating_sub(2))
+                .map_err(|e| io_error_to_linux_errno(&e))?;
+
+            let mut items = Vec::with_capacity(children.len() + 2);
             items.push(CachedDirEntry {
-                qid: metadata_to_qid(&cur_meta),
-                dtype: mode_to_dtype(cur_meta.mode()),
+                qid: stat_to_qid(&cur_meta),
+                dtype: mode_to_dtype(cur_meta.mode),
                 name: ".".to_string(),
             });
 
-            let parent_path = if entry.path == root_dir {
-                root_dir.as_path()
+            let root_dir = self.root_dir();
+            let parent_path = if entry_path == root_dir {
+                root_dir
             } else {
-                entry.path.parent().unwrap_or(&root_dir)
+                entry_path.parent().unwrap_or(root_dir)
             };
-            let parent_meta = fs::symlink_metadata(parent_path).unwrap_or(cur_meta);
+            let parent_meta = self.root.lstat(parent_path).unwrap_or(cur_meta);
             items.push(CachedDirEntry {
-                qid: metadata_to_qid(&parent_meta),
-                dtype: mode_to_dtype(parent_meta.mode()),
+                qid: stat_to_qid(&parent_meta),
+                dtype: mode_to_dtype(parent_meta.mode),
                 name: "..".to_string(),
             });
 
-            let rd = fs::read_dir(&entry.path).map_err(|e| io_error_to_linux_errno(&e))?;
-            for dir_res in rd {
-                let Ok(dent) = dir_res else {
-                    continue;
-                };
-                let name = dent.file_name().to_string_lossy().into_owned();
-                let Ok(meta) = fs::symlink_metadata(dent.path()) else {
-                    continue;
-                };
+            for (name, meta) in children {
                 items.push(CachedDirEntry {
-                    qid: metadata_to_qid(&meta),
-                    dtype: mode_to_dtype(meta.mode()),
+                    qid: stat_to_qid(&meta),
+                    dtype: mode_to_dtype(meta.mode),
                     name,
                 });
             }
-            entry.dir_cache = Some(items);
+            self.total_dir_cache_entries += items.len();
+            if let Some(entry) = self.fids.get_mut(&fid) {
+                entry.dir_cache = Some(items);
+            }
         }
 
-        let items = entry.dir_cache.as_deref().unwrap_or(&[]);
-        let start_idx = offset as usize;
+        let items = self
+            .fids
+            .get(&fid)
+            .and_then(|e| e.dir_cache.as_deref())
+            .unwrap_or(&[]);
+        let start_idx = usize::try_from(offset).unwrap_or(items.len());
 
         let mut w = P9Writer::begin(&mut self.resp_buf, P9_RREADDIR, tag);
         w.write_u32(0); // placeholder for byte count
@@ -1113,14 +1151,11 @@ impl P9Server {
     fn op_statfs(&mut self, tag: u16) -> Result<usize, u32> {
         let mut r = P9Reader::new(&self.req_buf);
         let fid = r.read_u32()?;
-        let entry = self.fids.get(&fid).ok_or(LINUX_ENOENT)?;
-        let cpath = path_to_cstring(&entry.path)?;
-
-        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-        let rc = unsafe { libc::statvfs(cpath.as_ptr(), &raw mut st) };
-        if rc != 0 {
-            return Err(io_error_to_linux_errno(&io::Error::last_os_error()));
-        }
+        let _entry = self.fids.get(&fid).ok_or(LINUX_ENOENT)?;
+        let st = self
+            .root
+            .statvfs()
+            .map_err(|e| io_error_to_linux_errno(&e))?;
 
         let bsize = if st.f_frsize != 0 {
             st.f_frsize as u32
@@ -1152,15 +1187,16 @@ impl P9Server {
 
         let dir_path = self.fids.get(&dfid).ok_or(LINUX_ENOENT)?.path.clone();
         let new_path = self.walk_step(&dir_path, &name)?;
-        let cpath = path_to_cstring(&new_path)?;
-        let rc = unsafe { libc::mkdir(cpath.as_ptr(), (mode & 0o7777) as libc::mode_t) };
-        if rc != 0 {
-            return Err(io_error_to_linux_errno(&io::Error::last_os_error()));
-        }
+        self.root
+            .mkdir(&new_path, mode)
+            .map_err(|e| io_error_to_linux_errno(&e))?;
         self.invalidate_dir_cache(dfid);
-        let meta = fs::symlink_metadata(&new_path).map_err(|e| io_error_to_linux_errno(&e))?;
+        let meta = self
+            .root
+            .lstat(&new_path)
+            .map_err(|e| io_error_to_linux_errno(&e))?;
         let mut w = P9Writer::begin(&mut self.resp_buf, P9_RMKDIR, tag);
-        w.write_qid(metadata_to_qid(&meta));
+        w.write_qid(stat_to_qid(&meta));
         Ok(w.finish())
     }
 
@@ -1172,12 +1208,9 @@ impl P9Server {
 
         let dir_path = self.fids.get(&dfid).ok_or(LINUX_ENOENT)?.path.clone();
         let target = self.walk_step(&dir_path, &name)?;
-        let res = if (flags & P9_DOTL_AT_REMOVEDIR) != 0 {
-            fs::remove_dir(&target)
-        } else {
-            fs::remove_file(&target)
-        };
-        res.map_err(|e| io_error_to_linux_errno(&e))?;
+        self.root
+            .unlink(&target, (flags & P9_DOTL_AT_REMOVEDIR) != 0)
+            .map_err(|e| io_error_to_linux_errno(&e))?;
         self.invalidate_dir_cache(dfid);
 
         let w = P9Writer::begin(&mut self.resp_buf, P9_RUNLINKAT, tag);
@@ -1189,17 +1222,18 @@ impl P9Server {
         let fid = r.read_u32()?;
 
         // Per 9P spec, Tremove always clunks the fid even if removal fails
-        let entry = self.fids.remove(&fid).ok_or(LINUX_ENOENT)?;
-        if entry.path == self.root_dir {
+        let mut entry = self.fids.remove(&fid).ok_or(LINUX_ENOENT)?;
+        self.clear_fid_resources(&mut entry);
+        if entry.path == self.root_dir() {
             return Err(LINUX_EINVAL);
         }
-        let meta = fs::symlink_metadata(&entry.path).map_err(|e| io_error_to_linux_errno(&e))?;
-        let res = if meta.is_dir() {
-            fs::remove_dir(&entry.path)
-        } else {
-            fs::remove_file(&entry.path)
-        };
-        res.map_err(|e| io_error_to_linux_errno(&e))?;
+        let meta = self
+            .root
+            .lstat(&entry.path)
+            .map_err(|e| io_error_to_linux_errno(&e))?;
+        self.root
+            .unlink(&entry.path, meta.is_dir())
+            .map_err(|e| io_error_to_linux_errno(&e))?;
 
         let w = P9Writer::begin(&mut self.resp_buf, P9_RREMOVE, tag);
         Ok(w.finish())
@@ -1212,10 +1246,15 @@ impl P9Server {
         let name = validate_child_name(r.read_str()?)?.to_string();
 
         let old_path = self.fids.get(&fid).ok_or(LINUX_ENOENT)?.path.clone();
+        if old_path == self.root_dir() {
+            return Err(LINUX_EINVAL);
+        }
         let new_dir = self.fids.get(&dfid).ok_or(LINUX_ENOENT)?.path.clone();
         let new_path = self.walk_step(&new_dir, &name)?;
 
-        fs::rename(&old_path, &new_path).map_err(|e| io_error_to_linux_errno(&e))?;
+        self.root
+            .rename(&old_path, &new_path, false)
+            .map_err(|e| io_error_to_linux_errno(&e))?;
         if let Some(entry) = self.fids.get_mut(&fid) {
             entry.path = new_path;
         }
@@ -1236,7 +1275,9 @@ impl P9Server {
         let old_path = self.walk_step(&old_dir, &oldname)?;
         let new_path = self.walk_step(&new_dir, &newname)?;
 
-        fs::rename(&old_path, &new_path).map_err(|e| io_error_to_linux_errno(&e))?;
+        self.root
+            .rename(&old_path, &new_path, false)
+            .map_err(|e| io_error_to_linux_errno(&e))?;
         self.invalidate_dir_cache(olddirfid);
         self.invalidate_dir_cache(newdirfid);
 
@@ -1253,21 +1294,29 @@ impl P9Server {
 
         let dir_path = self.fids.get(&fid).ok_or(LINUX_ENOENT)?.path.clone();
         let link_path = self.walk_step(&dir_path, &name)?;
-        symlink(&symtgt, &link_path).map_err(|e| io_error_to_linux_errno(&e))?;
+        self.root
+            .symlink(&symtgt, &link_path)
+            .map_err(|e| io_error_to_linux_errno(&e))?;
         self.invalidate_dir_cache(fid);
 
-        let meta = fs::symlink_metadata(&link_path).map_err(|e| io_error_to_linux_errno(&e))?;
+        let meta = self
+            .root
+            .lstat(&link_path)
+            .map_err(|e| io_error_to_linux_errno(&e))?;
         let mut w = P9Writer::begin(&mut self.resp_buf, P9_RSYMLINK, tag);
-        w.write_qid(metadata_to_qid(&meta));
+        w.write_qid(stat_to_qid(&meta));
         Ok(w.finish())
     }
 
     fn op_readlink(&mut self, tag: u16) -> Result<usize, u32> {
         let mut r = P9Reader::new(&self.req_buf);
         let fid = r.read_u32()?;
-        let entry = self.fids.get(&fid).ok_or(LINUX_ENOENT)?;
-        let target = fs::read_link(&entry.path).map_err(|e| io_error_to_linux_errno(&e))?;
-        let target_str = target.to_string_lossy();
+        let entry_path = self.fids.get(&fid).ok_or(LINUX_ENOENT)?.path.clone();
+        let target = self
+            .root
+            .readlink(&entry_path)
+            .map_err(|e| io_error_to_linux_errno(&e))?;
+        let target_str = String::from_utf8_lossy(&target);
 
         let mut w = P9Writer::begin(&mut self.resp_buf, P9_RREADLINK, tag);
         w.write_str(&target_str);
@@ -1283,10 +1332,12 @@ impl P9Server {
         let target_path = self.fids.get(&fid).ok_or(LINUX_ENOENT)?.path.clone();
         let dir_path = self.fids.get(&dfid).ok_or(LINUX_ENOENT)?.path.clone();
         let new_path = self.walk_step(&dir_path, &name)?;
-        if new_path.exists() {
+        if self.root.lstat(&new_path).is_ok() {
             return Err(LINUX_EEXIST);
         }
-        fs::hard_link(&target_path, &new_path).map_err(|e| io_error_to_linux_errno(&e))?;
+        self.root
+            .hard_link(&target_path, &new_path)
+            .map_err(|e| io_error_to_linux_errno(&e))?;
         self.invalidate_dir_cache(dfid);
 
         let w = P9Writer::begin(&mut self.resp_buf, P9_RLINK, tag);
@@ -1320,7 +1371,9 @@ impl P9Server {
     fn op_clunk(&mut self, tag: u16) -> Result<usize, u32> {
         let mut r = P9Reader::new(&self.req_buf);
         let fid = r.read_u32()?;
-        self.fids.remove(&fid);
+        if let Some(mut entry) = self.fids.remove(&fid) {
+            self.clear_fid_resources(&mut entry);
+        }
         let w = P9Writer::begin(&mut self.resp_buf, P9_RCLUNK, tag);
         Ok(w.finish())
     }
@@ -1382,6 +1435,7 @@ impl P9Server {
         }
     }
 
+    #[cfg(test)]
     fn unmap_guest_ids(&self, guest_uid: u32, guest_gid: u32) -> (u32, u32) {
         if let Some((gu, gg)) = self.remap_root_id {
             (
@@ -1466,7 +1520,7 @@ impl<B: HypervisorBackend> Virtio9pDevice<B> {
         }
     }
 
-    /// Remap host `uid=0, gid=0` (e.g. Haiku/Renku single-user account) to `(uid, gid)`
+    /// Remap host `uid=0, gid=0` (e.g. RenkuOS single-user account) to `(uid, gid)`
     /// inside the Linux guest so a non-root Linux user can read and write `/mnt/boot`.
     pub fn set_remap_root_id(&mut self, uid: u32, gid: u32) {
         if let Ok(mut srv) = self.server.lock() {
@@ -1500,21 +1554,13 @@ impl<B: HypervisorBackend> VirtioDeviceActions for Virtio9pDevice<B> {
 
 impl<B: HypervisorBackend> Borrow<VirtioConfig<Queue>> for Virtio9pDevice<B> {
     fn borrow(&self) -> &VirtioConfig<Queue> {
-        unsafe {
-            let guard = self.state.lock().expect("Poisoned lock");
-            let ptr = &raw const guard.config;
-            &*ptr
-        }
+        unreachable!("VirtioPciDevice uses VirtioConfigAccess")
     }
 }
 
 impl<B: HypervisorBackend> BorrowMut<VirtioConfig<Queue>> for Virtio9pDevice<B> {
     fn borrow_mut(&mut self) -> &mut VirtioConfig<Queue> {
-        unsafe {
-            let mut guard = self.state.lock().expect("Poisoned lock");
-            let ptr = &raw mut guard.config;
-            &mut *ptr
-        }
+        unreachable!("VirtioPciDevice uses VirtioConfigAccess")
     }
 }
 
@@ -1546,7 +1592,12 @@ impl<B: HypervisorBackend> VirtioMmioDevice for Virtio9pDevice<B> {
         if let Some(queue) = state.config.queues.get_mut(queue_idx)
             && let Ok(mut server) = self.server.lock()
         {
-            while let Some(mut chain) = queue.pop_descriptor_chain(&mem) {
+            let mut budget = usize::from(P9_QUEUE_SIZE);
+            while budget > 0 {
+                let Some(mut chain) = queue.pop_descriptor_chain(&mem) else {
+                    break;
+                };
+                budget -= 1;
                 let head_index = chain.head_index();
                 let used_len = server.handle_chain(&mem, &mut chain);
                 let _ = queue.add_used(&mem, head_index, used_len);
@@ -1581,6 +1632,8 @@ mod tests {
         P9_DOTL_RDWR, P9_DOTL_TRUNC, P9_RLERROR, P9_VERSION_2000L,
     };
     use crate::system::backend::MockBackend;
+    use std::fs;
+    use std::os::unix::fs::symlink;
     use tempfile::TempDir;
 
     fn exec_control(srv: &mut P9Server, msg_type: u8, tag: u16, payload: &[u8]) -> (u8, Vec<u8>) {
@@ -1644,7 +1697,7 @@ mod tests {
         }
         let (rtype, _) = exec_control(&mut srv, P9_TWALK, 3, &p);
         assert_eq!(rtype, P9_RWALK);
-        assert_eq!(srv.fids.get(&2).unwrap().path, srv.root_dir);
+        assert_eq!(srv.fids.get(&2).unwrap().path, srv.root_dir());
 
         // 4. Tmkdir "sub" under root fid=1
         p.clear();
@@ -1679,7 +1732,7 @@ mod tests {
 
         // 6. Zero-copy Twrite + Tread via GuestMemoryMmap
         let mem = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
-        let payload_bytes = b"Haiku host drive zero-copy 9P2000.L test!";
+        let payload_bytes = b"RenkuOS host drive zero-copy 9P2000.L test!";
         let mut twrite_hdr = [0u8; P9_HDR_SIZE + 16];
         let twrite_size = (twrite_hdr.len() + payload_bytes.len()) as u32;
         twrite_hdr[0..4].copy_from_slice(&twrite_size.to_le_bytes());
@@ -2005,6 +2058,66 @@ mod tests {
         assert_eq!(rtype, P9_RLERROR);
         assert_eq!(P9Reader::new(&body).read_u32().unwrap(), LINUX_ELOOP);
         assert_eq!(fs::read(&secret).unwrap(), b"top-secret");
+
+        // Walking to "escape_dir" symlink fid=4: Tlcreate, Treaddir, Tmkdir on symlink fid MUST fail
+        p.clear();
+        p.extend_from_slice(&1u32.to_le_bytes());
+        p.extend_from_slice(&4u32.to_le_bytes());
+        p.extend_from_slice(&1u16.to_le_bytes());
+        p.extend_from_slice(&10u16.to_le_bytes());
+        p.extend_from_slice(b"escape_dir");
+        assert_eq!(exec_control(&mut srv, P9_TWALK, 7, &p).0, P9_RWALK);
+
+        p.clear();
+        p.extend_from_slice(&4u32.to_le_bytes());
+        p.extend_from_slice(&8u16.to_le_bytes());
+        p.extend_from_slice(b"pwn2.txt");
+        p.extend_from_slice(&(P9_DOTL_RDWR | P9_DOTL_TRUNC).to_le_bytes());
+        p.extend_from_slice(&0o644u32.to_le_bytes());
+        p.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(exec_control(&mut srv, P9_TLCREATE, 8, &p).0, P9_RLERROR);
+        assert!(!outside.path().join("pwn2.txt").exists());
+
+        p.clear();
+        p.extend_from_slice(&4u32.to_le_bytes());
+        p.extend_from_slice(&0u64.to_le_bytes());
+        p.extend_from_slice(&4096u32.to_le_bytes());
+        assert_eq!(exec_control(&mut srv, P9_TREADDIR, 9, &p).0, P9_RLERROR);
+
+        // Stale ancestor swap: walk to a/target, replace a with symlink -> outside, Tlopen MUST fail
+        fs::create_dir_all(shared.path().join("a")).unwrap();
+        fs::write(shared.path().join("a/secret.txt"), b"inside").unwrap();
+        p.clear();
+        p.extend_from_slice(&1u32.to_le_bytes());
+        p.extend_from_slice(&5u32.to_le_bytes());
+        p.extend_from_slice(&2u16.to_le_bytes());
+        for comp in ["a", "secret.txt"] {
+            p.extend_from_slice(&(comp.len() as u16).to_le_bytes());
+            p.extend_from_slice(comp.as_bytes());
+        }
+        assert_eq!(exec_control(&mut srv, P9_TWALK, 10, &p).0, P9_RWALK);
+        fs::remove_dir_all(shared.path().join("a")).unwrap();
+        symlink(outside.path(), shared.path().join("a")).unwrap();
+        p.clear();
+        p.extend_from_slice(&5u32.to_le_bytes());
+        p.extend_from_slice(&P9_DOTL_RDONLY.to_le_bytes());
+        assert_eq!(exec_control(&mut srv, P9_TLOPEN, 11, &p).0, P9_RLERROR);
+
+        // FIFO open MUST fail non-blockingly instead of hanging VMM
+        let fifo_path = shared.path().join("pipe_test");
+        let cfifo = std::ffi::CString::new(fifo_path.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(cfifo.as_ptr(), 0o644) }, 0);
+        p.clear();
+        p.extend_from_slice(&1u32.to_le_bytes());
+        p.extend_from_slice(&6u32.to_le_bytes());
+        p.extend_from_slice(&1u16.to_le_bytes());
+        p.extend_from_slice(&9u16.to_le_bytes());
+        p.extend_from_slice(b"pipe_test");
+        assert_eq!(exec_control(&mut srv, P9_TWALK, 12, &p).0, P9_RWALK);
+        p.clear();
+        p.extend_from_slice(&6u32.to_le_bytes());
+        p.extend_from_slice(&P9_DOTL_RDONLY.to_le_bytes());
+        assert_eq!(exec_control(&mut srv, P9_TLOPEN, 13, &p).0, P9_RLERROR);
     }
 
     #[test]

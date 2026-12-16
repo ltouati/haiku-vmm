@@ -62,9 +62,7 @@ fn test_console_host_output_trace() {
     console.set_memory(mem.clone());
 
     // 4. Simulate Guest Writing to TX Queue (Queue 1)
-
-    use std::borrow::BorrowMut;
-    let config: &mut virtio_device::VirtioConfig<virtio_queue::Queue> = console.borrow_mut();
+    use super::virtio_pci::VirtioConfigAccess;
 
     let queue_idx = 1; // TX Queue
     let q_size = 256;
@@ -72,7 +70,7 @@ fn test_console_host_output_trace() {
     let avail_ring_addr = GuestAddress(0x22000);
     let used_ring_addr = GuestAddress(0x24000);
 
-    {
+    console.with_config(|config| {
         let queue = &mut config.queues[queue_idx];
         queue.set_size(q_size);
 
@@ -89,7 +87,7 @@ fn test_console_host_output_trace() {
         queue.set_used_ring_address(Some(used_lo), Some(used_hi));
 
         queue.set_ready(true);
-    }
+    });
 
     // 5. Populate Guest Memory with Descriptor Chain
     let data_addr = GuestAddress(0x100000);

@@ -1,7 +1,7 @@
 //! 9P2000.L wire protocol constants, framing, reader/writer helpers, and OS translation.
 //!
 //! All numeric `errno`, `O_*` open-flag, and `P9_GETATTR`/`P9_SETATTR` masks on the
-//! 9P2000.L wire follow Linux x86_64 ABI values regardless of the host OS (e.g. Haiku).
+//! 9P2000.L wire follow Linux x86_64 ABI values regardless of the host OS (e.g. RenkuOS).
 
 use std::io;
 
@@ -198,7 +198,7 @@ pub fn p9_flags_to_host_open(flags: u32) -> libc::c_int {
     out
 }
 
-/// Convert a host `std::io::Error` (Linux or Haiku errno) to a Linux x86_64 errno code.
+/// Convert a host `std::io::Error` (Linux or RenkuOS errno) to a Linux x86_64 errno code.
 #[must_use]
 pub fn io_error_to_linux_errno(err: &io::Error) -> u32 {
     if let Some(code) = err.raw_os_error() {

@@ -36,7 +36,7 @@ impl RawMode {
             raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG);
             // Disable generic processing
             raw.c_iflag &= !(libc::IXON | libc::ICRNL);
-            // Return immediately on each single byte (on Haiku VMIN aliases VEOF=4)
+            // Return immediately on each single byte (on RenkuOS VMIN aliases VEOF=4)
             raw.c_cc[libc::VMIN] = 1;
             raw.c_cc[libc::VTIME] = 0;
 
@@ -103,8 +103,9 @@ pub fn run_tui(rx: &Receiver<UiEvent>, input_tx: &Sender<Vec<u8>>) -> anyhow::Re
         let mut stdin = io::stdin();
         let mut buf = [0u8; 1];
         loop {
-            if stdin.read(&mut buf).is_err() {
-                break;
+            match stdin.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
             }
             let b = buf[0];
             if b == 0x1b {
@@ -330,12 +331,13 @@ pub fn run_tui(rx: &Receiver<UiEvent>, input_tx: &Sender<Vec<u8>>) -> anyhow::Re
                 String::new()
             };
 
-            // Log Display
-            let log_disp = if log_line.len() > log_width {
-                format!("{}\x1b[0m", &log_line[..log_width])
-            } else {
-                format!("{log_line:<log_width$}\x1b[0m")
-            };
+            // Log Display (character-safe truncation + control-character sanitization)
+            let sanitized: String = log_line
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(log_width)
+                .collect();
+            let log_disp = format!("{sanitized:<log_width$}\x1b[0m");
 
             // Stat Part
             let mut stat_line = String::new();

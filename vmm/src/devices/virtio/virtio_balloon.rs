@@ -6,7 +6,6 @@
 use std::borrow::{Borrow, BorrowMut};
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -173,28 +172,12 @@ impl<B: HypervisorBackend> VirtioBalloonDevice<B> {
         if self.ctl_worker.is_some() {
             anyhow::bail!("VirtIO-Balloon control socket is already active");
         }
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        if path.exists() {
-            if UnixStream::connect(&path).is_ok() {
-                anyhow::bail!(
-                    "VirtIO-Balloon control socket '{}' is already in use by another process",
-                    path.display()
-                );
-            }
-            let _ = std::fs::remove_file(&path);
-        }
-
-        let listener = UnixListener::bind(&path).map_err(|e| {
+        let listener = crate::devices::virtio::bind_private_unix_listener(&path).map_err(|e| {
             anyhow::anyhow!(
                 "Failed to bind --balloon-ctl '{}': {e}",
                 path.display()
             )
         })?;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
         listener.set_nonblocking(true)?;
 
         let wake_pipe = WakePipe::new()?;
@@ -233,8 +216,22 @@ impl<B: HypervisorBackend> VirtioBalloonDevice<B> {
         Ok(())
     }
 
+    fn host_page_size() -> usize {
+        static HOST_PAGE_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *HOST_PAGE_SIZE.get_or_init(|| {
+            let sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            if sz > 0 {
+                sz as usize
+            } else {
+                BALLOON_PAGE_SIZE as usize
+            }
+        })
+    }
+
     fn reclaim_guest_range(mem: &GuestMemoryMmap, gpa: u64, len: u64) -> bool {
-        if len == 0 || !gpa.is_multiple_of(BALLOON_PAGE_SIZE) || !len.is_multiple_of(BALLOON_PAGE_SIZE) {
+        let host_ps = Self::host_page_size();
+        let align = host_ps.max(BALLOON_PAGE_SIZE as usize) as u64;
+        if len == 0 || !gpa.is_multiple_of(align) || !len.is_multiple_of(align) {
             return false;
         }
         let Ok(len_usize) = usize::try_from(len) else {
@@ -248,18 +245,24 @@ impl<B: HypervisorBackend> VirtioBalloonDevice<B> {
         }
         let guard = slice.ptr_guard();
         let ptr = guard.as_ptr();
-        if !(ptr as usize).is_multiple_of(BALLOON_PAGE_SIZE as usize) {
+        if !(ptr as usize).is_multiple_of(host_ps) {
             return false;
         }
 
         // SAFETY: `get_slice` verified that `[ptr, ptr + len_usize)` lies strictly within a
-        // single anonymous GuestMemoryMmap region and both `ptr` and `len_usize` are 4 KiB-aligned.
+        // single anonymous GuestMemoryMmap region and both `ptr` and `len_usize` are host-page-aligned.
         #[cfg(target_os = "linux")]
         let rc = unsafe { libc::madvise(ptr.cast_mut().cast(), len_usize, libc::MADV_DONTNEED) };
 
-        #[cfg(not(target_os = "linux"))]
-        let rc =
-            unsafe { libc::posix_madvise(ptr.cast_mut().cast(), len_usize, libc::MADV_DONTNEED) };
+        #[cfg(target_os = "haiku")]
+        let rc = unsafe {
+            // Haiku `<sys/mman.h>` defines `POSIX_MADV_DONTNEED == MADV_DONTNEED (5)`.
+            libc::posix_madvise(ptr.cast_mut().cast(), len_usize, libc::MADV_DONTNEED)
+        };
+        #[cfg(all(not(target_os = "linux"), not(target_os = "haiku")))]
+        let rc = unsafe {
+            libc::posix_madvise(ptr.cast_mut().cast(), len_usize, libc::POSIX_MADV_DONTNEED)
+        };
 
         rc == 0
     }
@@ -268,13 +271,18 @@ impl<B: HypervisorBackend> VirtioBalloonDevice<B> {
         &self,
         mem: &GuestMemoryMmap,
         chain: virtio_queue::DescriptorChain<&GuestMemoryMmap>,
+        pfn_budget: &mut usize,
     ) {
         let mut pfn_buf = Vec::new();
         for desc in chain {
+            if *pfn_budget == 0 {
+                break;
+            }
             if desc.is_write_only() {
                 continue;
             }
-            let len = (desc.len() as usize).min(MAX_PFN_DESC_BYTES);
+            let max_bytes = (*pfn_budget).saturating_mul(4).min(MAX_PFN_DESC_BYTES);
+            let len = (desc.len() as usize).min(max_bytes);
             let aligned_len = len & !3;
             if aligned_len == 0 {
                 continue;
@@ -285,6 +293,10 @@ impl<B: HypervisorBackend> VirtioBalloonDevice<B> {
             }
             let (chunks, _) = pfn_buf.as_chunks::<4>();
             for chunk in chunks {
+                if *pfn_budget == 0 {
+                    break;
+                }
+                *pfn_budget -= 1;
                 let pfn = u32::from_le_bytes(*chunk);
                 if let Some(gpa) = u64::from(pfn).checked_mul(BALLOON_PAGE_SIZE)
                     && Self::reclaim_guest_range(mem, gpa, BALLOON_PAGE_SIZE)
@@ -299,8 +311,13 @@ impl<B: HypervisorBackend> VirtioBalloonDevice<B> {
         &self,
         mem: &GuestMemoryMmap,
         chain: virtio_queue::DescriptorChain<&GuestMemoryMmap>,
+        desc_budget: &mut usize,
     ) {
         for desc in chain {
+            if *desc_budget == 0 {
+                break;
+            }
+            *desc_budget -= 1;
             let gpa = desc.addr().0;
             let len = u64::from(desc.len());
             if Self::reclaim_guest_range(mem, gpa, len) {
@@ -358,6 +375,19 @@ impl<B: HypervisorBackend> VirtioConfigAccess for VirtioBalloonDevice<B> {
     fn device_config_generation(&self) -> u8 {
         self.config_generation.load(Ordering::SeqCst)
     }
+
+    fn write_device_config(&self, offset: usize, data: &[u8]) {
+        // Per VirtIO 1.0 §5.5.4, only `actual` (bytes 4..8) is guest-writable; `num_pages` (0..4) is RO.
+        let mut guard = self.state.lock().expect("Poisoned balloon lock");
+        for (i, &b) in data.iter().enumerate() {
+            let pos = offset.saturating_add(i);
+            if (4..8).contains(&pos)
+                && let Some(slot) = guard.config.config_space.get_mut(pos)
+            {
+                *slot = b;
+            }
+        }
+    }
 }
 
 impl<B: HypervisorBackend> VirtioMmioDevice for VirtioBalloonDevice<B> {
@@ -374,14 +404,32 @@ impl<B: HypervisorBackend> VirtioMmioDevice for VirtioBalloonDevice<B> {
 
         let mut needs_interrupt = false;
         if let Some(queue) = state.config.queues.get_mut(queue_idx) {
-            while let Some(chain) = queue.pop_descriptor_chain(&mem) {
+            const MAX_PFNS_PER_NOTIFY: usize = 65_536;
+            const MAX_REPORT_DESCS_PER_NOTIFY: usize = 4_096;
+            let mut chain_budget = usize::from(queue.size()).max(1);
+            let mut pfn_budget = MAX_PFNS_PER_NOTIFY;
+            let mut report_budget = MAX_REPORT_DESCS_PER_NOTIFY;
+            while chain_budget > 0 {
+                // Never pop and silently acknowledge inflate/reporting chains after budget
+                // exhaustion (leave them on the avail ring rather than leaking host RAM).
+                if (queue_idx == BALLOON_INFLATE_Q && pfn_budget == 0)
+                    || (queue_idx == BALLOON_REPORTING_Q && report_budget == 0)
+                {
+                    break;
+                }
+                let Some(chain) = queue.pop_descriptor_chain(&mem) else {
+                    break;
+                };
+                chain_budget -= 1;
                 let head_index = chain.head_index();
                 match queue_idx {
-                    BALLOON_INFLATE_Q => self.process_inflate_chain(&mem, chain),
+                    BALLOON_INFLATE_Q => self.process_inflate_chain(&mem, chain, &mut pfn_budget),
                     BALLOON_DEFLATE_Q => {
                         // Host OS demand-zeroes previously reclaimed anonymous pages on fault.
                     }
-                    BALLOON_REPORTING_Q => self.process_reporting_chain(&mem, chain),
+                    BALLOON_REPORTING_Q => {
+                        self.process_reporting_chain(&mem, chain, &mut report_budget);
+                    }
                     _ => {}
                 }
                 let _ = queue.add_used(&mem, head_index, 0);
@@ -533,13 +581,17 @@ fn handle_ctl_client<B: HypervisorBackend>(
     reported_bytes: &AtomicU64,
 ) {
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(CTL_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(CTL_IO_TIMEOUT));
+    let deadline = std::time::Instant::now() + CTL_IO_TIMEOUT;
 
     let mut buf = Vec::with_capacity(64);
     let mut byte = [0u8; 1];
     let mut saw_newline = false;
     while buf.len() <= MAX_CTL_CMD_BYTES {
+        let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            return;
+        };
+        let _ = stream.set_read_timeout(Some(rem));
         match stream.read(&mut byte) {
             Ok(0) => break,
             Ok(_) => {

@@ -104,21 +104,13 @@ impl<B: HypervisorBackend> VirtioDeviceActions for RngDevice<B> {
 
 impl<B: HypervisorBackend> Borrow<VirtioConfig<Queue>> for RngDevice<B> {
     fn borrow(&self) -> &VirtioConfig<Queue> {
-        unsafe {
-            let guard = self.state.lock().expect("Poisoned lock");
-            let ptr = &raw const guard.config;
-            &*ptr
-        }
+        unreachable!("VirtioPciDevice uses VirtioConfigAccess")
     }
 }
 
 impl<B: HypervisorBackend> BorrowMut<VirtioConfig<Queue>> for RngDevice<B> {
     fn borrow_mut(&mut self) -> &mut VirtioConfig<Queue> {
-        unsafe {
-            let mut guard = self.state.lock().expect("Poisoned lock");
-            let ptr = &raw mut guard.config;
-            &mut *ptr
-        }
+        unreachable!("VirtioPciDevice uses VirtioConfigAccess")
     }
 }
 
@@ -141,17 +133,24 @@ impl<B: HypervisorBackend> VirtioMmioDevice for RngDevice<B> {
         let mut needs_interrupt = false;
 
         if let Some(queue) = state.config.queues.first_mut() {
-            while let Some(chain) = queue.pop_descriptor_chain(&mem) {
+            const MAX_RNG_BYTES_PER_CHAIN: usize = 64 * 1024;
+            let mut budget = usize::from(queue.size()).max(1);
+            while budget > 0 {
+                let Some(chain) = queue.pop_descriptor_chain(&mem) else {
+                    break;
+                };
+                budget -= 1;
                 let head_index = chain.head_index();
-                let mut total_written = 0u32;
+                let mut total_written = 0usize;
 
-                for desc in chain {
+                'descs: for desc in chain {
                     if (desc.flags() & virtio_bindings::virtio_ring::VRING_DESC_F_WRITE as u16) == 0
                     {
                         continue;
                     }
 
-                    let len = desc.len() as usize;
+                    let len = (desc.len() as usize)
+                        .min(MAX_RNG_BYTES_PER_CHAIN.saturating_sub(total_written));
                     let addr = desc.addr();
                     let mut offset = 0usize;
 
@@ -161,20 +160,23 @@ impl<B: HypervisorBackend> VirtioMmioDevice for RngDevice<B> {
 
                         let Some(write_addr) = addr.checked_add(offset as u64) else {
                             log::error!("RNG: Address overflow");
-                            break;
+                            break 'descs;
                         };
 
                         if mem.write_slice(&buf[..chunk_len], write_addr).is_err() {
                             log::error!("RNG: Failed to write to guest memory");
-                            break;
+                            break 'descs;
                         }
 
                         offset += chunk_len;
-                        total_written += chunk_len as u32;
+                        total_written += chunk_len;
+                    }
+                    if total_written >= MAX_RNG_BYTES_PER_CHAIN {
+                        break;
                     }
                 }
 
-                let _ = queue.add_used(&mem, head_index, total_written);
+                let _ = queue.add_used(&mem, head_index, total_written as u32);
                 if let Some(inj) = self.injector.as_ref() {
                     let _ = inj.kick();
                 }

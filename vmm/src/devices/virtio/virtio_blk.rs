@@ -55,11 +55,17 @@ struct SharedState<B: HypervisorBackend> {
 }
 
 /// Backing storage for `BlockDevice`: raw host file, thin-provisioned QCOW2 image, or read-only memory.
+#[allow(clippy::large_enum_variant)]
 enum BlockBacking {
-    File { file: File, dirty: bool },
+    File { file: File, size: u64, dirty: bool },
     Qcow2(qcow2::Qcow2Image),
     MemoryReadOnly(Vec<u8>),
 }
+
+const MAX_REQUEST_SEGMENTS: usize = 64;
+const MAX_DISCARD_SEG: usize = 16;
+const MAX_DISCARD_SECTORS: u32 = 2_097_152;
+const MAX_BATCH_WRITE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Default)]
 struct WorkerSignal {
@@ -108,6 +114,7 @@ impl<B: HypervisorBackend> BlockDevice<B> {
         Self::from_backing(
             BlockBacking::File {
                 file: disk_file,
+                size: disk_size,
                 dirty: false,
             },
             disk_size,
@@ -235,10 +242,11 @@ impl<B: HypervisorBackend> BlockDevice<B> {
     fn parse_request_from_chain(
         request: &Request,
         chain: &mut virtio_queue::DescriptorChain<&GuestMemoryMmap>,
+        batch_write_bytes: &mut usize,
     ) -> ParsedRequest {
         let mut data_segments = Vec::new();
         let mut read_error = false;
-        const MAX_DISCARD_BYTES: u32 = 16 * 1024;
+        const MAX_DISCARD_BYTES: u32 = (MAX_DISCARD_SEG as u32) * 16;
         // Cap per-request payload at 16 MiB so a malformed/malicious guest descriptor cannot OOM the host.
         const MAX_IO_REQUEST_BYTES: u32 = 16 * 1024 * 1024;
 
@@ -246,6 +254,11 @@ impl<B: HypervisorBackend> BlockDevice<B> {
             RequestType::In => {
                 let mut total_bytes = 0u32;
                 for (addr, len) in request.data() {
+                    if data_segments.len() >= MAX_REQUEST_SEGMENTS {
+                        log::warn!("VirtIO Block: rejecting read request exceeding {MAX_REQUEST_SEGMENTS} segments");
+                        read_error = true;
+                        break;
+                    }
                     total_bytes = total_bytes.saturating_add(*len);
                     if total_bytes > MAX_IO_REQUEST_BYTES {
                         log::warn!("VirtIO Block: rejecting oversized read request ({total_bytes} B)");
@@ -266,6 +279,11 @@ impl<B: HypervisorBackend> BlockDevice<B> {
                     MAX_IO_REQUEST_BYTES
                 };
                 for (addr, len) in request.data() {
+                    if data_segments.len() >= MAX_REQUEST_SEGMENTS {
+                        log::warn!("VirtIO Block: rejecting write/discard exceeding {MAX_REQUEST_SEGMENTS} segments");
+                        read_error = true;
+                        break;
+                    }
                     total_bytes = total_bytes.saturating_add(*len);
                     if total_bytes > max_bytes {
                         log::warn!("VirtIO Block: rejecting oversized write/discard request ({total_bytes} B)");
@@ -278,10 +296,15 @@ impl<B: HypervisorBackend> BlockDevice<B> {
                         read_error = true;
                         break;
                     }
+                    *batch_write_bytes = batch_write_bytes.saturating_add(buf.len());
                     data_segments.push(DataSegment::Write { data: buf });
                 }
             }
             _ => {}
+        }
+
+        if read_error {
+            data_segments.clear();
         }
 
         ParsedRequest {
@@ -340,8 +363,21 @@ impl<B: HypervisorBackend> BlockDevice<B> {
                         log::debug!("VirtIO Block: Reading {} bytes to GPA {:#x}", len, addr.0);
                         match backing {
                             BlockBacking::File {
-                                file: disk_file, ..
+                                file: disk_file,
+                                size: disk_size,
+                                ..
                             } => {
+                                let Some(seg_end) = seg_off.checked_add(u64::from(*len)) else {
+                                    status = VIRTIO_BLK_S_IOERR;
+                                    break;
+                                };
+                                if seg_end > *disk_size {
+                                    log::warn!(
+                                        "VirtIO Block: read out of bounds ({seg_off}..{seg_end} > {disk_size})"
+                                    );
+                                    status = VIRTIO_BLK_S_IOERR;
+                                    break;
+                                }
                                 let need = *len as usize;
                                 if scratch.len() < need {
                                     scratch.resize(need, 0);
@@ -411,6 +447,7 @@ impl<B: HypervisorBackend> BlockDevice<B> {
                 }
                 BlockBacking::File {
                     file: disk_file,
+                    size: disk_size,
                     dirty,
                 } => {
                     let Some(offset) = request.sector.checked_mul(1u64 << SECTOR_SHIFT) else {
@@ -425,6 +462,17 @@ impl<B: HypervisorBackend> BlockDevice<B> {
                                 status = VIRTIO_BLK_S_IOERR;
                                 break;
                             };
+                            let Some(seg_end) = seg_off.checked_add(data.len() as u64) else {
+                                status = VIRTIO_BLK_S_IOERR;
+                                break;
+                            };
+                            if seg_end > *disk_size {
+                                log::warn!(
+                                    "VirtIO Block: rejected write past disk capacity ({seg_off}..{seg_end} > {disk_size})"
+                                );
+                                status = VIRTIO_BLK_S_IOERR;
+                                break;
+                            }
                             if let Err(e) = disk_file.write_all_at(data, seg_off) {
                                 log::error!("Write failed at offset {seg_off}: {e}");
                                 status = VIRTIO_BLK_S_IOERR;
@@ -464,6 +512,7 @@ impl<B: HypervisorBackend> BlockDevice<B> {
                 BlockBacking::File {
                     file: disk_file,
                     dirty,
+                    ..
                 } => {
                     if *dirty {
                         if let Err(e) = disk_file.sync_data() {
@@ -506,12 +555,7 @@ impl<B: HypervisorBackend> BlockDevice<B> {
 
     fn process_discard(backing: &mut BlockBacking, segments: &[DataSegment]) -> u32 {
         let disk_len = match backing {
-            BlockBacking::File {
-                file: disk_file, ..
-            } => match disk_file.metadata() {
-                Ok(m) => m.len(),
-                Err(_) => return VIRTIO_BLK_S_IOERR,
-            },
+            BlockBacking::File { size, .. } => *size,
             BlockBacking::Qcow2(img) => img.virtual_size(),
             BlockBacking::MemoryReadOnly(_) => {
                 log::warn!("VirtIO Block: rejected DISCARD on read-only device");
@@ -526,7 +570,10 @@ impl<B: HypervisorBackend> BlockDevice<B> {
             }
         }
 
-        if payload.is_empty() || !payload.len().is_multiple_of(16) {
+        if payload.is_empty()
+            || !payload.len().is_multiple_of(16)
+            || (payload.len() / 16) > MAX_DISCARD_SEG
+        {
             return VIRTIO_BLK_S_IOERR;
         }
 
@@ -542,6 +589,9 @@ impl<B: HypervisorBackend> BlockDevice<B> {
 
             if flags != 0 {
                 return VIRTIO_BLK_S_UNSUPP;
+            }
+            if num_sectors > MAX_DISCARD_SECTORS {
+                return VIRTIO_BLK_S_IOERR;
             }
             let Some(byte_offset) = sector.checked_mul(1u64 << SECTOR_SHIFT) else {
                 return VIRTIO_BLK_S_IOERR;
@@ -564,6 +614,7 @@ impl<B: HypervisorBackend> BlockDevice<B> {
             BlockBacking::File {
                 file: disk_file,
                 dirty,
+                ..
             } => {
                 for (byte_offset, byte_len) in ranges {
                     if let Err(e) = Self::punch_hole(disk_file, byte_offset, byte_len) {
@@ -623,7 +674,7 @@ impl<B: HypervisorBackend> BlockDevice<B> {
 
     #[cfg(not(target_os = "linux"))]
     fn punch_hole(_file: &File, _offset: u64, _len: u64) -> std::io::Result<()> {
-        // Haiku BFS does not expose FALLOC_FL_PUNCH_HOLE; acknowledge DISCARD cleanly.
+        // RenkuOS BFS does not expose FALLOC_FL_PUNCH_HOLE; acknowledge DISCARD cleanly.
         Ok(())
     }
     /// Drain up to 64 available requests on `queue_idx`, execute host I/O WITHOUT holding `state`
@@ -650,14 +701,19 @@ impl<B: HypervisorBackend> BlockDevice<B> {
                 return false;
             };
             if let Some(queue) = state.config.queues.get_mut(queue_idx) {
-                while batch.len() < 64 {
+                let mut batch_write_bytes = 0usize;
+                while batch.len() < 64 && batch_write_bytes < MAX_BATCH_WRITE_BYTES {
                     let Some(mut chain) = queue.pop_descriptor_chain(&mem) else {
                         break;
                     };
                     let head_index = chain.head_index();
                     match Request::parse(&mut chain) {
                         Ok(req) => {
-                            let parsed = Self::parse_request_from_chain(&req, &mut chain);
+                            let parsed = Self::parse_request_from_chain(
+                                &req,
+                                &mut chain,
+                                &mut batch_write_bytes,
+                            );
                             batch.push(BatchItem::Valid(head_index, parsed));
                         }
                         Err(e) => {
@@ -666,7 +722,7 @@ impl<B: HypervisorBackend> BlockDevice<B> {
                         }
                     }
                 }
-                if batch.len() == 64 {
+                if batch.len() == 64 || batch_write_bytes >= MAX_BATCH_WRITE_BYTES {
                     hit_cap = true;
                 }
             }
@@ -830,21 +886,13 @@ impl<B: HypervisorBackend + 'static> VirtioDeviceActions for BlockDevice<B> {
 }
 impl<B: HypervisorBackend> Borrow<VirtioConfig<Queue>> for BlockDevice<B> {
     fn borrow(&self) -> &VirtioConfig<Queue> {
-        unsafe {
-            let guard = self.state.lock().expect("Poisoned lock");
-            let ptr = &raw const guard.config;
-            &*ptr
-        }
+        unreachable!("VirtioPciModernDevice uses VirtioConfigAccess")
     }
 }
 
 impl<B: HypervisorBackend> BorrowMut<VirtioConfig<Queue>> for BlockDevice<B> {
     fn borrow_mut(&mut self) -> &mut VirtioConfig<Queue> {
-        unsafe {
-            let mut guard = self.state.lock().expect("Poisoned lock");
-            let ptr = &raw mut guard.config;
-            &mut *ptr
-        }
+        unreachable!("VirtioPciModernDevice uses VirtioConfigAccess")
     }
 }
 

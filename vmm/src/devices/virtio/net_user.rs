@@ -1,21 +1,20 @@
 // SPDX-License-Identifier: MIT
 //! Pure-Rust SLIRP-style user-mode NAT backend powered by `smoltcp`.
 //!
-//! Provides zero-configuration networking on both Haiku and Linux hosts:
+//! Provides zero-configuration networking on both RenkuOS and Linux hosts:
 //! - Virtual subnet `10.0.2.0/24` (gateway `10.0.2.2`, DNS `10.0.2.3`, guest `10.0.2.15`)
 //! - Built-in DHCPv4 server (DISCOVER -> OFFER, REQUEST -> ACK)
 //! - ARP & ICMP Echo Reply for gateway (`10.0.2.2`) and DNS (`10.0.2.3`) via `smoltcp`
 //! - Outbound TCP NAT proxy (`any_ip = true`) with non-blocking POSIX `connect(2)`
-//! - Outbound UDP NAT + DNS forwarder (reads Haiku/Linux `resolv.conf`, fallback `1.1.1.1`)
+//! - Outbound UDP NAT + DNS forwarder (reads RenkuOS/Linux `resolv.conf`, fallback `1.1.1.1`)
 //! - Guest-to-host loopback alias (`10.0.2.2:<port>` -> host `127.0.0.1:<port>`)
 //! - Host-to-guest TCP port forwarding (`--net user,hostfwd=tcp:HOST_PORT:GUEST_PORT`)
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant as StdInstant, SystemTime};
 
@@ -30,7 +29,7 @@ use smoltcp::wire::{
 };
 
 use crate::devices::virtio::net_backend::{
-    HostFwdRule, MAX_ETH_FRAME_LEN, NetBackend, UserNetConfig, set_nonblocking,
+    HostFwdRule, MAX_ETH_FRAME_LEN, NetBackend, UserNetConfig, set_cloexec, set_nonblocking,
 };
 
 /// Virtual gateway MAC address (`52:54:00:12:35:02`, QEMU SLIRP convention).
@@ -213,8 +212,18 @@ struct UdpKey {
 struct UdpFlow {
     socket: UdpSocket,
     guest_ip: Ipv4Addr,
+    target_addr: SocketAddrV4,
     last_active: StdInstant,
 }
+
+struct PendingNetCtl {
+    stream: UnixStream,
+    buf: Vec<u8>,
+    accepted: StdInstant,
+}
+
+const MAX_PENDING_NET_CTL: usize = 8;
+const NET_CTL_TIMEOUT: Duration = Duration::from_millis(200);
 
 struct HostFwdListener {
     listener: TcpListener,
@@ -315,6 +324,7 @@ pub struct UserNetBackend {
     udp_flows: HashMap<UdpKey, UdpFlow>,
     fwd_listeners: Vec<HostFwdListener>,
     net_ctl: Option<(UnixListener, PathBuf)>,
+    pending_net_ctl: Vec<PendingNetCtl>,
     next_ephemeral_port: u16,
     pollfds: Vec<libc::pollfd>,
     scratch: Vec<u8>,
@@ -379,18 +389,9 @@ impl UserNetBackend {
         }
 
         let net_ctl = if let Some(ctl_path) = cfg.net_ctl_socket.as_ref() {
-            if let Some(parent) = ctl_path.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                std::fs::create_dir_all(parent)?;
-            }
-            if ctl_path.exists() {
-                let _ = std::fs::remove_file(ctl_path);
-            }
-            let listener = UnixListener::bind(ctl_path).map_err(|e| {
-                anyhow::anyhow!("Failed to bind --net-ctl '{}': {e}", ctl_path.display())
-            })?;
-            let _ = std::fs::set_permissions(ctl_path, std::fs::Permissions::from_mode(0o600));
+            let listener = crate::devices::virtio::bind_private_unix_listener(ctl_path).map_err(
+                |e| anyhow::anyhow!("Failed to bind --net-ctl '{}': {e}", ctl_path.display()),
+            )?;
             listener.set_nonblocking(true)?;
             log::info!("VirtIO-Net control socket listening on {}", ctl_path.display());
             Some((listener, ctl_path.clone()))
@@ -418,6 +419,7 @@ impl UserNetBackend {
             udp_flows: HashMap::new(),
             fwd_listeners,
             net_ctl,
+            pending_net_ctl: Vec::new(),
             next_ephemeral_port: 40_000,
             pollfds: Vec::with_capacity(64),
             scratch: vec![0u8; 64 * 1024],
@@ -478,24 +480,65 @@ impl UserNetBackend {
     }
 
     fn poll_net_ctl(&mut self) {
-        let mut cmds: Vec<String> = Vec::new();
+        let now = StdInstant::now();
         if let Some((listener, _)) = self.net_ctl.as_ref() {
-            loop {
+            while self.pending_net_ctl.len() < MAX_PENDING_NET_CTL {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
-                        let mut buf = Vec::new();
-                        let _ = stream
-                            .take(MAX_NET_CTL_CMD_BYTES as u64)
-                            .read_to_end(&mut buf);
-                        if let Ok(text) = String::from_utf8(buf) {
-                            cmds.push(text);
+                        if stream.set_nonblocking(true).is_ok() {
+                            self.pending_net_ctl.push(PendingNetCtl {
+                                stream,
+                                buf: Vec::with_capacity(64),
+                                accepted: now,
+                            });
                         }
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(_) => break,
                 }
+            }
+        }
+
+        let mut cmds: Vec<String> = Vec::new();
+        let mut idx = 0;
+        while idx < self.pending_net_ctl.len() {
+            let mut done = false;
+            {
+                let client = &mut self.pending_net_ctl[idx];
+                let mut tmp = [0u8; 512];
+                loop {
+                    let rem = MAX_NET_CTL_CMD_BYTES.saturating_sub(client.buf.len());
+                    if rem == 0 {
+                        done = true;
+                        break;
+                    }
+                    let chunk = rem.min(tmp.len());
+                    match client.stream.read(&mut tmp[..chunk]) {
+                        Ok(0) => {
+                            done = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            client.buf.extend_from_slice(&tmp[..n]);
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(_) => {
+                            done = true;
+                            break;
+                        }
+                    }
+                }
+                if !done && now.duration_since(client.accepted) >= NET_CTL_TIMEOUT {
+                    done = true;
+                }
+            }
+            if done {
+                let client = self.pending_net_ctl.swap_remove(idx);
+                if let Ok(text) = String::from_utf8(client.buf) {
+                    cmds.push(text);
+                }
+            } else {
+                idx += 1;
             }
         }
 
@@ -510,6 +553,11 @@ impl UserNetBackend {
                 };
                 match op {
                     "ADD" => {
+                        // Reject privileged ports (< 1024) on dynamic guest-triggered forwards.
+                        if port < 1024 {
+                            log::warn!("VirtIO-Net --net-ctl rejected privileged port ADD {port}");
+                            continue;
+                        }
                         if let Err(e) = self.add_dynamic_hostfwd(HostFwdRule {
                             host_ip: Ipv4Addr::LOCALHOST,
                             host_port: port,
@@ -533,9 +581,47 @@ impl UserNetBackend {
     }
 
     fn alloc_ephemeral_port(&mut self) -> u16 {
-        let p = self.next_ephemeral_port;
-        self.next_ephemeral_port = if p >= 60_000 { 40_000 } else { p + 1 };
-        p
+        for _ in 0..20_000 {
+            let p = self.next_ephemeral_port;
+            self.next_ephemeral_port = if p >= 60_000 { 40_000 } else { p + 1 };
+            let in_use = self
+                .tcp_conns
+                .iter()
+                .any(|c| c.tuple.remote_ip == self.cfg.gateway_ip && c.tuple.remote_port == p);
+            if !in_use {
+                return p;
+            }
+        }
+        self.next_ephemeral_port
+    }
+
+    fn resolve_outbound_target(&mut self, dst_ip: Ipv4Addr, dst_port: u16) -> Option<Ipv4Addr> {
+        if dst_ip == self.cfg.guest_ip
+            || dst_ip.is_broadcast()
+            || dst_ip.is_multicast()
+            || dst_ip.is_unspecified()
+            || dst_ip.is_loopback()
+            || dst_ip.is_link_local()
+        {
+            return None;
+        }
+        if dst_ip == self.cfg.dns_ip {
+            if dst_port != DNS_PORT {
+                return None;
+            }
+            self.dns_state.maybe_refresh(StdInstant::now());
+            return Some(self.dns_state.current());
+        }
+        if dst_ip == self.cfg.gateway_ip {
+            if !self.cfg.allow_host_loopback {
+                return None;
+            }
+            return Some(Ipv4Addr::LOCALHOST);
+        }
+        if self.cfg.restrict && dst_ip.is_private() {
+            return None;
+        }
+        Some(dst_ip)
     }
 
     fn handle_dhcp(&mut self, eth_src: EthernetAddress, udp_payload: &[u8]) -> bool {
@@ -626,24 +712,10 @@ impl UserNetBackend {
     ) {
         self.guest_mac = eth_src;
 
-        // Ignore broadcast, multicast, unspecified (0.0.0.0), or direct loopback (127.0.0.0/8):
-        // guest access to host loopback must explicitly go through `gateway_ip` (10.0.2.2).
-        if dst_ip.is_broadcast()
-            || dst_ip.is_multicast()
-            || dst_ip.is_unspecified()
-            || dst_ip.is_loopback()
-        {
+        let Some(target_ip) = self.resolve_outbound_target(dst_ip, dst_port) else {
             return;
-        }
-
-        let target_ip = if dst_ip == self.cfg.dns_ip && dst_port == DNS_PORT {
-            self.dns_state.maybe_refresh(StdInstant::now());
-            self.dns_state.current()
-        } else if dst_ip == self.cfg.gateway_ip {
-            Ipv4Addr::LOCALHOST
-        } else {
-            dst_ip
         };
+        let target_addr = SocketAddrV4::new(target_ip, dst_port);
 
         let key = UdpKey {
             guest_port: src_port,
@@ -674,6 +746,7 @@ impl UserNetBackend {
                 UdpFlow {
                     socket: sock,
                     guest_ip: src_ip,
+                    target_addr,
                     last_active: now,
                 },
             );
@@ -681,10 +754,9 @@ impl UserNetBackend {
 
         if let Some(flow) = self.udp_flows.get_mut(&key) {
             flow.guest_ip = src_ip;
+            flow.target_addr = target_addr;
             flow.last_active = now;
-            let _ = flow
-                .socket
-                .send_to(payload, SocketAddrV4::new(target_ip, dst_port));
+            let _ = flow.socket.send_to(payload, target_addr);
         }
     }
 
@@ -697,14 +769,9 @@ impl UserNetBackend {
         dst_port: u16,
     ) {
         self.guest_mac = eth_src;
-        if dst_ip == self.cfg.guest_ip
-            || dst_ip.is_broadcast()
-            || dst_ip.is_multicast()
-            || dst_ip.is_unspecified()
-            || dst_ip.is_loopback()
-        {
+        let Some(host_target_ip) = self.resolve_outbound_target(dst_ip, dst_port) else {
             return;
-        }
+        };
 
         let tuple = TcpTuple {
             guest_ip: src_ip,
@@ -721,15 +788,6 @@ impl UserNetBackend {
             log::warn!("VirtIO-Net: MAX_TCP_CONNS ({MAX_TCP_CONNS}) reached; dropping SYN");
             return;
         }
-
-        let host_target_ip = if dst_ip == self.cfg.dns_ip && dst_port == DNS_PORT {
-            self.dns_state.maybe_refresh(StdInstant::now());
-            self.dns_state.current()
-        } else if dst_ip == self.cfg.gateway_ip {
-            Ipv4Addr::LOCALHOST
-        } else {
-            dst_ip
-        };
 
         let host_state = match connect_tcp_nonblocking(host_target_ip, dst_port) {
             Ok(state) => state,
@@ -764,8 +822,9 @@ impl UserNetBackend {
 
     fn poll_hostfwd_listeners(&mut self) {
         let mut accepted = Vec::new();
-        for fwd in &self.fwd_listeners {
-            loop {
+        let avail = MAX_TCP_CONNS.saturating_sub(self.tcp_conns.len());
+        'outer: for fwd in &self.fwd_listeners {
+            while accepted.len() < avail {
                 match fwd.listener.accept() {
                     Ok((stream, _peer)) => {
                         if stream.set_nonblocking(true).is_ok() {
@@ -776,6 +835,9 @@ impl UserNetBackend {
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(_) => break,
                 }
+            }
+            if accepted.len() >= avail {
+                break 'outer;
             }
         }
 
@@ -826,10 +888,14 @@ impl UserNetBackend {
         let guest_mac = self.guest_mac;
         let mut out_frames = Vec::new();
 
-        for (key, flow) in &mut self.udp_flows {
-            loop {
+        'flows: for (key, flow) in &mut self.udp_flows {
+            while out_frames.len() < MAX_PHY_QUEUE {
                 match flow.socket.recv_from(&mut self.scratch[..1472]) {
-                    Ok((n, _from)) => {
+                    Ok((n, from)) => {
+                        // Drop spoofed replies not originating from the expected remote endpoint.
+                        if from != SocketAddr::V4(flow.target_addr) {
+                            continue;
+                        }
                         flow.last_active = now;
                         if let Some(frame) = build_udp_ipv4_eth_frame(
                             gw_mac,
@@ -846,6 +912,9 @@ impl UserNetBackend {
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(_) => break,
                 }
+            }
+            if out_frames.len() >= MAX_PHY_QUEUE {
+                break 'flows;
             }
         }
 
@@ -1041,6 +1110,8 @@ impl NetBackend for UserNetBackend {
         if let Ok(eth) = EthernetFrame::new_checked(frame)
             && eth.ethertype() == EthernetProtocol::Ipv4
             && let Ok(ip) = Ipv4Packet::new_checked(eth.payload())
+            && ip.frag_offset() == 0
+            && !ip.more_frags()
         {
             let src_ip = from_smol_v4(ip.src_addr());
             let dst_ip = from_smol_v4(ip.dst_addr());
@@ -1137,6 +1208,13 @@ impl NetBackend for UserNetBackend {
         if let Some((ctl_listener, _)) = self.net_ctl.as_ref() {
             self.pollfds.push(libc::pollfd {
                 fd: ctl_listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        for client in &self.pending_net_ctl {
+            self.pollfds.push(libc::pollfd {
+                fd: client.stream.as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             });
@@ -1282,7 +1360,7 @@ fn build_udp_ipv4_eth_frame(
     Some(frame)
 }
 
-/// Initiate a non-blocking IPv4 TCP connection (works identically on Haiku and Linux).
+/// Initiate a non-blocking IPv4 TCP connection (works identically on RenkuOS and Linux).
 fn connect_tcp_nonblocking(ip: Ipv4Addr, port: u16) -> io::Result<HostTcpState> {
     let raw_fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
     if raw_fd < 0 {
@@ -1290,6 +1368,7 @@ fn connect_tcp_nonblocking(ip: Ipv4Addr, port: u16) -> io::Result<HostTcpState> 
     }
     // Wrap immediately in OwnedFd so no error path can ever leak the descriptor.
     let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    set_cloexec(owned.as_raw_fd())?;
     set_nonblocking(owned.as_raw_fd())?;
 
     let one: libc::c_int = 1;

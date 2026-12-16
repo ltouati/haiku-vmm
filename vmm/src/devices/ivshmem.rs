@@ -2,7 +2,7 @@
 //! Plain Inter-VM Shared Memory (`ivshmem-plain`) PCI Device (Vendor `0x1AF4`, Device `0x1110`,
 //! Slot 11, 32 MiB prefetchable BAR2 at GPA `0xE400_0000`).
 //!
-//! Backed by an NVMM-mapped host memory region (`nvmm_hva_map` + `nvmm_gpa_map`). On Haiku/RenkuOS,
+//! Backed by an NVMM-mapped host memory region (`nvmm_hva_map` + `nvmm_gpa_map`). On RenkuOS,
 //! `nvmm_hva_map` creates a cloneable userland `VMArea` (`area_for(hva_ptr)`) backed by the exact
 //! `VMAnonymousCache` mapped into guest EPT/NPT tables, allowing `rsl-gui` to `clone_area()` the
 //! shared framebuffer with zero VM-exits on pixel writes.
@@ -83,15 +83,16 @@ impl IvshmemHostBacking {
     }
 
     /// Map this backing region into the VM's hypervisor address space at `gpa` (`NVMM_PROT_READ |
-    /// NVMM_PROT_WRITE`). On Haiku, queries `area_for()` after `nvmm_hva_map` so peer processes
+    /// NVMM_PROT_WRITE`). On RenkuOS, queries `area_for()` after `nvmm_hva_map` so peer processes
     /// (`rsl-gui`) can `clone_area()` the exact shared `VMCache`.
     pub fn map_into_machine<B: HypervisorBackend>(
         &mut self,
         machine: &mut Machine<B>,
         gpa: u64,
     ) -> Result<Option<i32>> {
+        // SAFETY: `self.ptr` is page-aligned anonymous mmap of `self.size` bytes owned by `Machine`.
         // prot = 3 (PROT_READ | PROT_WRITE; never executable for a framebuffer!)
-        machine.map_raw_memory(self.ptr as usize, gpa, self.size, 3)?;
+        unsafe { machine.map_raw_memory(self.ptr as usize, gpa, self.size, 3)? };
 
         #[cfg(target_os = "haiku")]
         {

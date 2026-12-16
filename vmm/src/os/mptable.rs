@@ -116,7 +116,7 @@ pub fn write_mp_table(mem: &GuestMemoryMmap, base_addr: u64, cpus: u8) -> anyhow
         length: 0, // Fill later
         spec_rev: 4,
         checksum: 0,
-        oem_id: *b"HAIKU   ",
+        oem_id: *b"RENKU   ",
         product_id: *b"VMM         ",
         oem_table_ptr: 0,
         oem_table_size: 0,

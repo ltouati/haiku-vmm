@@ -303,6 +303,11 @@ impl MsixConfig {
     }
 }
 
+/// Return `true` if `addr` lies in the architectural x86 LAPIC MSI range (`0xFEE0_0000..=0xFEEF_FFFF`).
+fn is_valid_x86_msi_addr(addr: u64) -> bool {
+    (addr & 0xFFFF_FFFF_FFF0_0000) == 0xFEE0_0000
+}
+
 fn prepare_vector_locked(inner: &mut MsixInner, vec_idx: u16) -> Option<(u64, u32)> {
     if vec_idx == VIRTIO_MSI_NO_VECTOR {
         return None;
@@ -315,7 +320,11 @@ fn prepare_vector_locked(inner: &mut MsixInner, vec_idx: u16) -> Option<(u64, u3
         return None;
     }
     inner.pba &= !(1u64 << idx);
-    Some((entry.address(), entry.data))
+    let addr = entry.address();
+    if !is_valid_x86_msi_addr(addr) {
+        return None;
+    }
+    Some((addr, entry.data))
 }
 
 fn collect_unmasked_pending(inner: &mut MsixInner, out: &mut Vec<(u64, u32)>) {
@@ -323,7 +332,10 @@ fn collect_unmasked_pending(inner: &mut MsixInner, out: &mut Vec<(u64, u32)>) {
         let bit = 1u64 << idx;
         if (inner.pba & bit) != 0 && !inner.entries[idx].is_masked() {
             inner.pba &= !bit;
-            out.push((inner.entries[idx].address(), inner.entries[idx].data));
+            let addr = inner.entries[idx].address();
+            if is_valid_x86_msi_addr(addr) {
+                out.push((addr, inner.entries[idx].data));
+            }
         }
     }
 }

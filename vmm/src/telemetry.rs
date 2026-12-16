@@ -560,12 +560,21 @@ impl VmmTelemetry {
     }
 
     pub fn write_json(&self, path: &Path) -> std::io::Result<()> {
+        use std::io::Write as _;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent)?;
         }
-        fs::write(path, self.to_json())
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut f = opts.open(path)?;
+        f.write_all(self.to_json().as_bytes())
     }
 }
 

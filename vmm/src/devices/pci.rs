@@ -112,12 +112,17 @@ impl PciDevice for HostBridge {
     }
 
     fn write_config(&mut self, offset: u32, val: u32, len: usize, _io_mgr: &RwLock<IoManager>) {
+        if len == 0 || len > 4 {
+            return;
+        }
         let offset = offset as usize;
         for i in 0..len {
-            if offset + i < 256 {
-                // Determine if writable. For now, basic impl.
-                // PAM0 (0x59) might be writable.
-                self.config[offset + i] = (val >> (i * 8)) as u8;
+            let pos = offset + i;
+            let byte = (val >> (i * 8)) as u8;
+            match pos {
+                0x04..=0x05 | 0x0C..=0x0D | 0x59..=0x5F => self.config[pos] = byte,
+                0x06..=0x07 => self.config[pos] &= !byte, // RW1C status bits
+                _ => {}
             }
         }
     }
@@ -183,10 +188,17 @@ impl PciDevice for IsaBridge {
     }
 
     fn write_config(&mut self, offset: u32, val: u32, len: usize, _io_mgr: &RwLock<IoManager>) {
+        if len == 0 || len > 4 {
+            return;
+        }
         let offset = offset as usize;
         for i in 0..len {
-            if offset + i < 256 {
-                self.config[offset + i] = (val >> (i * 8)) as u8;
+            let pos = offset + i;
+            let byte = (val >> (i * 8)) as u8;
+            match pos {
+                0x04..=0x05 | 0x60..=0x63 => self.config[pos] = byte,
+                0x06..=0x07 => self.config[pos] &= !byte, // RW1C status bits
+                _ => {}
             }
         }
     }

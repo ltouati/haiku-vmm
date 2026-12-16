@@ -8,7 +8,6 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -227,22 +226,7 @@ impl<B: HypervisorBackend> VirtioVsockDevice<B> {
             "VirtIO-Vsock guest CID must be >= 3 (got {guest_cid})"
         );
 
-        if uds_path.exists() {
-            if UnixStream::connect(&uds_path).is_ok() {
-                anyhow::bail!(
-                    "VirtIO-Vsock socket '{}' is already served by another process",
-                    uds_path.display()
-                );
-            }
-            let _ = fs::remove_file(&uds_path);
-        }
-        if let Some(parent) = uds_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
-        let listener = UnixListener::bind(&uds_path)?;
-        let _ = fs::set_permissions(&uds_path, fs::Permissions::from_mode(0o600));
+        let listener = crate::devices::virtio::bind_private_unix_listener(&uds_path)?;
         listener.set_nonblocking(true)?;
 
         let queues = vec![
@@ -349,7 +333,12 @@ impl<B: HypervisorBackend> VirtioVsockDevice<B> {
             };
             let head_index = chain.head_index();
             tx_scratch.clear();
+            let mut desc_visits = 0usize;
             for desc in chain {
+                desc_visits += 1;
+                if desc_visits > 256 {
+                    break;
+                }
                 if (desc.flags() & VRING_DESC_F_WRITE as u16) != 0 {
                     continue;
                 }
@@ -402,7 +391,12 @@ impl<B: HypervisorBackend> VirtioVsockDevice<B> {
             let total_needed = VSOCK_HDR_LEN + pkt.payload.len();
             let mut offset = 0usize;
 
+            let mut desc_visits = 0usize;
             for desc in chain {
+                desc_visits += 1;
+                if desc_visits > 256 {
+                    break;
+                }
                 if (desc.flags() & VRING_DESC_F_WRITE as u16) == 0 {
                     continue;
                 }
@@ -491,6 +485,74 @@ impl<B: HypervisorBackend> VirtioVsockDevice<B> {
         }
     }
 
+    fn connect_unix_nonblocking(target: &Path) -> io::Result<UnixStream> {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::FromRawFd;
+
+        let path_bytes = target.as_os_str().as_bytes();
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        if path_bytes.is_empty() || path_bytes.len() >= addr.sun_path.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "vsock target path too long",
+            ));
+        }
+        addr.sun_family = libc::AF_UNIX as _;
+        for (dst, &b) in addr.sun_path.iter_mut().zip(path_bytes.iter()) {
+            *dst = b as libc::c_char;
+        }
+        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let stream = unsafe { UnixStream::from_raw_fd(fd) };
+        let _ = crate::devices::virtio::net_backend::set_cloexec(stream.as_raw_fd());
+        stream.set_nonblocking(true)?;
+        let rc = unsafe {
+            libc::connect(
+                stream.as_raw_fd(),
+                (&raw const addr).cast::<libc::sockaddr>(),
+                std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EINPROGRESS) {
+                return Err(err);
+            }
+            let mut pfd = libc::pollfd {
+                fd: stream.as_raw_fd(),
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            let prc = unsafe { libc::poll(&raw mut pfd, 1, 50) };
+            if prc <= 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "vsock target connect timed out",
+                ));
+            }
+            let mut so_err: libc::c_int = 0;
+            let mut so_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            let grc = unsafe {
+                libc::getsockopt(
+                    stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_ERROR,
+                    (&raw mut so_err).cast::<libc::c_void>(),
+                    &raw mut so_len,
+                )
+            };
+            if grc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if so_err != 0 {
+                return Err(io::Error::from_raw_os_error(so_err));
+            }
+        }
+        Ok(stream)
+    }
+
     fn handle_guest_tx_packet(
         guest_cid: u64,
         uds_path: &Path,
@@ -498,6 +560,15 @@ impl<B: HypervisorBackend> VirtioVsockDevice<B> {
         out_rx: &mut Vec<VsockPacket>,
         pkt: VsockPacket,
     ) {
+        let src_cid = { pkt.hdr.src_cid };
+        let dst_cid = { pkt.hdr.dst_cid };
+        let pkt_type = { pkt.hdr.r#type };
+        if src_cid != guest_cid
+            || dst_cid != VMADDR_CID_HOST
+            || pkt_type != VIRTIO_VSOCK_TYPE_STREAM
+        {
+            return;
+        }
         let src_port = { pkt.hdr.src_port };
         let dst_port = { pkt.hdr.dst_port };
         let op = { pkt.hdr.op };
@@ -510,8 +581,7 @@ impl<B: HypervisorBackend> VirtioVsockDevice<B> {
             VIRTIO_VSOCK_OP_REQUEST => {
                 if conns.len() < MAX_VSOCK_CONNS && !conns.contains_key(&key) {
                     let target = PathBuf::from(format!("{}_{}", uds_path.display(), dst_port));
-                    if let Ok(stream) = UnixStream::connect(&target) {
-                        let _ = stream.set_nonblocking(true);
+                    if let Ok(stream) = Self::connect_unix_nonblocking(&target) {
                         let sock_buf: libc::c_int = HOST_BUF_ALLOC as libc::c_int;
                         unsafe {
                             let _ = libc::setsockopt(
@@ -1002,9 +1072,12 @@ impl<B: HypervisorBackend> VirtioVsockDevice<B> {
                     0,
                     fwd_cnt,
                 ));
-            } else if !conn.host_eof_sent && conn.peer_free_credit() == 0 {
-                // Host disconnected while guest recv window is full: emit SHUTDOWN once and
-                // stop polling this fd for read/HUP to prevent a 100% CPU POLLHUP spin.
+            } else if (revents & libc::POLLIN) == 0
+                && conn.peer_free_credit() == 0
+                && !conn.host_eof_sent
+            {
+                // Host disconnected while guest recv window is zero (so pump_connections cannot
+                // read EOF) and no readable data is pending: emit SHUTDOWN once and stop polling.
                 conn.host_eof_sent = true;
                 out_rx.push(Self::make_ctrl_pkt(
                     guest_cid,
@@ -1038,42 +1111,60 @@ impl<B: HypervisorBackend> VirtioVsockDevice<B> {
         while !stop.load(Ordering::Acquire) {
             wake_pipe.drain();
 
-            // 1. Drain pending guest TX packets and pull any backpressured descriptors from TX vq.
-            {
+            // 1. Drain pending guest TX packets within RX pending headroom so we never need to
+            //    drop produced RX packets or desync flow-control accounting.
+            const MAX_PENDING_RX_TOTAL: usize = 1024;
+            let pending_rx_len = {
                 let mut guard = state.lock().expect("Poisoned vsock lock");
-                while let Some(pkt) = guard.tx_pending.pop_front() {
-                    local_tx.push(pkt);
-                }
-                if let Some(mem) = guard.guest_mem.clone()
-                    && Self::drain_tx_locked(&mut guard, &mem)
-                {
-                    Self::raise_irq_locked(&mut guard, VSOCK_VQ_TX);
-                    while let Some(pkt) = guard.tx_pending.pop_front() {
+                let mut headroom = MAX_PENDING_RX_TOTAL
+                    .saturating_sub(guard.rx_pending.len())
+                    .saturating_sub(out_rx.len());
+                if headroom > 0 {
+                    while headroom > 0
+                        && let Some(pkt) = guard.tx_pending.pop_front()
+                    {
                         local_tx.push(pkt);
+                        headroom -= 1;
+                    }
+                    if headroom > 0
+                        && let Some(mem) = guard.guest_mem.clone()
+                        && Self::drain_tx_locked(&mut guard, &mem)
+                    {
+                        Self::raise_irq_locked(&mut guard, VSOCK_VQ_TX);
+                        while headroom > 0
+                            && let Some(pkt) = guard.tx_pending.pop_front()
+                        {
+                            local_tx.push(pkt);
+                            headroom -= 1;
+                        }
                     }
                 }
-            }
+                guard.rx_pending.len()
+            };
 
             // 2. Process guest TX packets.
             for pkt in local_tx.drain(..) {
                 Self::handle_guest_tx_packet(guest_cid, &uds_path, &mut conns, &mut out_rx, pkt);
             }
 
-            // 3. Accept and advance Firecracker "CONNECT <port>\n" handshakes.
-            Self::accept_and_advance_handshakes(
-                guest_cid,
-                &listener,
-                &mut pending,
-                &mut conns,
-                &mut next_host_port,
-                &mut out_rx,
-            );
+            // 3. Accept and advance Firecracker "CONNECT <port>\n" handshakes when RX has room.
+            if pending_rx_len.saturating_add(out_rx.len()) < MAX_PENDING_RX_TOTAL {
+                Self::accept_and_advance_handshakes(
+                    guest_cid,
+                    &listener,
+                    &mut pending,
+                    &mut conns,
+                    &mut next_host_port,
+                    &mut out_rx,
+                );
+            }
 
             // 4. Flush guest->host writes and read host->guest streams within RX data budget.
-            let rx_data_budget = {
-                let guard = state.lock().expect("Poisoned vsock lock");
-                MAX_PENDING_RX_DATA_PKTS.saturating_sub(guard.rx_pending.len())
-            };
+            let rx_headroom =
+                MAX_PENDING_RX_TOTAL.saturating_sub(pending_rx_len.saturating_add(out_rx.len()));
+            let rx_data_budget = MAX_PENDING_RX_DATA_PKTS
+                .saturating_sub(pending_rx_len)
+                .min(rx_headroom);
             Self::pump_connections(
                 guest_cid,
                 &mut conns,
@@ -1082,7 +1173,7 @@ impl<B: HypervisorBackend> VirtioVsockDevice<B> {
                 &mut out_rx,
             );
 
-            // 5. Commit all outgoing RX packets (never drop already-accounted packets) and deliver.
+            // 5. Commit all produced RX packets (bounded upstream) and deliver to guest RX queue.
             let (has_undelivered_rx, more_tx) = {
                 let mut guard = state.lock().expect("Poisoned vsock lock");
                 for pkt in out_rx.drain(..) {
@@ -1090,7 +1181,9 @@ impl<B: HypervisorBackend> VirtioVsockDevice<B> {
                 }
                 if let Some(mem) = guard.guest_mem.clone() {
                     let rx_irq = Self::deliver_rx_locked(&mut guard, &mem);
-                    let tx_irq = if guard.tx_pending.len() < MAX_PENDING_TX_PKTS {
+                    let tx_irq = if guard.tx_pending.len() < MAX_PENDING_TX_PKTS
+                        && guard.rx_pending.len() < MAX_PENDING_RX_TOTAL
+                    {
                         Self::drain_tx_locked(&mut guard, &mem)
                     } else {
                         false
@@ -1102,7 +1195,10 @@ impl<B: HypervisorBackend> VirtioVsockDevice<B> {
                         Self::raise_irq_locked(&mut guard, VSOCK_VQ_TX);
                     }
                 }
-                (!guard.rx_pending.is_empty(), !guard.tx_pending.is_empty())
+                (
+                    !guard.rx_pending.is_empty(),
+                    !guard.tx_pending.is_empty() && guard.rx_pending.len() < MAX_PENDING_RX_TOTAL,
+                )
             };
             if more_tx {
                 continue;
@@ -1145,9 +1241,10 @@ impl<B: HypervisorBackend> VirtioVsockDevice<B> {
                 {
                     ev |= libc::POLLIN;
                 }
-                // Only poll active sockets that still care about read/write/hangup (skip already
-                // half-closed sockets with empty to_host so POLLHUP never spins).
-                let watch_hup = conn.state == ConnState::Connecting || !conn.host_eof_sent;
+                // Only watch POLLHUP on connecting sockets or established sockets with 0 peer credit
+                // when RX is not backpressured (so POLLHUP never spins or preempts unread data).
+                let watch_hup = conn.state == ConnState::Connecting
+                    || (!has_undelivered_rx && !conn.host_eof_sent && conn.peer_free_credit() == 0);
                 if ev != 0 || watch_hup {
                     pfds.push(libc::pollfd {
                         fd: conn.stream.as_raw_fd(),

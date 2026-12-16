@@ -19,6 +19,7 @@ const LEGACY_BAR_SIZE: u32 = 0x100; // 256 Bytes
 pub struct VirtioPciDevice<T> {
     device: T,
     bar0: u32,
+    num_queues: usize,
     selected_queue: u16,
     status: u16, // PCI Status Command
     command: u16,
@@ -26,16 +27,18 @@ pub struct VirtioPciDevice<T> {
     irq_ack: Box<dyn Fn() + Send + Sync>,
 }
 
-impl<T> VirtioPciDevice<T> {
+impl<T: VirtioConfigAccess> VirtioPciDevice<T> {
     pub fn new(
         device: T,
         interrupt_line: u8,
         bar0: u32,
         irq_ack: Box<dyn Fn() + Send + Sync>,
     ) -> Self {
+        let num_queues = device.with_config(|c| c.queues.len());
         Self {
             device,
             bar0,
+            num_queues,
             selected_queue: 0,
             status: 0,
             command: 0,
@@ -59,6 +62,10 @@ pub trait VirtioConfigAccess {
     fn device_config_generation(&self) -> u8 {
         0
     }
+
+    /// Handle guest writes to device-specific configuration space.
+    /// Read-only by default; devices with guest-writable fields (e.g. Balloon `actual`) override this.
+    fn write_device_config(&self, _offset: usize, _data: &[u8]) {}
 }
 
 // Implement PciDevice for Config Space Access
@@ -183,6 +190,9 @@ where
             }
         });
 
+        if data.is_empty() {
+            return;
+        }
         // Simple log for first byte or val if possible
         let log_val = if data.len() == 1 {
             u32::from(data[0])
@@ -203,6 +213,9 @@ where
     }
 
     fn pio_write(&mut self, _base: PioAddress, offset: u16, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
         let offset_u64 = u64::from(offset);
         let val = if data.len() == 4 {
             u32::from_le_bytes(data.try_into().unwrap_or([0; 4]))
@@ -236,15 +249,19 @@ where
                     let mut current = config.driver_features as u32;
                     current &= !(mask << shift);
                     current |= val << shift;
-                    config.driver_features = u64::from(current);
+                    config.driver_features =
+                        u64::from(current) & (config.device_features & 0xFFFF_FFFF);
                 });
             }
             8..=11 => {
                 // For simplicity in legacy, we assume PFN writes are 32-bit atomic or handled by guest correctly.
-                // We'll just take the 32-bit val if it's offset 8 and len 4.
                 if offset_u64 == 8 && data.len() == 4 {
                     self.device.with_config(|config| {
                         if let Some(queue) = config.queues.get_mut(self.selected_queue as usize) {
+                            if val == 0 {
+                                queue.reset();
+                                return;
+                            }
                             let new_addr = u64::from(val) << 12;
                             let size = queue.max_size();
                             let desc_size = 16 * u64::from(size);
@@ -286,19 +303,30 @@ where
                 );
             }
             16..=17 => {
-                // Queue Notify is usually 16-bit
-                log::debug!("VirtIO PCI Queue Notify: {val}");
-                self.device.queue_notify(val);
+                if (val as usize) < self.num_queues {
+                    log::debug!("VirtIO PCI Queue Notify: {val}");
+                    self.device.queue_notify(val);
+                }
             }
             18 => {
-                self.device.with_config(|config| {
+                let prev_status = self.device.with_config(|config| {
+                    let prev = config.device_status;
                     config.device_status = val as u8;
+                    prev
                 });
 
                 if val == 0 {
                     let _ = VirtioDeviceActions::reset(&mut self.device);
+                    self.device.with_config(|config| {
+                        config.driver_features = 0;
+                        config.interrupt_status.store(0, Ordering::SeqCst);
+                        for q in &mut config.queues {
+                            q.reset();
+                        }
+                    });
+                    self.selected_queue = 0;
                     (self.irq_ack)();
-                } else if (val as u8) & 4 != 0 {
+                } else if (prev_status & 4) == 0 && ((val as u8) & 4) != 0 {
                     let _ = VirtioDeviceActions::activate(&mut self.device);
                 }
             }

@@ -5,7 +5,7 @@
 //! `user-data`, `meta-data`, and optionally `network-config`, compatible with Linux
 //! `isofs` (Rock Ridge `SP`/`NM`/`PX` and Joliet UCS-2BE), `blkid` (`LABEL="cidata"`),
 //! and `cloud-init`'s `DataSourceNoCloud` without requiring external tools (`mkisofs`,
-//! `genisoimage`, or `mkfs.vfat`) on Haiku.
+//! `genisoimage`, or `mkfs.vfat`) on RenkuOS.
 
 use std::io::Read;
 use std::path::Path;
@@ -49,18 +49,13 @@ impl CloudInitSeed {
             let user_data = read_capped_file(&user_data_path)?;
 
             let meta_data_path = path.join("meta-data");
-            let meta_data = if meta_data_path.exists() {
-                read_capped_file(&meta_data_path)?
-            } else {
-                default_meta_data(&user_data)
+            let meta_data = match read_optional_capped_file(&meta_data_path)? {
+                Some(bytes) => bytes,
+                None => default_meta_data(&user_data),
             };
 
             let net_cfg_path = path.join("network-config");
-            let network_config = if net_cfg_path.exists() {
-                Some(read_capped_file(&net_cfg_path)?)
-            } else {
-                None
-            };
+            let network_config = read_optional_capped_file(&net_cfg_path)?;
 
             Ok(Self {
                 user_data,
@@ -104,9 +99,15 @@ impl CloudInitSeed {
         ];
         for (iso_name, real_name, data_opt) in ordered {
             if let Some(data) = data_opt {
+                assert!(
+                    data.len() <= MAX_SEED_FILE_BYTES,
+                    "cloud-init seed '{real_name}' exceeds MAX_SEED_FILE_BYTES"
+                );
                 let lba = next_lba;
                 let sectors = data.len().div_ceil(SECTOR_SIZE).max(1) as u32;
-                next_lba += sectors;
+                next_lba = next_lba
+                    .checked_add(sectors)
+                    .expect("CIDATA ISO sector overflow");
                 files.push(EntrySpec {
                     iso_name,
                     real_name,
@@ -202,9 +203,33 @@ impl CloudInitSeed {
     }
 }
 
+fn read_optional_capped_file(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+    match std::fs::File::open(path) {
+        Ok(file) => read_capped_open_file(path, file).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(anyhow::anyhow!(
+            "Failed to open cloud-init file '{}': {e}",
+            path.display()
+        )),
+    }
+}
+
 fn read_capped_file(path: &Path) -> anyhow::Result<Vec<u8>> {
     let file = std::fs::File::open(path)
         .map_err(|e| anyhow::anyhow!("Failed to open cloud-init file '{}': {e}", path.display()))?;
+    read_capped_open_file(path, file)
+}
+
+fn read_capped_open_file(path: &Path, file: std::fs::File) -> anyhow::Result<Vec<u8>> {
+    let meta = file.metadata().map_err(|e| {
+        anyhow::anyhow!("Failed to stat cloud-init file '{}': {e}", path.display())
+    })?;
+    if !meta.file_type().is_file() {
+        anyhow::bail!(
+            "Cloud-init path '{}' is not a regular file",
+            path.display()
+        );
+    }
     let mut buf = Vec::new();
     file.take((MAX_SEED_FILE_BYTES + 1) as u64)
         .read_to_end(&mut buf)
@@ -228,7 +253,7 @@ fn default_meta_data(user_data: &[u8]) -> Vec<u8> {
         hash ^= u64::from(b);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    format!("instance-id: haiku-vmm-{hash:016x}\nlocal-hostname: haiku-linux\n").into_bytes()
+    format!("instance-id: renku-vmm-{hash:016x}\nlocal-hostname: renku-linux\n").into_bytes()
 }
 
 fn sector_mut(image: &mut [u8], lba: u32) -> &mut [u8] {
@@ -307,13 +332,13 @@ fn write_volume_descriptor(
 
     if joliet {
         write_utf16be_padded(&mut sec[190..318], "");
-        write_utf16be_padded(&mut sec[318..446], "HAIKU-VMM");
-        write_utf16be_padded(&mut sec[446..574], "HAIKU-VMM");
+        write_utf16be_padded(&mut sec[318..446], "RENKU-VMM");
+        write_utf16be_padded(&mut sec[446..574], "RENKU-VMM");
         write_utf16be_padded(&mut sec[574..702], "CLOUD-INIT");
     } else {
         write_ascii_padded(&mut sec[190..318], "");
-        write_ascii_padded(&mut sec[318..446], "HAIKU-VMM");
-        write_ascii_padded(&mut sec[446..574], "HAIKU-VMM");
+        write_ascii_padded(&mut sec[318..446], "RENKU-VMM");
+        write_ascii_padded(&mut sec[446..574], "RENKU-VMM");
         write_ascii_padded(&mut sec[574..702], "CLOUD-INIT");
     }
 
@@ -476,12 +501,12 @@ mod tests {
     fn test_cidata_from_file_and_dir() {
         let dir = tempfile::tempdir().unwrap();
         let ud = dir.path().join("user-data.yaml");
-        std::fs::write(&ud, b"#cloud-config\nhostname: haiku-guest\n").unwrap();
+        std::fs::write(&ud, b"#cloud-config\nhostname: renku-guest\n").unwrap();
 
         let seed1 = CloudInitSeed::from_path(&ud).unwrap();
-        assert_eq!(seed1.user_data, b"#cloud-config\nhostname: haiku-guest\n");
+        assert_eq!(seed1.user_data, b"#cloud-config\nhostname: renku-guest\n");
         let meta_str = std::str::from_utf8(&seed1.meta_data).unwrap();
-        assert!(meta_str.contains("instance-id: haiku-vmm-"));
+        assert!(meta_str.contains("instance-id: renku-vmm-"));
         assert!(seed1.network_config.is_none());
 
         // Directory mode

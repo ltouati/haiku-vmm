@@ -39,6 +39,11 @@ pub struct UserNetConfig {
     pub upstream_dns: Option<Ipv4Addr>,
     /// Optional Unix socket path for live runtime `ADD <port>` / `DEL <port>` hostfwd control.
     pub net_ctl_socket: Option<PathBuf>,
+    /// Allow guest traffic to `gateway_ip` (`10.0.2.2`) to reach host `127.0.0.1` (default `true`;
+    /// set `loopback=off` or `restrict=on` to isolate untrusted guests from host loopback services).
+    pub allow_host_loopback: bool,
+    /// When `true`, block guest outbound access to host loopback and private RFC1918 LANs.
+    pub restrict: bool,
 }
 
 impl Default for UserNetConfig {
@@ -51,11 +56,13 @@ impl Default for UserNetConfig {
             host_fwds: Vec::new(),
             upstream_dns: None,
             net_ctl_socket: None,
+            allow_host_loopback: true,
+            restrict: false,
         }
     }
 }
 
-/// Configuration for the direct L2 TAP backend (Haiku `/dev/tap/<n>` or Linux `tap<n>`).
+/// Configuration for the direct L2 TAP backend (RenkuOS `/dev/tap/<n>` or Linux `tap<n>`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TapNetConfig {
     pub target: String,
@@ -113,6 +120,15 @@ impl NetConfig {
                             val.parse::<Ipv4Addr>()
                                 .map_err(|e| anyhow::anyhow!("Invalid DNS IP '{val}': {e}"))?,
                         );
+                    }
+                    "loopback" => {
+                        cfg.allow_host_loopback = matches!(val, "on" | "true" | "1");
+                    }
+                    "restrict" => {
+                        cfg.restrict = matches!(val, "on" | "true" | "1");
+                        if cfg.restrict {
+                            cfg.allow_host_loopback = false;
+                        }
                     }
                     other => anyhow::bail!("Unknown --net user option '{other}'"),
                 }
@@ -289,6 +305,8 @@ impl WakePipe {
         }
         let rx = unsafe { OwnedFd::from_raw_fd(fds[0]) };
         let tx = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        set_cloexec(rx.as_raw_fd())?;
+        set_cloexec(tx.as_raw_fd())?;
         set_nonblocking(rx.as_raw_fd())?;
         set_nonblocking(tx.as_raw_fd())?;
         Ok(Self {
@@ -348,6 +366,18 @@ pub fn set_nonblocking(fd: RawFd) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Configure `FD_CLOEXEC` on a POSIX file descriptor so it never leaks across `exec`.
+pub fn set_cloexec(fd: RawFd) -> io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())

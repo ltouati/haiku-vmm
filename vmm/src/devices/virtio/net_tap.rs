@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
-//! Direct L2 TAP network backend for Haiku (`/dev/tap/<n>`) and Linux (`/dev/net/tun`).
+//! Direct L2 TAP network backend for RenkuOS (`/dev/tap/<n>`) and Linux (`/dev/net/tun`).
 //!
-//! IMPORTANT Haiku detail (`src/add-ons/kernel/network/devices/tunnel/tunnel.cpp`):
-//! Haiku's `tunnel_read` ignores `O_NONBLOCK` and always blocks in `fifo_dequeue_buffer`
+//! IMPORTANT RenkuOS detail (`src/add-ons/kernel/network/devices/tunnel/tunnel.cpp`):
+//! RenkuOS's `tunnel_read` ignores `O_NONBLOCK` and always blocks in `fifo_dequeue_buffer`
 //! with `B_INFINITE_TIMEOUT`, whereas `tunnel_select` (`poll(2)`) accurately reports
 //! `POLLIN` when `send_queue` is non-empty. Therefore `TapNetBackend::recv_frame` ALWAYS
 //! gates `read(2)` on a zero-timeout `poll(2)` check for `POLLIN`, ensuring it never
-//! blocks the worker thread on Haiku or Linux.
+//! blocks the worker thread on RenkuOS or Linux.
 
 use std::fs::OpenOptions;
 use std::io;
@@ -28,7 +28,7 @@ impl TapNetBackend {
 
     /// Open a TAP device.
     ///
-    /// - On Haiku: accepts `/dev/tap/0` or `tap/0` (normalized to `/dev/tap/0`).
+    /// - On RenkuOS: accepts `/dev/tap/0` or `tap/0` (normalized to `/dev/tap/0`).
     /// - On Linux: accepts an interface name like `tap0` (via `/dev/net/tun` + `TUNSETIFF`
     ///   with `IFF_TAP | IFF_NO_PI`), or an explicit path.
     pub fn open(target: &str) -> anyhow::Result<Self> {
@@ -47,7 +47,7 @@ impl TapNetBackend {
                 .open(&path)
                 .map_err(|e| {
                     anyhow::anyhow!(
-                        "Failed to open Haiku TAP device '{path}': {e} (create it first with e.g. `ifconfig tap/0 192.168.100.1/24 up`)"
+                        "Failed to open RenkuOS TAP device '{path}': {e} (create it first with e.g. `ifconfig tap/0 192.168.100.1/24 up`)"
                     )
                 })?;
             Self::from_fd(OwnedFd::from(file))
@@ -166,7 +166,7 @@ impl NetBackend for TapNetBackend {
     }
 
     fn recv_frame(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
-        // Always gate read() behind poll(0) so Haiku's blocking tunnel_read never hangs.
+        // Always gate read() behind poll(0) so RenkuOS's blocking tunnel_read never hangs.
         if !self.is_readable_now()? {
             return Ok(None);
         }

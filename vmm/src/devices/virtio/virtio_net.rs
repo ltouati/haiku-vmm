@@ -279,7 +279,12 @@ impl<B: HypervisorBackend> VirtioNetDevice<B> {
             let total_needed = hdr_len + frame.len();
             let mut offset = 0usize;
 
+            let mut desc_visits = 0usize;
             for desc in chain {
+                desc_visits += 1;
+                if desc_visits > 256 {
+                    break;
+                }
                 if (desc.flags() & VRING_DESC_F_WRITE as u16) == 0 {
                     continue;
                 }
@@ -403,7 +408,7 @@ impl<B: HypervisorBackend> VirtioNetDevice<B> {
             }
 
             let mut need_immediate_retry = room > 0 && got_frames.len() >= room;
-            {
+            let (rx_full, tx_nonempty) = {
                 let mut guard = state.lock().expect("Poisoned VirtioNet lock");
                 for frame in got_frames {
                     if guard.rx_pending.len() < MAX_PENDING_FRAMES {
@@ -418,20 +423,33 @@ impl<B: HypervisorBackend> VirtioNetDevice<B> {
                 {
                     Self::raise_irq_locked(&mut guard, RX_QUEUE_IDX);
                 }
-                if !guard.tx_pending.is_empty() {
-                    need_immediate_retry = true;
-                }
+                (
+                    guard.rx_pending.len() >= MAX_PENDING_FRAMES,
+                    !guard.tx_pending.is_empty(),
+                )
+            };
+            if tx_nonempty {
+                need_immediate_retry = true;
             }
 
             if stop.load(Ordering::Acquire) {
                 break;
             }
-            if need_immediate_retry {
+            if need_immediate_retry && !rx_full {
                 continue;
             }
 
-            // 4. Sleep in poll(2) until host network I/O, wake pipe, or timer expiry.
-            if let Err(e) = backend.poll_and_wait(wake_pipe.rx_fd(), WORKER_MAX_WAIT) {
+            // 4. Sleep in poll(2). When `rx_full` (guest stopped posting RX buffers), wait ONLY on
+            //    `wake_pipe` so `UserNetBackend::poll_and_wait` cannot busy-spin on a non-empty tx_queue.
+            if rx_full {
+                let mut pfd = libc::pollfd {
+                    fd: wake_pipe.rx_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let timeout_ms = WORKER_MAX_WAIT.as_millis().min(i32::MAX as u128) as libc::c_int;
+                let _ = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
+            } else if let Err(e) = backend.poll_and_wait(wake_pipe.rx_fd(), WORKER_MAX_WAIT) {
                 log::debug!("VirtIO-Net backend poll_and_wait error: {e}");
                 thread::sleep(Duration::from_millis(5));
             }
@@ -513,21 +531,13 @@ impl<B: HypervisorBackend + 'static> VirtioDeviceActions for VirtioNetDevice<B> 
 
 impl<B: HypervisorBackend> Borrow<VirtioConfig<Queue>> for VirtioNetDevice<B> {
     fn borrow(&self) -> &VirtioConfig<Queue> {
-        unsafe {
-            let guard = self.state.lock().expect("Poisoned VirtioNet lock");
-            let ptr = &raw const guard.config;
-            &*ptr
-        }
+        unreachable!("VirtioPciModernDevice uses VirtioConfigAccess")
     }
 }
 
 impl<B: HypervisorBackend> BorrowMut<VirtioConfig<Queue>> for VirtioNetDevice<B> {
     fn borrow_mut(&mut self) -> &mut VirtioConfig<Queue> {
-        unsafe {
-            let mut guard = self.state.lock().expect("Poisoned VirtioNet lock");
-            let ptr = &raw mut guard.config;
-            &mut *ptr
-        }
+        unreachable!("VirtioPciModernDevice uses VirtioConfigAccess")
     }
 }
 
@@ -569,7 +579,12 @@ impl<B: HypervisorBackend + 'static> VirtioMmioDevice for VirtioNetDevice<B> {
                             let head_index = chain.head_index();
                             tx_scratch.clear();
 
+                            let mut desc_visits = 0usize;
                             for desc in chain {
+                                desc_visits += 1;
+                                if desc_visits > 256 {
+                                    break;
+                                }
                                 if (desc.flags() & VRING_DESC_F_WRITE as u16) != 0 {
                                     continue;
                                 }

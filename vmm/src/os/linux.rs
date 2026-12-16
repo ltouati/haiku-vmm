@@ -239,7 +239,7 @@ impl Linux64Guest {
         let entry_point = loader_result.kernel_load.raw_value();
 
         // 2a. Load Initrd
-        let initrd_info = self.load_initrd(&guest_mem)?;
+        let initrd_info = self.load_initrd(&guest_mem, loader_result.kernel_end)?;
 
         // 3. Configure Boot Params
         self.configure_boot_params(&guest_mem, initrd_info, loader_result.setup_header)?;
@@ -261,10 +261,26 @@ impl Linux64Guest {
         &self,
         machine: &mut Machine<B>,
     ) -> anyhow::Result<GuestMemoryMmap> {
-        let mem_size = self.memory_size_mib * 1024 * 1024;
+        anyhow::ensure!(
+            self.memory_size_mib >= 2,
+            "Guest RAM must be at least 2 MiB (got {} MiB)",
+            self.memory_size_mib
+        );
+        let mem_size = self
+            .memory_size_mib
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| anyhow!("Guest RAM size overflow"))?;
+        anyhow::ensure!(
+            mem_size <= u64::from(VIRTIO_BALLOON_MMIO_BAR0),
+            "Guest RAM ({} MiB) overlaps PCI/APIC MMIO window (>= {:#x})",
+            self.memory_size_mib,
+            VIRTIO_BALLOON_MMIO_BAR0
+        );
+        let mem_size_usize = usize::try_from(mem_size)
+            .map_err(|_| anyhow!("Guest RAM size exceeds host address space"))?;
         let region = vm_memory::MmapRegion::build(
             None,
-            mem_size as usize,
+            mem_size_usize,
             libc::PROT_READ | libc::PROT_WRITE,
             libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
         )
@@ -280,21 +296,21 @@ impl Linux64Guest {
         // Optional 32 MiB IVSHMEM shared-memory framebuffer at GPA 0xE400_0000.
         if let Some(info_path) = self.gui_shm_info.as_ref() {
             use crate::devices::ivshmem::{IVSHMEM_BAR2_GPA, IVSHMEM_SIZE_BYTES};
-            anyhow::ensure!(
-                mem_size <= u64::from(VIRTIO_BALLOON_MMIO_BAR0),
-                "Guest RAM ({} MiB) overlaps PCI MMIO/IVSHMEM window",
-                self.memory_size_mib
-            );
             let area_id = machine.map_ivshmem(IVSHMEM_BAR2_GPA, IVSHMEM_SIZE_BYTES)?;
             if let Some(aid) = area_id {
-                let tmp_path = PathBuf::from(format!("{}.tmp", info_path.display()));
+                let tmp_path = PathBuf::from(format!(
+                    "{}.tmp.{}",
+                    info_path.display(),
+                    std::process::id()
+                ));
+                let _ = std::fs::remove_file(&tmp_path);
                 let mut f = {
                     let mut opts = std::fs::OpenOptions::new();
-                    opts.write(true).create(true).truncate(true);
+                    opts.write(true).create_new(true);
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::OpenOptionsExt;
-                        opts.mode(0o600);
+                        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
                     }
                     opts.open(&tmp_path)?
                 };
@@ -353,14 +369,39 @@ impl Linux64Guest {
         }
     }
 
-    fn load_initrd(&self, guest_mem: &GuestMemoryMmap) -> anyhow::Result<Option<(u64, u64)>> {
+    fn load_initrd(
+        &self,
+        guest_mem: &GuestMemoryMmap,
+        kernel_end: u64,
+    ) -> anyhow::Result<Option<(u64, u64)>> {
         if let Some(path) = &self.initrd_path {
             info!("Loading initrd from {path:?}");
             let mut f = File::open(path)?;
             let size = f.metadata()?.len();
+            anyhow::ensure!(
+                size <= u64::from(u32::MAX),
+                "Initrd exceeds 4 GiB Linux boot_params limit ({size} B)"
+            );
+            anyhow::ensure!(
+                kernel_end <= INITRD_START,
+                "Loaded kernel ({kernel_end:#x}) overlaps initrd load address ({INITRD_START:#x})"
+            );
+            let initrd_end = INITRD_START
+                .checked_add(size)
+                .ok_or_else(|| anyhow!("Initrd address overflow"))?;
+            let mem_size = self
+                .memory_size_mib
+                .checked_mul(1024 * 1024)
+                .ok_or_else(|| anyhow!("Guest RAM size overflow"))?;
+            anyhow::ensure!(
+                initrd_end <= mem_size,
+                "Initrd ({size} B at {INITRD_START:#x}) exceeds guest RAM ({mem_size:#x})"
+            );
 
             let addr = GuestAddress(INITRD_START);
-            guest_mem.read_volatile_from(addr, &mut f, size as usize)?;
+            let size_usize =
+                usize::try_from(size).map_err(|_| anyhow!("Initrd size exceeds usize"))?;
+            guest_mem.read_volatile_from(addr, &mut f, size_usize)?;
             Ok(Some((INITRD_START, size)))
         } else {
             Ok(None)
@@ -400,8 +441,14 @@ impl Linux64Guest {
                 }
             }
         }
+        const MAX_CMDLINE_LEN: usize = 4096;
+        anyhow::ensure!(
+            cmdline.len() <= MAX_CMDLINE_LEN,
+            "Kernel cmdline exceeds {MAX_CMDLINE_LEN} bytes (got {})",
+            cmdline.len()
+        );
         params.hdr.cmd_line_ptr = BOOT_CMD_START as u32;
-        params.hdr.cmdline_size = cmdline.len() as u32 + 1;
+        params.hdr.cmdline_size = (cmdline.len() as u32) + 1;
         params.hdr.kernel_alignment = 0x01000000; // 16MB Alignment
 
         if let Some((addr, size)) = initrd {
@@ -455,7 +502,7 @@ impl Linux64Guest {
 
         // Segments (64-bit Long Mode)
         // UNIVERSAL ATTRIBUTES: Setting G and L/D bits in both Intel (15, 13) and AMD (11, 9) positions
-        // to handle inconsistent NVMM/Hardware bitfield interpretation on Haiku.
+        // to handle inconsistent NVMM/Hardware bitfield interpretation on RenkuOS.
         // 0xAA9B = G:1, L:1 in both spots | Access: 0x9B
         // 0xCC93 = G:1, D:1 in both spots | Access: 0x93
         let code_seg = sys::NvmmX64StateSeg {
@@ -1220,8 +1267,6 @@ impl Linux64Guest {
         if let Some(rx) = input_source {
             let serial_in = serial.clone();
             let injector_debug = bsp_injector.clone();
-            let guest_mem_debug = guest_mem.clone();
-            let kernel_path_debug = self.kernel_path.clone();
             let injector_input = bsp_injector.clone();
             let input_stop = shutdown_flag.clone();
 
@@ -1233,13 +1278,9 @@ impl Linux64Guest {
                             continue;
                         }
 
-                        // Check for Debug Magic (Ctrl-])
+                        // Check for Debug Magic (Ctrl-]): request safe dump on BSP vCPU thread
                         if data.len() == 1 && data[0] == 0x1D {
-                            if let Err(e) = injector_debug
-                                .dump_debug_state(&guest_mem_debug, Some(&kernel_path_debug))
-                            {
-                                error!("Failed to debug dump: {e}");
-                            }
+                            injector_debug.request_debug_dump();
                             continue;
                         }
 
@@ -1494,12 +1535,6 @@ impl Linux64Guest {
                     )
                 })
                 .on_unknown(|reason| {
-                    if reason == 0xffff_ffff_ffff_ffff {
-                        log::error!(
-                            "VMM: Critical hardware error or unhandled exit (0xFFFFFFFF_FFFFFFFF), stopping loop"
-                        );
-                        return Ok(VmAction::Return(VmExit::Unknown(reason)));
-                    }
                     debug!("Unknown Exit {reason:#x}");
                     Ok(VmAction::Continue)
                 });
@@ -1535,113 +1570,152 @@ impl Linux64Guest {
                 let stream_kick = $stream
                     .try_clone()
                     .context("Failed to clone GDB stream for kick thread")?;
+                let _ = stream_kick.set_read_timeout(Some(Duration::from_millis(200)));
 
                 let gdb_interrupt = Arc::new(AtomicBool::new(false));
+                let gdb_session_done = Arc::new(AtomicBool::new(false));
                 let gdb_interrupt_kick = gdb_interrupt.clone();
+                let gdb_done_kick = gdb_session_done.clone();
+                let shutdown_kick = shutdown_flag.clone();
                 let injector_kick = runner.vcpu.injector();
 
-                // Spawn Kick Thread for async interruption
-                std::thread::Builder::new().name("vmm-pause-loop".to_string()).spawn(move || {
-                    let mut buf = [0u8; 1];
-                    loop {
-                        match stream_kick.peek(&mut buf) {
-                            Ok(0) => break, // EOF
-                            Ok(_) => {
-                                gdb_interrupt_kick.store(true, Ordering::SeqCst);
-                                let _ = injector_kick.kick();
-                                std::thread::sleep(Duration::from_millis(50));
-                            }
-                            Err(_) => {
-                                std::thread::sleep(Duration::from_millis(100));
+                // Spawn Kick Thread for async interruption (joined before handle_gdb! returns).
+                let kick_join = std::thread::Builder::new()
+                    .name("vmm-pause-loop".to_string())
+                    .spawn(move || {
+                        let mut buf = [0u8; 1];
+                        while !gdb_done_kick.load(Ordering::Acquire)
+                            && !shutdown_kick.load(Ordering::Acquire)
+                        {
+                            match stream_kick.peek(&mut buf) {
+                                Ok(0) => break, // EOF
+                                Ok(_) => {
+                                    gdb_interrupt_kick.store(true, Ordering::SeqCst);
+                                    let _ = injector_kick.kick();
+                                    std::thread::sleep(Duration::from_millis(50));
+                                }
+                                Err(e)
+                                    if matches!(
+                                        e.kind(),
+                                        io::ErrorKind::WouldBlock
+                                            | io::ErrorKind::TimedOut
+                                            | io::ErrorKind::Interrupted
+                                    ) => {}
+                                Err(_) => break,
                             }
                         }
-                    }
-                }).expect("failed to spawn vmm-pause-loop");
+                    })
+                    .ok();
 
                 let mut reader = $stream.try_clone().context("Failed to clone scanner")?;
+                let _ = reader.set_read_timeout(Some(Duration::from_millis(200)));
                 let (tx, rx) = std::sync::mpsc::channel();
                 let interrupt_injector = runner.vcpu.injector();
-                let interrupt_flag = gdb_interrupt.clone(); // Clone ARC before moving it into target
+                let interrupt_flag = gdb_interrupt.clone();
+                let gdb_done_reader = gdb_session_done.clone();
+                let shutdown_reader = shutdown_flag.clone();
 
-                std::thread::spawn(move || {
-                    let mut byte = [0u8; 1];
-                    loop {
-                        if let Err(e) = reader.read_exact(&mut byte) {
-                            error!("GDB Reader Failed: {e}");
-                            break;
-                        }
-                        if byte[0] == 0x03 {
-                            debug!("GDB: Received Interrupt (Ctrl-C)");
-                            interrupt_flag.store(true, Ordering::SeqCst);
-                            if let Err(e) = interrupt_injector.stop() {
-                                error!("Failed to kick VCPU: {e}");
+                let reader_join = std::thread::Builder::new()
+                    .name("vmm-gdb-reader".to_string())
+                    .spawn(move || {
+                        let mut byte = [0u8; 1];
+                        while !gdb_done_reader.load(Ordering::Acquire)
+                            && !shutdown_reader.load(Ordering::Acquire)
+                        {
+                            match reader.read_exact(&mut byte) {
+                                Ok(()) => {
+                                    if byte[0] == 0x03 {
+                                        debug!("GDB: Received Interrupt (Ctrl-C)");
+                                        interrupt_flag.store(true, Ordering::SeqCst);
+                                        if let Err(e) = interrupt_injector.stop() {
+                                            error!("Failed to kick VCPU: {e}");
+                                        }
+                                    }
+                                    if tx.send(byte[0]).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(e)
+                                    if matches!(
+                                        e.kind(),
+                                        io::ErrorKind::WouldBlock
+                                            | io::ErrorKind::TimedOut
+                                            | io::ErrorKind::Interrupted
+                                    ) => {}
+                                Err(e) => {
+                                    debug!("GDB Reader Stopped: {e}");
+                                    break;
+                                }
                             }
                         }
-                        if tx.send(byte[0]).is_err() {
-                            break;
-                        }
-                    }
-                });
+                    })
+                    .ok();
 
                 let gdb = gdbstub::stub::GdbStub::new(stream_gdb);
                 let mut target = crate::system::gdb::VmmGdbTarget {
                     runner: &mut runner,
                     guest_mem,
-                    gdb_interrupt: gdb_interrupt.clone(), // Clone here for target ownership
+                    gdb_interrupt: gdb_interrupt.clone(),
                 };
 
-                let mut sm = gdb
-                    .run_state_machine(&mut target)
-                    .expect("Failed to start state machine");
-                loop {
-                    sm = match sm {
-                        GdbStubStateMachine::Idle(conn) => {
-                            let byte = match rx.recv() {
-                                Ok(b) => b,
-                                Err(e) => {
-                                    error!("GDB Read Error (Channel): {e}");
-                                    break;
-                                }
-                            };
-                            match conn.incoming_data(&mut target, byte) {
-                                Ok(s) => s,
-                                Err(e) => {
-                                    error!("GDB Data Error: {e}");
-                                    break;
-                                }
-                            }
-                        }
-                        GdbStubStateMachine::Running(inner) => {
-                            // Run the VCPU until it exits or is interrupted
-                            match target.resume(None) {
-                                Ok(_) => {}
-                                Err(e) => {
-                                    error!("Target Resume Error: {e}");
-                                    break;
+                match gdb.run_state_machine(&mut target) {
+                    Ok(mut sm) => loop {
+                        sm = match sm {
+                            GdbStubStateMachine::Idle(conn) => {
+                                let byte = match rx.recv() {
+                                    Ok(b) => b,
+                                    Err(e) => {
+                                        error!("GDB Read Error (Channel): {e}");
+                                        break;
+                                    }
+                                };
+                                match conn.incoming_data(&mut target, byte) {
+                                    Ok(s) => s,
+                                    Err(e) => {
+                                        error!("GDB Data Error: {e}");
+                                        break;
+                                    }
                                 }
                             }
-                            // Report stop
-                            // Assuming generic signal SIGTRAP for now
-                            let reason = gdbstub::stub::SingleThreadStopReason::Signal(
-                                gdbstub::common::Signal::SIGTRAP,
-                            );
-                            match inner.report_stop(&mut target, reason) {
-                                Ok(s) => s,
-                                Err(e) => {
-                                    error!("GDB Report Stop Error: {e}");
-                                    break;
+                            GdbStubStateMachine::Running(inner) => {
+                                match target.resume(None) {
+                                    Ok(_) => {}
+                                    Err(e) => {
+                                        error!("Target Resume Error: {e}");
+                                        break;
+                                    }
+                                }
+                                let reason = gdbstub::stub::SingleThreadStopReason::Signal(
+                                    gdbstub::common::Signal::SIGTRAP,
+                                );
+                                match inner.report_stop(&mut target, reason) {
+                                    Ok(s) => s,
+                                    Err(e) => {
+                                        error!("GDB Report Stop Error: {e}");
+                                        break;
+                                    }
                                 }
                             }
+                            GdbStubStateMachine::Disconnected(_) => {
+                                info!("GDB Disconnected");
+                                break;
+                            }
+                            _ => {
+                                error!("GDB Unknown State");
+                                break;
+                            }
                         }
-                        GdbStubStateMachine::Disconnected(_) => {
-                            info!("GDB Disconnected");
-                            break;
-                        }
-                        _ => {
-                            error!("GDB Unknown State");
-                            break;
-                        }
-                    }
+                    },
+                    Err(e) => error!("Failed to start GDB state machine: {e}"),
+                }
+
+                gdb_session_done.store(true, Ordering::Release);
+                let _ = $stream.shutdown(std::net::Shutdown::Both);
+                if let Some(j) = kick_join {
+                    let _ = j.join();
+                }
+                if let Some(j) = reader_join {
+                    let _ = j.join();
                 }
             }};
         }
@@ -1680,6 +1754,12 @@ impl Linux64Guest {
                 }
 
                 let exit = runner.run()?;
+                if bsp_injector.take_debug_dump_request()
+                    && let Err(e) =
+                        bsp_injector.dump_debug_state(guest_mem, Some(&self.kernel_path))
+                {
+                    error!("Failed to dump BSP debug state: {e}");
+                }
                 if log::log_enabled!(log::Level::Debug) && !matches!(exit, VmExit::Interrupted) {
                     let rip = runner.vcpu.get_rip().unwrap_or(0);
                     log::debug!("VCPU Exit: {exit:?} at RIP {rip:#x}");
@@ -1687,9 +1767,9 @@ impl Linux64Guest {
 
                 match exit {
                     VmExit::Shutdown => break,
-                    VmExit::Unknown(0) => {}
                     VmExit::Unknown(reason) => {
-                        log::debug!("Unknown Exit {reason:#x}");
+                        log::error!("BSP stopping on fatal Unknown exit ({reason:#x})");
+                        break;
                     }
                     _ => {}
                 }
@@ -1732,15 +1812,22 @@ fn configure_vcpu_cpuid<B: HypervisorBackend>(
             entry.edx = 0;
         }
         0x1 => {
+            // Mask unsupported/host-sensitive features: MONITOR(3), VMX(5), SMX(6), FMA(12),
+            // PDCM(15), DCA(18), x2APIC(21), TSC-Deadline(24), XSAVE(26), OSXSAVE(27), AVX(28), F16C(29).
             entry.ecx &= !((1 << 3)
+                | (1 << 5)
+                | (1 << 6)
                 | (1 << 12)
+                | (1 << 15)
+                | (1 << 18)
                 | (1 << 21)
                 | (1 << 24)
                 | (1 << 26)
                 | (1 << 27)
                 | (1 << 28)
                 | (1 << 29));
-            entry.edx &= !((1 << 7) | (1 << 14));
+            // Mask MCE(7), MCA(14), DS(21), ACPI(22), TM(29), PBE(31).
+            entry.edx &= !((1 << 7) | (1 << 14) | (1 << 21) | (1 << 22) | (1 << 29) | (1 << 31));
             entry.edx |= 1 << 9; // APIC
             if num_cpus > 1 {
                 entry.edx |= 1 << 28; // HTT (required so Linux reads EBX[23:16])
@@ -1757,7 +1844,10 @@ fn configure_vcpu_cpuid<B: HypervisorBackend>(
             entry.ecx = 0;
             entry.edx = 0;
         }
-        0xD => {
+        // Zero host PMU, RDT/QoS, XSAVE, PT, deterministic address translation, V2 topology,
+        // SVM revision, AMD topology, and SEV/SME leaves so host internals are not exposed.
+        0x0A | 0x0D | 0x0F | 0x10 | 0x14 | 0x18 | 0x1F | 0x8000_000A | 0x8000_001E
+        | 0x8000_001F => {
             entry.eax = 0;
             entry.ebx = 0;
             entry.ecx = 0;
@@ -1769,12 +1859,6 @@ fn configure_vcpu_cpuid<B: HypervisorBackend>(
         }
         0x8000_0008 => {
             entry.ecx = (entry.ecx & !0xFF) | max_cores_minus_one;
-        }
-        0x8000_001e => {
-            entry.eax = 0;
-            entry.ebx = 0;
-            entry.ecx = 0;
-            entry.edx = 0;
         }
         _ => {}
     })?;
@@ -1983,18 +2067,20 @@ fn handle_mmio_exit<B: HypervisorBackend>(
                 t1.duration_since(t0).as_nanos() as u64,
                 t1.elapsed().as_nanos() as u64,
             );
-            res.map_err(|e| anyhow!("MMIO Write Error at {gpa:#x}: {e:?}"))?;
-        } else {
-            device_mgr
-                .read()
-                .map_err(|_| anyhow!("Failed to lock device manager"))?
-                .mmio_write(MmioAddress(gpa), &val_bytes[..mmio.size])
-                .map_err(|e| anyhow!("MMIO Write Error at {gpa:#x}: {e:?}"))?;
+            if let Err(e) = res {
+                log::debug!("MMIO Write to unmapped GPA {gpa:#x} ignored: {e:?}");
+            }
+        } else if let Err(e) = device_mgr
+            .read()
+            .map_err(|_| anyhow!("Failed to lock device manager"))?
+            .mmio_write(MmioAddress(gpa), &val_bytes[..mmio.size])
+        {
+            log::debug!("MMIO Write to unmapped GPA {gpa:#x} ignored: {e:?}");
         }
         Ok(VmAction::AdvanceRip(mmio.len))
     } else {
         let mut data = [0u8; 8];
-        if let Some(t) = telemetry {
+        let read_res = if let Some(t) = telemetry {
             let t0 = std::time::Instant::now();
             let guard = device_mgr
                 .read()
@@ -2006,13 +2092,16 @@ fn handle_mmio_exit<B: HypervisorBackend>(
                 t1.duration_since(t0).as_nanos() as u64,
                 t1.elapsed().as_nanos() as u64,
             );
-            res.map_err(|e| anyhow!("MMIO Read Error at {gpa:#x}: {e:?}"))?;
+            res
         } else {
             device_mgr
                 .read()
                 .map_err(|_| anyhow!("Failed to lock device manager"))?
                 .mmio_read(MmioAddress(gpa), &mut data[..mmio.size])
-                .map_err(|e| anyhow!("MMIO Read Error at {gpa:#x}: {e:?}"))?;
+        };
+        if let Err(e) = read_res {
+            log::debug!("MMIO Read from unmapped GPA {gpa:#x} returning all-1s: {e:?}");
+            data[..mmio.size].fill(0xFF);
         }
 
         let raw = u64::from_le_bytes(data);
@@ -2127,10 +2216,6 @@ fn run_ap_vcpu<B: HypervisorBackend + 'static>(
                 )
             })
             .on_unknown(move |reason| {
-                if reason == 0xffff_ffff_ffff_ffff {
-                    error!("AP {ap_id}: critical hardware error exit, stopping");
-                    return Ok(VmAction::Return(VmExit::Unknown(reason)));
-                }
                 debug!("AP {ap_id}: Unknown Exit {reason:#x}");
                 Ok(VmAction::Continue)
             });
@@ -2143,19 +2228,27 @@ fn run_ap_vcpu<B: HypervisorBackend + 'static>(
             });
         }
 
-        while !shutdown_flag.load(Ordering::SeqCst) && !smp.is_waiting_for_sipi(ap_id) {
+        while !shutdown_flag.load(Ordering::SeqCst) && smp.is_running(ap_id) {
             let exit = runner.run()?;
-            if matches!(exit, VmExit::Shutdown) {
-                if reset_evt.load(Ordering::SeqCst) || shutdown_flag.load(Ordering::SeqCst) {
-                    shutdown_flag.store(true, Ordering::SeqCst);
-                    smp.wake_all_for_shutdown();
-                    return Ok(());
+            match exit {
+                VmExit::Shutdown => {
+                    if reset_evt.load(Ordering::SeqCst) || shutdown_flag.load(Ordering::SeqCst) {
+                        shutdown_flag.store(true, Ordering::SeqCst);
+                        smp.wake_all_for_shutdown();
+                        return Ok(());
+                    }
+                    // AP halted with IF=0 (e.g. STOP_IPI during poweroff or CPU offline):
+                    // park AP cleanly without killing BSP's shutdown sequence.
+                    debug!("SMP: AP vCPU {ap_id} halted with IF=0, parking in WaitForSipi");
+                    smp.park_ap(ap_id);
+                    break;
                 }
-                // AP halted with IF=0 (e.g. STOP_IPI during poweroff or CPU offline):
-                // park AP cleanly without killing BSP's shutdown sequence.
-                debug!("SMP: AP vCPU {ap_id} halted with IF=0, parking in WaitForSipi");
-                smp.park_ap(ap_id);
-                break;
+                VmExit::Unknown(reason) => {
+                    error!("SMP: AP vCPU {ap_id} stopping on fatal Unknown exit ({reason:#x})");
+                    smp.park_ap(ap_id);
+                    break;
+                }
+                _ => {}
             }
         }
     }
@@ -2475,10 +2568,15 @@ fn handle_msr_exit<B: HypervisorBackend>(
                 .get_state(sys::NVMM_X64_STATE_SEGS)
                 .map_err(|e| anyhow!("Failed to get segs: {e}"))?;
             if is_write {
-                state.segs[seg_idx].base = val;
-                injector
-                    .set_state(&state, sys::NVMM_X64_STATE_SEGS)
-                    .map_err(|e| anyhow!("Failed to set segment base for {msr:#x}: {e}"))?;
+                let is_canonical = ((val as i64) >> 47) == 0 || ((val as i64) >> 47) == -1;
+                if !is_canonical {
+                    warn!("VMM: ignored non-canonical WRMSR {msr:#x} = {val:#x}");
+                } else {
+                    state.segs[seg_idx].base = val;
+                    if let Err(e) = injector.set_state(&state, sys::NVMM_X64_STATE_SEGS) {
+                        warn!("VMM: rejected segment base WRMSR {msr:#x} = {val:#x}: {e}");
+                    }
+                }
                 Ok(VmAction::SetRip(npc))
             } else {
                 Ok(VmAction::WriteRdmsr {
@@ -2502,10 +2600,16 @@ fn handle_msr_exit<B: HypervisorBackend>(
                 .get_state(sys::NVMM_X64_STATE_MSRS)
                 .map_err(|e| anyhow!("Failed to get msrs: {e}"))?;
             if is_write {
-                state.msrs[msr_idx] = val;
-                injector
-                    .set_state(&state, sys::NVMM_X64_STATE_MSRS)
-                    .map_err(|e| anyhow!("Failed to set MSR {msr:#x}: {e}"))?;
+                let needs_canonical = matches!(msr, 0xC0000082 | 0xC0000083 | 0xC0000102);
+                let is_canonical = ((val as i64) >> 47) == 0 || ((val as i64) >> 47) == -1;
+                if needs_canonical && !is_canonical {
+                    warn!("VMM: ignored non-canonical WRMSR {msr:#x} = {val:#x}");
+                } else {
+                    state.msrs[msr_idx] = val;
+                    if let Err(e) = injector.set_state(&state, sys::NVMM_X64_STATE_MSRS) {
+                        warn!("VMM: rejected MSR WRMSR {msr:#x} = {val:#x}: {e}");
+                    }
+                }
                 Ok(VmAction::SetRip(npc))
             } else {
                 Ok(VmAction::WriteRdmsr {
@@ -2688,6 +2792,15 @@ fn handle_pvclock_wall_clock_msr(val: u64, guest_mem: &GuestMemoryMmap) -> anyho
         return Ok(());
     }
     let addr = vm_memory::GuestAddress(gpa);
+    if !guest_mem.check_range(
+        addr,
+        std::mem::size_of::<PvClockWallClock>(),
+        vm_memory::Permissions::ReadWrite,
+    ) {
+        return Err(anyhow::anyhow!(
+            "PVClockWallClock GPA {gpa:#x} out of guest RAM bounds"
+        ));
+    }
     let prev_ver: u32 = guest_mem.read_obj(addr).unwrap_or(0) & !1;
     let odd_ver = prev_ver.wrapping_add(1);
     let even_ver = prev_ver.wrapping_add(2);
@@ -2737,6 +2850,15 @@ fn handle_pvclock_msr_with_freq(
         debug!("Enable KVM System Time at {gpa:#x} (guest_tsc={guest_tsc}, hz={tsc_freq_hz})");
 
         let addr = vm_memory::GuestAddress(gpa);
+        if !guest_mem.check_range(
+            addr,
+            std::mem::size_of::<PvClockVcpuTimeInfo>(),
+            vm_memory::Permissions::ReadWrite,
+        ) {
+            return Err(anyhow::anyhow!(
+                "PVClock GPA {gpa:#x} out of guest RAM bounds"
+            ));
+        }
         let prev_ver: u32 = guest_mem.read_obj(addr).unwrap_or(0) & !1;
         let odd_ver = prev_ver.wrapping_add(1);
         let even_ver = prev_ver.wrapping_add(2);

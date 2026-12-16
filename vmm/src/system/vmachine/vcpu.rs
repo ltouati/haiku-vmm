@@ -11,7 +11,7 @@ use anyhow::{Result, anyhow};
 use log::debug;
 use std::fmt::Write;
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use vm_memory::{Bytes, GuestAddress, GuestMemory};
 
@@ -20,10 +20,29 @@ pub struct Vcpu<'a, B: HypervisorBackend> {
     pub(crate) _id: u32,
     pub machine: &'a Machine<B>,
     pub(crate) raw: B::VcpuHandle,
-    pub(crate) tid: Arc<AtomicUsize>,
+    /// Protected by `Mutex` so `Vcpu::drop` clears `tid` to 0 atomically with `kick()`/`stop()`,
+    /// eliminating POSIX UB from `pthread_kill()` on a terminated/recycled thread ID.
+    pub(crate) tid: Arc<Mutex<usize>>,
+    /// Thread-local cached TID so steady-state `Vcpu::run()` skips locking `self.tid` on every VMEXIT.
+    pub(crate) local_tid: usize,
     pub(crate) halted: Arc<Mutex<bool>>,
     pub(crate) condvar: Arc<Condvar>,
     pub(crate) interrupt_request_count: Arc<AtomicUsize>,
+    pub(crate) dump_requested: Arc<AtomicBool>,
+}
+
+impl<B: HypervisorBackend> Drop for Vcpu<'_, B> {
+    fn drop(&mut self) {
+        if let Ok(mut tid) = self.tid.lock() {
+            *tid = 0;
+        }
+        unsafe {
+            let _ = self
+                .machine
+                .backend
+                .vcpu_destroy(&mut *self.machine.raw_ptr(), &mut self.raw);
+        }
+    }
 }
 
 unsafe impl<B: HypervisorBackend> Send for Vcpu<'_, B> {}
@@ -185,6 +204,7 @@ impl<'a, B: HypervisorBackend> Vcpu<'a, B> {
             halted: self.halted.clone(),
             condvar: self.condvar.clone(),
             interrupt_request_count: self.interrupt_request_count.clone(),
+            dump_requested: self.dump_requested.clone(),
         }
     }
 
@@ -192,11 +212,15 @@ impl<'a, B: HypervisorBackend> Vcpu<'a, B> {
     #[allow(clippy::missing_panics_doc)]
     pub fn run(&mut self) -> Result<VmExit> {
         unsafe {
-            // Update TID storage
-            self.tid.store(
-                usize::try_from(libc::pthread_self()).unwrap(),
-                Ordering::Relaxed,
-            );
+            // Only lock `self.tid` when this Vcpu migrates to a new OS thread (first run or move),
+            // avoiding any mutex lock on the VMEXIT/VMENTRY hot path.
+            let cur_tid = usize::try_from(libc::pthread_self()).unwrap_or(0);
+            if cur_tid != self.local_tid
+                && let Ok(mut tid) = self.tid.lock()
+            {
+                *tid = cur_tid;
+                self.local_tid = cur_tid;
+            }
 
             let exit_result = self
                 .machine
@@ -227,7 +251,7 @@ impl<'a, B: HypervisorBackend> Vcpu<'a, B> {
     pub fn advance_rip(&mut self, len: u64) -> Result<()> {
         let flags = NVMM_X64_STATE_GPRS | NVMM_X64_STATE_INTR;
         let mut state = self.get_state(flags)?;
-        state.gprs[regs::GPR_RIP] += len;
+        state.gprs[regs::GPR_RIP] = state.gprs[regs::GPR_RIP].wrapping_add(len);
 
         // Reset flags that are normally cleared after an instruction executes successfully
         state.gprs[regs::GPR_RFLAGS] &= !0x10000; // Clear RF (Resume Flag)
@@ -242,10 +266,11 @@ pub struct VcpuInjector<B: HypervisorBackend> {
     machine: *mut B::MachineHandle,
     vcpu: *mut B::VcpuHandle,
     backend: Arc<B>,
-    tid: Arc<AtomicUsize>,
+    tid: Arc<Mutex<usize>>,
     halted: Arc<Mutex<bool>>,
     condvar: Arc<Condvar>,
     interrupt_request_count: Arc<AtomicUsize>,
+    dump_requested: Arc<AtomicBool>,
 }
 
 impl<B: HypervisorBackend> Clone for VcpuInjector<B> {
@@ -258,6 +283,7 @@ impl<B: HypervisorBackend> Clone for VcpuInjector<B> {
             halted: self.halted.clone(),
             condvar: self.condvar.clone(),
             interrupt_request_count: self.interrupt_request_count.clone(),
+            dump_requested: self.dump_requested.clone(),
         }
     }
 }
@@ -310,10 +336,12 @@ impl<B: HypervisorBackend> VcpuInjector<B> {
         // executing inside `nvmm_vcpu_run()`). Skipping SIGUSR1 on condvar wakeups avoids a
         // redundant kernel signal and spurious `EINTR` (`VmExit::Interrupted`) immediately upon
         // re-entering `nvmm_vcpu_run()`.
-        if !was_halted {
-            let tid = self.tid.load(Ordering::Relaxed);
+        if !was_halted
+            && let Ok(tid_guard) = self.tid.lock()
+        {
+            let tid = *tid_guard;
             if tid != 0 {
-                let current_tid = unsafe { usize::try_from(libc::pthread_self()).unwrap() };
+                let current_tid = unsafe { usize::try_from(libc::pthread_self()).unwrap_or(0) };
                 if current_tid != tid {
                     unsafe {
                         libc::pthread_kill(tid as libc::pthread_t, libc::SIGUSR1);
@@ -325,15 +353,30 @@ impl<B: HypervisorBackend> VcpuInjector<B> {
         Ok(())
     }
 
+    /// Request a debug state dump to run safely on the vCPU thread at the next VM-exit
+    /// (avoids concurrent comm-page reads while `nvmm_vcpu_run()` is active).
+    pub fn request_debug_dump(&self) {
+        self.dump_requested.store(true, Ordering::Release);
+        let _ = self.kick();
+    }
+
+    /// Consume any pending debug dump request (called on the vCPU thread).
+    #[must_use]
+    pub fn take_debug_dump_request(&self) -> bool {
+        self.dump_requested.swap(false, Ordering::AcqRel)
+    }
+
     /// Stop the VCPU (signal only).
     pub fn stop(&self) -> Result<()> {
         debug!("VMM: Stopping VCPU");
-        let tid = self.tid.load(Ordering::Relaxed);
-        if tid != 0 {
-            let current_tid = unsafe { usize::try_from(libc::pthread_self()).unwrap() };
-            if current_tid != tid {
-                unsafe {
-                    libc::pthread_kill(tid as libc::pthread_t, libc::SIGUSR1);
+        if let Ok(tid_guard) = self.tid.lock() {
+            let tid = *tid_guard;
+            if tid != 0 {
+                let current_tid = unsafe { usize::try_from(libc::pthread_self()).unwrap_or(0) };
+                if current_tid != tid {
+                    unsafe {
+                        libc::pthread_kill(tid as libc::pthread_t, libc::SIGUSR1);
+                    }
                 }
             }
         }
@@ -436,7 +479,10 @@ impl<B: HypervisorBackend> VcpuInjector<B> {
                 Err(_) => break,
             };
 
-            let Some(ret_addr_gpa) = translate_gva(mem, cr3, current_rbp_gva + 8) else {
+            let Some(ret_addr_gva) = current_rbp_gva.checked_add(8) else {
+                break;
+            };
+            let Some(ret_addr_gpa) = translate_gva(mem, cr3, ret_addr_gva) else {
                 break;
             };
 
@@ -457,25 +503,35 @@ impl<B: HypervisorBackend> VcpuInjector<B> {
             // Only try addr2line if we have a kernel path
             if let Some(path) = kernel_path {
                 debug!("Stack Trace:");
-                let mut cmd = std::process::Command::new("addr2line");
-                cmd.arg("-e").arg(path).arg("-f");
+                // Resolve addr2line strictly from trusted fixed system paths (never PATH).
+                let addr2line_bin = ["/boot/system/bin/addr2line", "/usr/bin/addr2line"]
+                    .into_iter()
+                    .find(|p| std::path::Path::new(p).is_file());
+                if let Some(bin) = addr2line_bin {
+                    let mut cmd = std::process::Command::new(bin);
+                    cmd.arg("-e").arg(path).arg("-f");
 
-                for ip in &stack_ips {
-                    cmd.arg(format!("{ip:x}"));
-                }
+                    for ip in &stack_ips {
+                        cmd.arg(format!("{ip:x}"));
+                    }
 
-                match cmd.output() {
-                    Ok(output) => {
-                        let stdout = String::from_utf8_lossy(&output.stdout);
-                        let lines: Vec<&str> = stdout.lines().collect();
-                        for (i, ip) in stack_ips.iter().enumerate() {
-                            let func = lines.get(i * 2).unwrap_or(&"??");
-                            let file = lines.get(i * 2 + 1).unwrap_or(&"??");
-                            debug!("#{i:<2} {ip:#018x} in {func} at {file}");
+                    match cmd.output() {
+                        Ok(output) => {
+                            let stdout = String::from_utf8_lossy(&output.stdout);
+                            let lines: Vec<&str> = stdout.lines().collect();
+                            for (i, ip) in stack_ips.iter().enumerate() {
+                                let func = lines.get(i * 2).unwrap_or(&"??");
+                                let file = lines.get(i * 2 + 1).unwrap_or(&"??");
+                                debug!("#{i:<2} {ip:#018x} in {func} at {file}");
+                            }
+                        }
+                        Err(e) => {
+                            debug!("Failed to run {bin}: {e}");
                         }
                     }
-                    Err(e) => {
-                        debug!("Failed to run addr2line: {e}");
+                } else {
+                    for (i, ip) in stack_ips.iter().enumerate() {
+                        debug!("#{i:<2} {ip:#018x}");
                     }
                 }
             } else {

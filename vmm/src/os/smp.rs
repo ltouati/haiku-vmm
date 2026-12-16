@@ -192,6 +192,16 @@ impl<B: HypervisorBackend> SmpCoordinator<B> {
         *slot.state.lock().expect("Poisoned SMP state lock") == ApRunState::WaitForSipi
     }
 
+    /// Check whether an AP is currently in `Running` state (returns `false` on both
+    /// `WaitForSipi` and hot-reset `StartAtVector` so immediate INIT+SIPI never misses reset).
+    #[must_use]
+    pub fn is_running(&self, vcpu_id: u32) -> bool {
+        let Some(slot) = self.slots.get(vcpu_id as usize) else {
+            return false;
+        };
+        *slot.state.lock().expect("Poisoned SMP state lock") == ApRunState::Running
+    }
+
     /// Transition an AP back to `WaitForSipi` (e.g. after `cli; hlt` on CPU offline/poweroff).
     pub fn park_ap(&self, vcpu_id: u32) {
         if vcpu_id == 0 {

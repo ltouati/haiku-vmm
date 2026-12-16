@@ -77,11 +77,15 @@ struct Args {
     #[arg(long)]
     debug: bool,
 
-    /// Enable GDB Stub on specified port
+    /// Enable GDB Stub on specified port (binds 127.0.0.1 by default; use --gdb-bind to override)
     #[arg(long)]
     gdb_port: Option<u16>,
 
-    /// Optional path to write `<haiku_area_id> <size>` for zero-copy 32 MiB IVSHMEM GUI framebuffer
+    /// Bind address for the GDB Stub (defaults to 127.0.0.1)
+    #[arg(long, default_value = "127.0.0.1")]
+    gdb_bind: String,
+
+    /// Optional path to write `<renku_area_id> <size>` for zero-copy 32 MiB IVSHMEM GUI framebuffer
     #[arg(long)]
     gui_shm_info: Option<PathBuf>,
 
@@ -123,8 +127,16 @@ impl Write for ConsoleWriter {
             if b == b'\n' {
                 let _ = self.tx.send(UiEvent::Log(self.local_buffer.clone()));
                 self.local_buffer.clear();
-            } else {
+            } else if b == b'\r' {
+                // Ignore CR
+            } else if b == b'\t' {
+                self.local_buffer.push(' ');
+            } else if (0x20..=0x7E).contains(&b) {
                 self.local_buffer.push(b as char);
+            } else if b == 0x1B {
+                // Strip ESC so guest COM1 output cannot inject terminal escape sequences into host TUI
+            } else if b >= 0x80 {
+                self.local_buffer.push('?');
             }
         }
         Ok(buf.len())
@@ -160,9 +172,6 @@ fn main() -> anyhow::Result<()> {
     info!("Initialize NVMM...");
     let sys = NVMMSystem::new()?;
     let mut machine = sys.create_machine()?;
-
-    // Clone kernel path for debug thread
-    let debug_kernel_path = args.kernel.clone();
 
     anyhow::ensure!(
         (1..=vmm::os::smp::MAX_VCPUS).contains(&args.cpus),
@@ -304,29 +313,26 @@ fn main() -> anyhow::Result<()> {
 
     // Create injector for the signal thread (BSP vCPU 0)
     let injector = vcpus[0].injector();
-    let guest_mem_thread = guest_mem.clone();
 
-    // Spawn SIGHUP Handler
+    // Spawn SIGHUP Handler — signals BSP to perform debug dump safely at next VM-exit
+    // (never reads live NVMM comm-page state concurrently with nvmm_vcpu_run).
     std::thread::spawn(move || {
         let mut signals = signal_hook::iterator::Signals::new([signal_hook::consts::SIGHUP])
             .expect("Failed to create signals iterator");
 
-        // Note: In Debug mode, this output might interfere with TUI, but SIGHUP is rare.
         for _ in signals.forever() {
-            println!("\nReceived SIGHUP, dumping VCPU state & Stack Trace...");
-            if let Err(e) = injector.dump_debug_state(&guest_mem_thread, Some(&debug_kernel_path)) {
-                eprintln!("Failed to dump debug state: {e}");
-            }
+            println!("\nReceived SIGHUP, requesting safe VCPU state & Stack Trace dump...");
+            injector.request_debug_dump();
         }
     });
 
     println!("SIGHUP handler registered. PID: {}", std::process::id());
 
-    // Setup GDB Connection
-    // Setup GDB Listener
+    // Setup GDB Listener (127.0.0.1 by default to avoid exposing unauthenticated guest control to LAN)
     let gdb_listener = if let Some(port) = args.gdb_port {
-        let listener = std::net::TcpListener::bind(format!("0.0.0.0:{port}"))?;
-        println!("GDB Stub listening on port {port}");
+        let bind_addr = format!("{}:{port}", args.gdb_bind);
+        let listener = std::net::TcpListener::bind(&bind_addr)?;
+        println!("GDB Stub listening on {bind_addr}");
         Some(listener)
     } else {
         None

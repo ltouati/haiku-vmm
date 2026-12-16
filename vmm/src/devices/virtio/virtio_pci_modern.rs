@@ -500,28 +500,36 @@ where
                     return;
                 }
 
-                let prev_status = self.device.with_config(|config| {
+                let (prev_status, has_v1) = self.device.with_config(|config| {
                     let prev = config.device_status;
-                    if (new_status & VIRTIO_STATUS_FEATURES_OK) != 0
-                        && (config.driver_features & (1u64 << VIRTIO_F_VERSION_1)) == 0
-                    {
+                    let v1 = (config.driver_features & (1u64 << VIRTIO_F_VERSION_1)) != 0;
+                    if (new_status & VIRTIO_STATUS_FEATURES_OK) != 0 && !v1 {
                         new_status &= !VIRTIO_STATUS_FEATURES_OK;
                     }
                     config.device_status = new_status;
-                    prev
+                    (prev, v1)
                 });
 
                 if (prev_status & VIRTIO_STATUS_DRIVER_OK) == 0
                     && (new_status & VIRTIO_STATUS_DRIVER_OK) != 0
-                    && VirtioDeviceActions::activate(&mut self.device).is_err()
                 {
-                    log::error!(
-                        "VirtIO Modern PCI activate failed (dev_type={})",
-                        self.device.device_type()
-                    );
-                    self.device.with_config(|config| {
-                        config.device_status |= VIRTIO_STATUS_FAILED;
-                    });
+                    if (new_status & VIRTIO_STATUS_FEATURES_OK) == 0 || !has_v1 {
+                        log::warn!(
+                            "VirtIO Modern PCI: rejecting DRIVER_OK without FEATURES_OK+VERSION_1 (dev_type={})",
+                            self.device.device_type()
+                        );
+                        self.device.with_config(|config| {
+                            config.device_status |= VIRTIO_STATUS_FAILED;
+                        });
+                    } else if VirtioDeviceActions::activate(&mut self.device).is_err() {
+                        log::error!(
+                            "VirtIO Modern PCI activate failed (dev_type={})",
+                            self.device.device_type()
+                        );
+                        self.device.with_config(|config| {
+                            config.device_status |= VIRTIO_STATUS_FAILED;
+                        });
+                    }
                 }
             }
             0x16 => self.selected_queue = read_le_u16(data),
@@ -530,6 +538,7 @@ where
                 let sel = self.selected_queue as usize;
                 self.device.with_config(|config| {
                     if let Some(q) = config.queues.get_mut(sel)
+                        && !q.ready()
                         && size > 0
                         && size <= q.max_size()
                         && size.is_power_of_two()
@@ -545,17 +554,21 @@ where
             }
             0x1C => {
                 let enable = read_le_u16(data) != 0;
-                let sel = self.selected_queue as usize;
-                self.device.with_config(|config| {
-                    if let Some(q) = config.queues.get_mut(sel) {
-                        q.set_ready(enable);
-                    }
-                });
+                if enable {
+                    let sel = self.selected_queue as usize;
+                    self.device.with_config(|config| {
+                        if let Some(q) = config.queues.get_mut(sel) {
+                            q.set_ready(true);
+                        }
+                    });
+                }
             }
             0x20 => {
                 let sel = self.selected_queue as usize;
                 self.device.with_config(|config| {
-                    if let Some(q) = config.queues.get_mut(sel) {
+                    if let Some(q) = config.queues.get_mut(sel)
+                        && !q.ready()
+                    {
                         if data.len() >= 8 {
                             let lo = read_le_u32(&data[..4]);
                             let hi = read_le_u32(&data[4..8]);
@@ -570,7 +583,9 @@ where
                 let hi = read_le_u32(data);
                 let sel = self.selected_queue as usize;
                 self.device.with_config(|config| {
-                    if let Some(q) = config.queues.get_mut(sel) {
+                    if let Some(q) = config.queues.get_mut(sel)
+                        && !q.ready()
+                    {
                         q.set_desc_table_address(None, Some(hi));
                     }
                 });
@@ -578,7 +593,9 @@ where
             0x28 => {
                 let sel = self.selected_queue as usize;
                 self.device.with_config(|config| {
-                    if let Some(q) = config.queues.get_mut(sel) {
+                    if let Some(q) = config.queues.get_mut(sel)
+                        && !q.ready()
+                    {
                         if data.len() >= 8 {
                             let lo = read_le_u32(&data[..4]);
                             let hi = read_le_u32(&data[4..8]);
@@ -593,7 +610,9 @@ where
                 let hi = read_le_u32(data);
                 let sel = self.selected_queue as usize;
                 self.device.with_config(|config| {
-                    if let Some(q) = config.queues.get_mut(sel) {
+                    if let Some(q) = config.queues.get_mut(sel)
+                        && !q.ready()
+                    {
                         q.set_avail_ring_address(None, Some(hi));
                     }
                 });
@@ -601,7 +620,9 @@ where
             0x30 => {
                 let sel = self.selected_queue as usize;
                 self.device.with_config(|config| {
-                    if let Some(q) = config.queues.get_mut(sel) {
+                    if let Some(q) = config.queues.get_mut(sel)
+                        && !q.ready()
+                    {
                         if data.len() >= 8 {
                             let lo = read_le_u32(&data[..4]);
                             let hi = read_le_u32(&data[4..8]);
@@ -616,7 +637,9 @@ where
                 let hi = read_le_u32(data);
                 let sel = self.selected_queue as usize;
                 self.device.with_config(|config| {
-                    if let Some(q) = config.queues.get_mut(sel) {
+                    if let Some(q) = config.queues.get_mut(sel)
+                        && !q.ready()
+                    {
                         q.set_used_ring_address(None, Some(hi));
                     }
                 });
@@ -691,13 +714,7 @@ where
             // ISR_CFG is read-only.
         } else if offset < MSIX_TABLE_OFFSET {
             let cfg_off = (offset - DEVICE_CFG_OFFSET) as usize;
-            self.device.with_config(|config| {
-                for (i, &b) in data.iter().enumerate() {
-                    if let Some(slot) = config.config_space.get_mut(cfg_off.saturating_add(i)) {
-                        *slot = b;
-                    }
-                }
-            });
+            self.device.write_device_config(cfg_off, data);
         } else if offset < MSIX_PBA_OFFSET
             && let Some(msix) = self.msix.as_ref()
         {
@@ -743,6 +760,18 @@ mod tests {
             F: FnOnce(&mut VirtioConfig<Queue>) -> R,
         {
             f(&mut self.config.lock().unwrap())
+        }
+
+        fn write_device_config(&self, offset: usize, data: &[u8]) {
+            let mut guard = self.config.lock().unwrap();
+            for (i, &b) in data.iter().enumerate() {
+                let pos = offset.saturating_add(i);
+                if (4..8).contains(&pos)
+                    && let Some(slot) = guard.config_space.get_mut(pos)
+                {
+                    *slot = b;
+                }
+            }
         }
     }
 
@@ -868,13 +897,17 @@ mod tests {
         pci.mmio_write(base, NOTIFY_CFG_OFFSET + 40, &99u16.to_le_bytes());
         assert_eq!(notified.load(Ordering::SeqCst), u32::MAX);
 
-        // 6. Activate once on DRIVER_OK (duplicate write does not re-activate)
-        pci.mmio_write(base, COMMON_CFG_OFFSET + 0x14, &[7u8]);
-        pci.mmio_write(base, COMMON_CFG_OFFSET + 0x14, &[15u8]);
+        // 6. Activate once on FEATURES_OK + DRIVER_OK (duplicate write does not re-activate)
+        pci.mmio_write(base, COMMON_CFG_OFFSET + 0x14, &[11u8]); // ACK | DRIVER | FEATURES_OK
+        pci.mmio_write(base, COMMON_CFG_OFFSET + 0x14, &[15u8]); // + DRIVER_OK
+        pci.mmio_write(base, COMMON_CFG_OFFSET + 0x14, &[15u8]); // duplicate
         assert_eq!(activated.load(Ordering::SeqCst), 1);
 
-        // 7. DEVICE_CFG read & write
+        // 7. DEVICE_CFG read & write (RO bytes 0..4 ignored, writable 4..8 updated)
         let mut cfg4 = [0u8; 4];
+        pci.mmio_read(base, DEVICE_CFG_OFFSET, &mut cfg4);
+        assert_eq!(cfg4, [0xAA, 0xBB, 0xCC, 0xDD]);
+        pci.mmio_write(base, DEVICE_CFG_OFFSET, &[0, 0, 0, 0]);
         pci.mmio_read(base, DEVICE_CFG_OFFSET, &mut cfg4);
         assert_eq!(cfg4, [0xAA, 0xBB, 0xCC, 0xDD]);
         pci.mmio_write(base, DEVICE_CFG_OFFSET + 4, &[1, 2, 3, 4]);

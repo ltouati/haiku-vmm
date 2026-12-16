@@ -13,7 +13,7 @@ impl NVMMSystem {
     pub fn new() -> Result<Self> {
         if cfg!(not(any(target_os = "netbsd", target_os = "haiku"))) {
             return Err(anyhow::anyhow!(
-                "NVMM is only supported on NetBSD and Haiku. KVM support is not yet implemented."
+                "NVMM is only supported on RenkuOS (and NetBSD). KVM support is not yet implemented."
             ));
         }
         unsafe {

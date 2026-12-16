@@ -52,9 +52,13 @@ impl Channel {
         }
     }
 
+    fn elapsed_ticks(&self) -> u64 {
+        let elapsed_ns = self.count_load_time.elapsed().as_nanos();
+        ((elapsed_ns * u128::from(FREQUENCY)) / u128::from(NANOSECONDS_PER_SECOND)) as u64
+    }
+
     fn get_count(&self) -> u16 {
-        let elapsed_ns = self.count_load_time.elapsed().as_nanos() as u64;
-        let d = (elapsed_ns * FREQUENCY) / NANOSECONDS_PER_SECOND;
+        let d = self.elapsed_ticks();
 
         let count = u64::from(self.count);
         let counter_val = match self.mode {
@@ -88,8 +92,7 @@ impl Channel {
 
     #[must_use]
     pub fn get_out(&self) -> bool {
-        let elapsed_ns = self.count_load_time.elapsed().as_nanos() as u64;
-        let d = (elapsed_ns * FREQUENCY) / NANOSECONDS_PER_SECOND;
+        let d = self.elapsed_ticks();
         let count = u64::from(self.count);
 
         match self.mode {
@@ -114,8 +117,7 @@ impl Channel {
     }
 
     pub fn update_irq(&mut self) -> u64 {
-        let elapsed_ns = self.count_load_time.elapsed().as_nanos() as u64;
-        let d = (elapsed_ns * FREQUENCY) / NANOSECONDS_PER_SECOND;
+        let d = self.elapsed_ticks();
         let count = u64::from(self.count);
         if count == 0 {
             return 0;

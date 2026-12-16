@@ -17,6 +17,9 @@ pub struct Machine<B: HypervisorBackend> {
     pub(crate) raw: UnsafeCell<B::MachineHandle>,
     pub device_mgr: Arc<RwLock<IoManager>>,
     pub(crate) backend: Arc<B>,
+    /// Retained references to mapped guest memory so `Machine::drop` always runs
+    /// `nvmm_machine_destroy` before the underlying `MmapRegion`s are unmapped.
+    mapped_guest_mem: Vec<GuestMemoryMmap>,
     ivshmem_backings: Vec<IvshmemHostBacking>,
 }
 
@@ -36,6 +39,7 @@ impl<B: HypervisorBackend> Machine<B> {
             raw: UnsafeCell::new(raw),
             device_mgr: Arc::new(RwLock::new(IoManager::new())),
             backend,
+            mapped_guest_mem: Vec::new(),
             ivshmem_backings: Vec::new(),
         }
     }
@@ -59,15 +63,20 @@ impl<B: HypervisorBackend> Machine<B> {
             _id: id,
             machine: self,
             raw: vcpu_handle,
-            tid: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            tid: std::sync::Arc::new(std::sync::Mutex::new(0)),
+            local_tid: 0,
             halted: std::sync::Arc::new(std::sync::Mutex::new(false)),
             condvar: std::sync::Arc::new(std::sync::Condvar::new()),
             interrupt_request_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            dump_requested: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
     /// Maps memory regions defined in `GuestMemoryMmap` into the VM.
     pub fn map_guest_memory(&mut self, guest_memory: &GuestMemoryMmap) -> Result<()> {
+        // Retain backing before mapping so even a partial failure keeps mapped HVAs alive
+        // until `Machine::drop` calls `nvmm_machine_destroy`.
+        self.mapped_guest_mem.push(guest_memory.clone());
         for region in guest_memory.iter() {
             let base = region.start_addr().raw_value();
             let size = region.len() as usize;
@@ -101,7 +110,17 @@ impl<B: HypervisorBackend> Machine<B> {
 
     /// Maps an arbitrary host virtual address range into guest GPA space (`nvmm_hva_map` +
     /// `nvmm_gpa_map`), e.g. for IVSHMEM PCI BARs.
-    pub fn map_raw_memory(&mut self, hva: usize, gpa: u64, size: usize, prot: i32) -> Result<()> {
+    ///
+    /// # Safety
+    /// Caller must ensure `[hva, hva + size)` is a valid, page-aligned host mapping that
+    /// remains mapped for the entire lifetime of `self`.
+    pub unsafe fn map_raw_memory(
+        &mut self,
+        hva: usize,
+        gpa: u64,
+        size: usize,
+        prot: i32,
+    ) -> Result<()> {
         if unsafe { self.backend.hva_map(self.raw.get_mut(), hva, size) } != 0 {
             return Err(io::Error::last_os_error().into());
         }
@@ -116,11 +135,14 @@ impl<B: HypervisorBackend> Machine<B> {
     }
 
     /// Allocate and map an IVSHMEM host backing region at `gpa`, keeping ownership for the
-    /// lifetime of `Machine`. Returns the Haiku `area_id` on Haiku hosts (`None` elsewhere).
+    /// lifetime of `Machine` even if post-map RenkuOS area protection setup fails (preventing
+    /// `munmap` of an active NVMM mapping).
     pub fn map_ivshmem(&mut self, gpa: u64, size: usize) -> Result<Option<i32>> {
         let mut backing = IvshmemHostBacking::new(size)?;
-        let area_id = backing.map_into_machine(self, gpa)?;
+        let res = backing.map_into_machine(self, gpa);
+        // Retain backing once mapped (or harmlessly keep until drop) so `nvmm_machine_destroy`
+        // always precedes `munmap`.
         self.ivshmem_backings.push(backing);
-        Ok(area_id)
+        res
     }
 }
