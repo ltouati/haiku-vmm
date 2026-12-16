@@ -1,0 +1,1392 @@
+// SPDX-License-Identifier: MIT
+// Thin C++ `libbe.so` shim exposing Haiku BApplication / BWindow / BView / BBitmap /
+// BClipboard / BScreen / BDeskbar / get_key_map() and the native RSL VM Configuration
+// & Control Popup over a flat `extern "C"` ABI for Rust `rsl-gui`.
+// All protocol framing, XKB synthesis, IVSHMEM management, and daemon IPC live in Rust.
+
+#include <Application.h>
+#include <Bitmap.h>
+#include <Box.h>
+#include <Button.h>
+#include <CheckBox.h>
+#include <Clipboard.h>
+#include <ControlLook.h>
+#include <Deskbar.h>
+#include <Entry.h>
+#include <IconUtils.h>
+#include <InterfaceDefs.h>
+#include <LayoutBuilder.h>
+#include <Message.h>
+#include <Messenger.h>
+#include <Mime.h>
+#include <OS.h>
+#include <Screen.h>
+#include <SeparatorView.h>
+#include <Slider.h>
+#include <String.h>
+#include <StringView.h>
+#include <TextControl.h>
+#include <View.h>
+#include <Window.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+
+#include "rsl_icon_hvif.h"
+#include "rsl_tray_protocol.h"
+
+extern "C" {
+
+struct BeVmStatus {
+    int32_t state;            // 0=Stopped, 1=Running, 2=Paused
+    uint32_t memory_mib;
+    uint32_t cpus;
+    uint64_t idle_timeout_secs;
+    uint8_t net_enabled;
+    uint8_t balloon_enabled;
+    uint8_t share_enabled;
+    uint8_t gui_enabled;
+    const char* disk_path;
+    const char* kernel_path;
+    const char* busy_msg;
+    const char* notice_msg;
+};
+
+struct BeVmConfigEdit {
+    uint32_t memory_mib;
+    uint32_t cpus;
+    uint64_t idle_timeout_secs;
+    uint8_t net_enabled;
+    uint8_t balloon_enabled;
+    uint8_t share_enabled;
+    uint8_t gui_enabled;
+};
+
+struct BeCallbacks {
+    void* user_data;
+    void (*on_ready)(void* ud, uint32_t screen_w, uint32_t screen_h);
+    void (*on_pointer)(void* ud, uint32_t wid, uint8_t kind, float x, float y);
+    void (*on_button)(void* ud, uint32_t wid, uint32_t haiku_mask_btn, uint8_t pressed);
+    void (*on_key)(void* ud, uint32_t wid, int32_t haiku_key, uint32_t haiku_mods, uint8_t pressed);
+    void (*on_configure)(void* ud, uint32_t wid, uint32_t w, uint32_t h, uint8_t active);
+    uint8_t (*on_close_req)(void* ud, uint32_t wid);
+    void (*on_keymap_changed)(void* ud);
+    void (*on_clipboard_changed)(void* ud);
+    void (*on_tray_toggle_popup)(void* ud, float screen_x, float screen_y);
+    void (*on_vm_action)(void* ud, int32_t action);
+    void (*on_vm_set_config)(void* ud, const BeVmConfigEdit* cfg, uint8_t restart_if_running);
+};
+
+struct BeKeyMapRaw {
+    uint32_t caps_key;
+    uint32_t scroll_key;
+    uint32_t num_key;
+    uint32_t left_shift_key;
+    uint32_t right_shift_key;
+    uint32_t left_command_key;
+    uint32_t right_command_key;
+    uint32_t left_control_key;
+    uint32_t right_control_key;
+    uint32_t left_option_key;
+    uint32_t right_option_key;
+    uint32_t menu_key;
+    const int32_t* normal_map;
+    const int32_t* shift_map;
+    const int32_t* option_map;
+    const int32_t* option_shift_map;
+    const int32_t* caps_map;
+    const int32_t* caps_shift_map;
+    const int32_t* option_caps_map;
+    const int32_t* option_caps_shift_map;
+    int32_t acute_dead_trigger;
+    int32_t grave_dead_trigger;
+    int32_t circumflex_dead_trigger;
+    int32_t dieresis_dead_trigger;
+    int32_t tilde_dead_trigger;
+    uint32_t acute_tables;
+    uint32_t grave_tables;
+    uint32_t circumflex_tables;
+    uint32_t dieresis_tables;
+    uint32_t tilde_tables;
+    const uint8_t* chars;
+};
+
+struct BeAppHandle;
+
+}  // extern "C"
+
+namespace {
+
+constexpr uint32_t kMaxDim = 8192;
+constexpr uint8_t kPtrEnter = 0;
+constexpr uint8_t kPtrLeave = 1;
+constexpr uint8_t kPtrMotion = 2;
+constexpr uint8_t kPtrWheel = 3;
+
+constexpr uint32_t kMsgPopStart = 'PSrt';
+constexpr uint32_t kMsgPopPause = 'PPau';
+constexpr uint32_t kMsgPopRestart = 'PRst';
+constexpr uint32_t kMsgPopStop = 'PStp';
+constexpr uint32_t kMsgPopMemChanged = 'PMem';
+constexpr uint32_t kMsgPopCpuChanged = 'PCpu';
+constexpr uint32_t kMsgPopFieldEdited = 'PEdt';
+constexpr uint32_t kMsgPopSave = 'PSav';
+constexpr uint32_t kMsgPopApply = 'PApp';
+constexpr uint32_t kMsgPopClose = 'PCls';
+constexpr uint32_t kMsgPopUpdate = 'PUpd';
+
+struct OwnedVmStatus {
+    int32_t state = kVmStateStopped;
+    uint32_t memory_mib = 2048;
+    uint32_t cpus = 2;
+    uint64_t idle_timeout_secs = 0;
+    bool net_enabled = true;
+    bool balloon_enabled = true;
+    bool share_enabled = true;
+    bool gui_enabled = true;
+    std::string disk_path;
+    std::string kernel_path;
+    std::string busy_msg;
+    std::string notice_msg;
+
+    static OwnedVmStatus FromC(const BeVmStatus* s) {
+        OwnedVmStatus out;
+        if (s == nullptr) return out;
+        out.state = s->state;
+        out.memory_mib = s->memory_mib;
+        out.cpus = s->cpus;
+        out.idle_timeout_secs = s->idle_timeout_secs;
+        out.net_enabled = s->net_enabled != 0;
+        out.balloon_enabled = s->balloon_enabled != 0;
+        out.share_enabled = s->share_enabled != 0;
+        out.gui_enabled = s->gui_enabled != 0;
+        if (s->disk_path != nullptr) out.disk_path = s->disk_path;
+        if (s->kernel_path != nullptr) out.kernel_path = s->kernel_path;
+        if (s->busy_msg != nullptr) out.busy_msg = s->busy_msg;
+        if (s->notice_msg != nullptr) out.notice_msg = s->notice_msg;
+        return out;
+    }
+};
+
+const char* StateDisplayName(int32_t state) {
+    switch (state) {
+        case kVmStateRunning:
+            return "Running";
+        case kVmStatePaused:
+            return "Paused";
+        default:
+            return "Stopped";
+    }
+}
+
+rgb_color StateBadgeColor(int32_t state) {
+    switch (state) {
+        case kVmStateRunning:
+            return {46, 184, 98, 255};
+        case kVmStatePaused:
+            return {232, 152, 24, 255};
+        default:
+            return {135, 144, 156, 255};
+    }
+}
+
+class RslIconView : public BView {
+public:
+    explicit RslIconView(int32 side)
+        : BView("rsl_icon", B_WILL_DRAW), side_(std::max<int32>(16, side)) {
+        SetExplicitSize(BSize(static_cast<float>(side_ - 1), static_cast<float>(side_ - 1)));
+        bitmap_ = new BBitmap(
+            BRect(0, 0, static_cast<float>(side_ - 1), static_cast<float>(side_ - 1)),
+            B_RGBA32);
+        if (bitmap_->InitCheck() != B_OK
+            || BIconUtils::GetVectorIcon(kRslIconHvif, sizeof(kRslIconHvif), bitmap_) != B_OK) {
+            delete bitmap_;
+            bitmap_ = nullptr;
+        }
+    }
+
+    ~RslIconView() override {
+        delete bitmap_;
+        bitmap_ = nullptr;
+    }
+
+    void SetVmState(int32_t state) {
+        if (state_ != state) {
+            state_ = state;
+            Invalidate();
+        }
+    }
+
+    void AttachedToWindow() override {
+        BView::AttachedToWindow();
+        AdoptParentColors();
+        if (Parent() != nullptr) {
+            SetViewColor(Parent()->ViewColor());
+        }
+    }
+
+    void Draw(BRect) override {
+        BRect b = Bounds();
+        if (bitmap_ != nullptr) {
+            SetDrawingMode(B_OP_ALPHA);
+            SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
+            DrawBitmap(bitmap_, bitmap_->Bounds(), b);
+            SetDrawingMode(B_OP_COPY);
+        }
+        float r = std::max(4.0f, static_cast<float>(side_) * 0.14f);
+        BPoint c(b.right - r - 1.0f, b.bottom - r - 1.0f);
+        SetHighColor(20, 24, 30, 255);
+        FillEllipse(c, r + 1.2f, r + 1.2f);
+        SetHighColor(StateBadgeColor(state_));
+        FillEllipse(c, r, r);
+    }
+
+private:
+    int32 side_;
+    BBitmap* bitmap_ = nullptr;
+    int32_t state_ = kVmStateStopped;
+};
+
+class ShimView : public BView {
+public:
+    ShimView(uint32_t wid, BRect frame, BeCallbacks cb)
+        : BView(frame, "rsl_surface", B_FOLLOW_ALL, B_WILL_DRAW | B_FRAME_EVENTS | B_NAVIGABLE),
+          wid_(wid),
+          cb_(cb) {
+        SetViewColor(B_TRANSPARENT_COLOR);
+        AllocateBitmap(static_cast<uint32_t>(frame.IntegerWidth() + 1),
+                       static_cast<uint32_t>(frame.IntegerHeight() + 1));
+    }
+
+    ~ShimView() override {
+        if (bitmap_ != nullptr && Window() != nullptr) Sync();
+        delete bitmap_;
+        bitmap_ = nullptr;
+    }
+
+    void ApplyFrame(uint32_t buf_w, uint32_t buf_h, uint32_t dx, uint32_t dy,
+                    uint32_t dw, uint32_t dh, uint32_t src_stride,
+                    const uint8_t* pixels, size_t pixel_len) {
+        if (buf_w == 0 || buf_h == 0 || buf_w > kMaxDim || buf_h > kMaxDim) return;
+        if (bitmap_ == nullptr || buf_w != bmp_w_ || buf_h != bmp_h_) {
+            AllocateBitmap(buf_w, buf_h);
+        }
+        if (bitmap_ == nullptr || dw == 0 || dh == 0) return;
+        if (static_cast<uint64_t>(dx) + dw > bmp_w_
+            || static_cast<uint64_t>(dy) + dh > bmp_h_) {
+            return;
+        }
+        uint8_t* dst_base = static_cast<uint8_t*>(bitmap_->Bits());
+        int32 dst_bpr = bitmap_->BytesPerRow();
+        size_t copy_bytes = static_cast<size_t>(dw) * 4u;
+        size_t total_copy = copy_bytes * static_cast<size_t>(dh);
+        if (dx == 0 && dw == bmp_w_ && dst_bpr > 0
+            && src_stride == static_cast<uint32_t>(dst_bpr)
+            && copy_bytes == src_stride && total_copy <= pixel_len) {
+            uint8_t* dst_row = dst_base + static_cast<size_t>(dy) * static_cast<size_t>(dst_bpr);
+            std::memcpy(dst_row, pixels, total_copy);
+        } else {
+            for (uint32_t row = 0; row < dh; ++row) {
+                size_t src_off = static_cast<size_t>(row) * src_stride;
+                if (src_off + copy_bytes > pixel_len) break;
+                uint8_t* dst_row = dst_base
+                    + static_cast<size_t>(dy + row) * static_cast<size_t>(dst_bpr)
+                    + static_cast<size_t>(dx) * 4u;
+                std::memcpy(dst_row, pixels + src_off, copy_bytes);
+            }
+        }
+        BRect dirty(static_cast<float>(dx), static_cast<float>(dy),
+                    static_cast<float>(dx + dw - 1), static_cast<float>(dy + dh - 1));
+        DrawBitmapAsync(bitmap_, dirty, dirty);
+        Flush();
+    }
+
+    void Draw(BRect updateRect) override {
+        if (bitmap_ != nullptr) {
+            DrawBitmap(bitmap_, updateRect, updateRect);
+        } else {
+            SetHighColor(32, 32, 36);
+            FillRect(updateRect);
+        }
+    }
+
+    void MouseMoved(BPoint where, uint32 transit, const BMessage*) override {
+        if (transit == B_ENTERED_VIEW) {
+            cb_.on_pointer(cb_.user_data, wid_, kPtrEnter, where.x, where.y);
+        } else if (transit == B_EXITED_VIEW) {
+            cb_.on_pointer(cb_.user_data, wid_, kPtrLeave, where.x, where.y);
+        } else if (transit == B_INSIDE_VIEW) {
+            cb_.on_pointer(cb_.user_data, wid_, kPtrMotion, where.x, where.y);
+        }
+    }
+
+    void MouseDown(BPoint where) override {
+        MakeFocus(true);
+        BMessage* cur = Window() ? Window()->CurrentMessage() : nullptr;
+        int32 buttons = B_PRIMARY_MOUSE_BUTTON;
+        if (cur != nullptr) cur->FindInt32("buttons", &buttons);
+        uint32_t prev = buttons_down_;
+        uint32_t now = static_cast<uint32_t>(buttons);
+        buttons_down_ = now;
+        cb_.on_pointer(cb_.user_data, wid_, kPtrMotion, where.x, where.y);
+        EmitButtons(prev, now);
+    }
+
+    void MouseUp(BPoint) override {
+        BMessage* cur = Window() ? Window()->CurrentMessage() : nullptr;
+        int32 buttons = 0;
+        if (cur != nullptr) cur->FindInt32("buttons", &buttons);
+        uint32_t prev = buttons_down_;
+        uint32_t now = static_cast<uint32_t>(buttons);
+        buttons_down_ = now;
+        EmitButtons(prev, now);
+    }
+
+    void MessageReceived(BMessage* msg) override {
+        switch (msg->what) {
+            case B_MOUSE_WHEEL_CHANGED: {
+                float dx = 0.0f, dy = 0.0f;
+                msg->FindFloat("be:wheel_delta_x", &dx);
+                msg->FindFloat("be:wheel_delta_y", &dy);
+                cb_.on_pointer(cb_.user_data, wid_, kPtrWheel, dx * 15.0f, dy * 15.0f);
+                return;
+            }
+            case B_KEY_DOWN:
+            case B_KEY_UP:
+            case B_UNMAPPED_KEY_DOWN:
+            case B_UNMAPPED_KEY_UP: {
+                int32 repeat_count = 0;
+                bool pressed = (msg->what == B_KEY_DOWN || msg->what == B_UNMAPPED_KEY_DOWN);
+                if (pressed && msg->FindInt32("be:key_repeat", &repeat_count) == B_OK
+                    && repeat_count > 0) {
+                    return;
+                }
+                int32 raw_key = 0, raw_mods = 0;
+                msg->FindInt32("key", &raw_key);
+                msg->FindInt32("modifiers", &raw_mods);
+                cb_.on_key(cb_.user_data, wid_, raw_key, static_cast<uint32_t>(raw_mods),
+                           pressed ? 1 : 0);
+                return;
+            }
+            default:
+                BView::MessageReceived(msg);
+        }
+    }
+
+private:
+    void AllocateBitmap(uint32_t w, uint32_t h) {
+        if (bitmap_ != nullptr && Window() != nullptr) Sync();
+        delete bitmap_;
+        bitmap_ = nullptr;
+        bmp_w_ = 0;
+        bmp_h_ = 0;
+        if (w == 0 || h == 0 || w > kMaxDim || h > kMaxDim) return;
+        BRect bounds(0, 0, static_cast<float>(w - 1), static_cast<float>(h - 1));
+        bitmap_ = new BBitmap(bounds, B_RGB32);
+        if (bitmap_->InitCheck() != B_OK) {
+            delete bitmap_;
+            bitmap_ = nullptr;
+            return;
+        }
+        std::memset(bitmap_->Bits(), 0x20, static_cast<size_t>(bitmap_->BitsLength()));
+        bmp_w_ = w;
+        bmp_h_ = h;
+    }
+
+    void EmitButtons(uint32_t prev, uint32_t now) {
+        constexpr uint32_t kMasks[3] = {
+            B_PRIMARY_MOUSE_BUTTON,
+            B_SECONDARY_MOUSE_BUTTON,
+            B_TERTIARY_MOUSE_BUTTON,
+        };
+        for (uint32_t m : kMasks) {
+            bool was = (prev & m) != 0;
+            bool is = (now & m) != 0;
+            if (was != is) {
+                cb_.on_button(cb_.user_data, wid_, m, is ? 1 : 0);
+            }
+        }
+    }
+
+    uint32_t wid_;
+    BeCallbacks cb_;
+    BBitmap* bitmap_ = nullptr;
+    uint32_t bmp_w_ = 0;
+    uint32_t bmp_h_ = 0;
+    uint32_t buttons_down_ = 0;
+};
+
+class ShimApp;
+
+class ShimWindow : public BWindow {
+public:
+    ShimWindow(ShimApp* app, uint32_t wid, uint32_t w, uint32_t h, const char* title, BeCallbacks cb)
+        : BWindow(InitialFrame(wid, w, h),
+                  (title != nullptr && title[0] != '\0') ? title : "Linux App",
+                  B_TITLED_WINDOW, B_ASYNCHRONOUS_CONTROLS),
+          app_(app),
+          wid_(wid),
+          cb_(cb) {
+        view_ = new ShimView(wid_, Bounds(), cb_);
+        AddChild(view_);
+        view_->MakeFocus(true);
+    }
+
+    ShimView* SurfaceView() const { return view_; }
+    void AllowClose() { force_close_ = true; }
+
+    void FrameResized(float newW, float newH) override {
+        cb_.on_configure(cb_.user_data, wid_,
+                         static_cast<uint32_t>(std::max(1.0f, newW + 1.0f)),
+                         static_cast<uint32_t>(std::max(1.0f, newH + 1.0f)),
+                         IsActive() ? 1 : 0);
+    }
+
+    void WindowActivated(bool active) override {
+        if (active) cb_.on_keymap_changed(cb_.user_data);
+        BRect b = Bounds();
+        cb_.on_configure(cb_.user_data, wid_,
+                         static_cast<uint32_t>(std::max(1.0f, b.Width() + 1.0f)),
+                         static_cast<uint32_t>(std::max(1.0f, b.Height() + 1.0f)),
+                         active ? 1 : 0);
+    }
+
+    bool QuitRequested() override;
+
+private:
+    static BRect InitialFrame(uint32_t wid, uint32_t width, uint32_t height) {
+        BScreen screen(B_MAIN_SCREEN_ID);
+        BRect sf = screen.Frame();
+        uint32_t max_w = kMaxDim, max_h = kMaxDim;
+        if (sf.IsValid()) {
+            max_w = static_cast<uint32_t>(std::max(320.0f, sf.Width() - 60.0f));
+            max_h = static_cast<uint32_t>(std::max(240.0f, sf.Height() - 88.0f));
+        }
+        uint32_t w = std::clamp(width, 64u, max_w);
+        uint32_t h = std::clamp(height, 64u, max_h);
+        float ox = 40.0f + static_cast<float>((wid % 6u) * 28u);
+        float oy = 36.0f + static_cast<float>((wid % 6u) * 28u);
+        if (sf.IsValid()) {
+            if (ox + static_cast<float>(w) > sf.right - 8.0f) {
+                ox = std::max(8.0f, sf.right - static_cast<float>(w) - 8.0f);
+            }
+            if (oy + static_cast<float>(h) > sf.bottom - 8.0f) {
+                oy = std::max(32.0f, sf.bottom - static_cast<float>(h) - 8.0f);
+            }
+        }
+        return BRect(ox, oy, ox + static_cast<float>(w - 1), oy + static_cast<float>(h - 1));
+    }
+
+    ShimApp* app_;
+    uint32_t wid_;
+    BeCallbacks cb_;
+    ShimView* view_ = nullptr;
+    bool force_close_ = false;
+};
+
+class ConfigPopupWindow : public BWindow {
+public:
+    ConfigPopupWindow(ShimApp* app, BeCallbacks cb, const OwnedVmStatus& initial,
+                      BPoint anchorPt)
+        : BWindow(BRect(100, 100, 520, 480), "RSL Linux VM",
+                  B_TITLED_WINDOW_LOOK, B_NORMAL_WINDOW_FEEL,
+                  B_NOT_RESIZABLE | B_NOT_ZOOMABLE | B_AUTO_UPDATE_SIZE_LIMITS
+                      | B_ASYNCHRONOUS_CONTROLS | B_CLOSE_ON_ESCAPE),
+          app_(app),
+          cb_(cb) {
+        // Query host RAM and CPU limits for safe slider bounds.
+        system_info sys{};
+        max_mem_mib_ = 8192;
+        max_cpus_ = 8;
+        if (get_system_info(&sys) == B_OK) {
+            uint64_t host_mib =
+                (static_cast<uint64_t>(sys.max_pages) * B_PAGE_SIZE) / (1024ULL * 1024ULL);
+            uint64_t cap = std::clamp<uint64_t>((host_mib * 3) / 4, 512, 32768);
+            cap = (cap / 128) * 128;
+            max_mem_mib_ = static_cast<uint32_t>(std::max<uint64_t>(512, cap));
+            max_cpus_ = std::clamp<uint32_t>(static_cast<uint32_t>(sys.cpu_count), 1u, 15u);
+        }
+        if (initial.memory_mib > max_mem_mib_) {
+            max_mem_mib_ = ((initial.memory_mib + 127) / 128) * 128;
+        }
+        if (initial.cpus > max_cpus_) {
+            max_cpus_ = std::min<uint32_t>(initial.cpus, 15u);
+        }
+
+        // Header banner: HVIF icon + title + live state string.
+        icon_view_ = new RslIconView(40);
+        auto* title_view = new BStringView("title", "Renku Subsystem for Linux");
+        title_view->SetFont(be_bold_font);
+        status_view_ = new BStringView("status", "Status: Stopped");
+
+        // VM Lifecycle buttons.
+        start_btn_ = new BButton("start", "Start", new BMessage(kMsgPopStart));
+        pause_btn_ = new BButton("pause", "Pause", new BMessage(kMsgPopPause));
+        restart_btn_ = new BButton("restart", "Restart", new BMessage(kMsgPopRestart));
+        stop_btn_ = new BButton("stop", "Stop", new BMessage(kMsgPopStop));
+
+        // Resources BBox.
+        auto* res_box = new BBox("resources_box");
+        res_box->SetLabel("Resources");
+
+        int32 min_mem_step = 2;  // 256 MiB
+        int32 max_mem_step = std::max<int32>(4, static_cast<int32>(max_mem_mib_ / 128));
+        mem_slider_ = new BSlider("mem_slider", "Memory: 2048 MiB",
+                                  new BMessage(kMsgPopMemChanged),
+                                  min_mem_step, max_mem_step, B_HORIZONTAL);
+        mem_slider_->SetModificationMessage(new BMessage(kMsgPopMemChanged));
+        mem_slider_->SetHashMarks(B_HASH_MARKS_BOTTOM);
+        mem_slider_->SetHashMarkCount(std::min<int32>(9, max_mem_step - min_mem_step + 1));
+        BString max_mem_lbl;
+        max_mem_lbl.SetToFormat("%" B_PRIu32 " MiB", max_mem_mib_);
+        mem_slider_->SetLimitLabels("256 MiB", max_mem_lbl.String());
+        mem_slider_->SetExplicitMinSize(BSize(340.0f, B_SIZE_UNSET));
+
+        cpu_slider_ = new BSlider("cpu_slider", "CPU Cores: 2",
+                                  new BMessage(kMsgPopCpuChanged),
+                                  1, static_cast<int32>(max_cpus_), B_HORIZONTAL);
+        cpu_slider_->SetModificationMessage(new BMessage(kMsgPopCpuChanged));
+        cpu_slider_->SetHashMarks(B_HASH_MARKS_BOTTOM);
+        cpu_slider_->SetHashMarkCount(static_cast<int32>(std::min<uint32_t>(max_cpus_, 8u)));
+        BString max_cpu_lbl;
+        max_cpu_lbl.SetToFormat("%" B_PRIu32, max_cpus_);
+        cpu_slider_->SetLimitLabels("1", max_cpu_lbl.String());
+
+        idle_ctrl_ = new BTextControl("idle_ctrl", "Idle auto-shutdown (sec, 0 = off):",
+                                      "0", new BMessage(kMsgPopFieldEdited));
+        idle_ctrl_->SetModificationMessage(new BMessage(kMsgPopFieldEdited));
+
+        float pad = be_control_look->DefaultItemSpacing();
+        BLayoutBuilder::Group<>(res_box, B_VERTICAL, pad * 0.7f)
+            .SetInsets(pad, pad * 2.0f, pad, pad)
+            .Add(mem_slider_)
+            .Add(cpu_slider_)
+            .Add(idle_ctrl_);
+
+        // Devices & Integration BBox.
+        auto* dev_box = new BBox("devices_box");
+        dev_box->SetLabel("Devices & Integration");
+
+        net_cb_ = new BCheckBox("net_cb", "User-mode networking",
+                                new BMessage(kMsgPopFieldEdited));
+        balloon_cb_ = new BCheckBox("balloon_cb", "VirtIO memory balloon",
+                                    new BMessage(kMsgPopFieldEdited));
+        share_cb_ = new BCheckBox("share_cb", "Share host /boot drive",
+                                  new BMessage(kMsgPopFieldEdited));
+        gui_cb_ = new BCheckBox("gui_cb", "GUI window bridge",
+                                new BMessage(kMsgPopFieldEdited));
+
+        BLayoutBuilder::Grid<>(dev_box, pad, pad * 0.5f)
+            .SetInsets(pad, pad * 2.0f, pad, pad)
+            .Add(net_cb_, 0, 0)
+            .Add(balloon_cb_, 1, 0)
+            .Add(share_cb_, 0, 1)
+            .Add(gui_cb_, 1, 1);
+
+        // Notice / disk info line.
+        notice_view_ = new BStringView("notice", "");
+        notice_view_->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, B_SIZE_UNSET));
+
+        // Bottom actions.
+        save_btn_ = new BButton("save", "Save", new BMessage(kMsgPopSave));
+        apply_btn_ = new BButton("apply", "Apply & Restart", new BMessage(kMsgPopApply));
+        close_btn_ = new BButton("close", "Close", new BMessage(kMsgPopClose));
+
+        BLayoutBuilder::Group<>(this, B_VERTICAL, pad)
+            .SetInsets(B_USE_WINDOW_INSETS)
+            .AddGroup(B_HORIZONTAL, pad)
+                .Add(icon_view_)
+                .AddGroup(B_VERTICAL, 2.0f)
+                    .Add(title_view)
+                    .Add(status_view_)
+                .End()
+                .AddGlue()
+            .End()
+            .Add(new BSeparatorView(B_HORIZONTAL))
+            .AddGroup(B_HORIZONTAL, pad * 0.7f)
+                .Add(start_btn_)
+                .Add(pause_btn_)
+                .Add(restart_btn_)
+                .Add(stop_btn_)
+            .End()
+            .Add(res_box)
+            .Add(dev_box)
+            .Add(notice_view_)
+            .AddGroup(B_HORIZONTAL, pad * 0.7f)
+                .AddGlue()
+                .Add(save_btn_)
+                .Add(apply_btn_)
+                .Add(close_btn_)
+            .End();
+
+        ApplyStatus(initial, true);
+        PositionNearAnchor(anchorPt);
+    }
+
+    void ApplyStatus(const OwnedVmStatus& st, bool force_controls) {
+        current_ = st;
+        icon_view_->SetVmState(st.state);
+
+        BString status_txt;
+        if (!st.busy_msg.empty()) {
+            status_txt.SetToFormat("Status: %s", st.busy_msg.c_str());
+        } else {
+            status_txt.SetToFormat("Status: %s  (%" B_PRIu32 " MiB, %" B_PRIu32 " %s)",
+                                   StateDisplayName(st.state), st.memory_mib, st.cpus,
+                                   st.cpus == 1 ? "core" : "cores");
+        }
+        status_view_->SetText(status_txt.String());
+
+        bool busy = !st.busy_msg.empty();
+        start_btn_->SetEnabled(!busy && st.state == kVmStateStopped);
+        pause_btn_->SetLabel(st.state == kVmStatePaused ? "Resume" : "Pause");
+        pause_btn_->SetEnabled(!busy && st.state != kVmStateStopped);
+        restart_btn_->SetEnabled(!busy && st.state != kVmStateStopped);
+        stop_btn_->SetEnabled(!busy && st.state != kVmStateStopped);
+
+        if (force_controls || !dirty_) {
+            syncing_controls_ = true;
+            uint32_t mem = st.memory_mib > 0 ? st.memory_mib : 2048;
+            int32 mem_step = std::clamp<int32>(
+                static_cast<int32>((mem + 64) / 128), 2,
+                static_cast<int32>(max_mem_mib_ / 128));
+            mem_slider_->SetValue(mem_step);
+            UpdateMemoryLabel(static_cast<uint32_t>(mem_step) * 128u);
+
+            int32 cpus = std::clamp<int32>(
+                static_cast<int32>(st.cpus > 0 ? st.cpus : 1), 1,
+                static_cast<int32>(max_cpus_));
+            cpu_slider_->SetValue(cpus);
+            UpdateCpuLabel(static_cast<uint32_t>(cpus));
+
+            BString idle_str;
+            idle_str.SetToFormat("%" B_PRIu64, static_cast<uint64>(st.idle_timeout_secs));
+            idle_ctrl_->SetText(idle_str.String());
+
+            net_cb_->SetValue(st.net_enabled ? B_CONTROL_ON : B_CONTROL_OFF);
+            balloon_cb_->SetValue(st.balloon_enabled ? B_CONTROL_ON : B_CONTROL_OFF);
+            share_cb_->SetValue(st.share_enabled ? B_CONTROL_ON : B_CONTROL_OFF);
+            gui_cb_->SetValue(st.gui_enabled ? B_CONTROL_ON : B_CONTROL_OFF);
+            dirty_ = false;
+            syncing_controls_ = false;
+        }
+
+        save_btn_->SetEnabled(!busy && dirty_);
+        apply_btn_->SetEnabled(!busy && dirty_ && st.state != kVmStateStopped);
+
+        if (!st.notice_msg.empty()) {
+            notice_view_->SetText(st.notice_msg.c_str());
+        } else if (dirty_ && st.state != kVmStateStopped) {
+            notice_view_->SetText("Unsaved changes — click Apply & Restart to activate now.");
+        } else if (dirty_) {
+            notice_view_->SetText("Unsaved changes — click Save to persist.");
+        } else if (!st.disk_path.empty()) {
+            BString info;
+            info.SetToFormat("Disk: %s", st.disk_path.c_str());
+            notice_view_->SetText(info.String());
+        } else {
+            notice_view_->SetText("");
+        }
+    }
+
+    void MessageReceived(BMessage* msg) override {
+        switch (msg->what) {
+            case kMsgPopStart:
+                EmitAction(kVmActionStart);
+                return;
+            case kMsgPopPause:
+                EmitAction(current_.state == kVmStatePaused ? kVmActionResume : kVmActionPause);
+                return;
+            case kMsgPopRestart:
+                EmitAction(kVmActionRestart);
+                return;
+            case kMsgPopStop:
+                EmitAction(kVmActionStop);
+                return;
+            case kMsgPopMemChanged:
+                UpdateMemoryLabel(static_cast<uint32_t>(mem_slider_->Value()) * 128u);
+                SyncDirtyState();
+                return;
+            case kMsgPopCpuChanged:
+                UpdateCpuLabel(static_cast<uint32_t>(cpu_slider_->Value()));
+                SyncDirtyState();
+                return;
+            case kMsgPopFieldEdited:
+                SyncDirtyState();
+                return;
+            case kMsgPopSave:
+                EmitSetConfig(false);
+                return;
+            case kMsgPopApply:
+                EmitSetConfig(true);
+                return;
+            case kMsgPopClose:
+                PostMessage(B_QUIT_REQUESTED);
+                return;
+            case kMsgPopUpdate: {
+                OwnedVmStatus snap;
+                msg->FindInt32("state", &snap.state);
+                msg->FindUInt32("memory_mib", &snap.memory_mib);
+                msg->FindUInt32("cpus", &snap.cpus);
+                uint64 idle = 0;
+                if (msg->FindUInt64("idle", &idle) == B_OK) snap.idle_timeout_secs = idle;
+                msg->FindBool("net", &snap.net_enabled);
+                msg->FindBool("balloon", &snap.balloon_enabled);
+                msg->FindBool("share", &snap.share_enabled);
+                msg->FindBool("gui", &snap.gui_enabled);
+                const char* s = nullptr;
+                if (msg->FindString("disk", &s) == B_OK && s != nullptr) snap.disk_path = s;
+                if (msg->FindString("kernel", &s) == B_OK && s != nullptr) snap.kernel_path = s;
+                if (msg->FindString("busy", &s) == B_OK && s != nullptr) snap.busy_msg = s;
+                if (msg->FindString("notice", &s) == B_OK && s != nullptr) snap.notice_msg = s;
+                ApplyStatus(snap, false);
+                return;
+            }
+            default:
+                BWindow::MessageReceived(msg);
+        }
+    }
+
+    bool QuitRequested() override;
+
+private:
+    void PositionNearAnchor(BPoint anchorPt) {
+        Layout(true);
+        BScreen screen(B_MAIN_SCREEN_ID);
+        BRect sf = screen.Frame();
+        if (!sf.IsValid()) {
+            MoveTo(100.0f, 80.0f);
+            return;
+        }
+
+        BSize minSz = GetLayout() != nullptr ? GetLayout()->MinSize() : BSize(420, 380);
+        float max_w = std::max(420.0f, sf.Width() - 48.0f);
+        float max_h = std::max(360.0f, sf.Height() - 96.0f);
+        float w = std::clamp(minSz.width, 400.0f, max_w);
+        float h = std::clamp(minSz.height, 340.0f, max_h);
+        ResizeTo(w, h);
+
+        BDeskbar deskbar;
+        BRect df = deskbar.Frame();
+        bool has_deskbar = df.IsValid() && df.Width() > 0.0f && df.Height() > 0.0f;
+
+        // Default anchor: right next to the Deskbar tray when no explicit click point was given.
+        BPoint anchor = anchorPt;
+        if (anchor.x < 0.0f || anchor.y < 0.0f) {
+            if (has_deskbar) {
+                anchor = BPoint(df.right - 24.0f, (df.top + df.bottom) * 0.5f);
+            } else {
+                anchor = BPoint(sf.right - 24.0f, sf.top + 24.0f);
+            }
+        }
+
+        bool bottom_half = anchor.y > (sf.top + sf.bottom) * 0.5f;
+        bool right_half = anchor.x > (sf.left + sf.right) * 0.5f;
+
+        float x = right_half ? (anchor.x - w) : (anchor.x + 12.0f);
+        float bottom_limit = sf.bottom - 16.0f;
+        if (has_deskbar && df.top > (sf.top + sf.bottom) * 0.5f) {
+            bottom_limit = std::min(bottom_limit, df.top - 12.0f);
+        }
+        float y = bottom_half ? (bottom_limit - h) : (anchor.y + 28.0f);
+
+        if (x < sf.left + 12.0f) x = sf.left + 12.0f;
+        if (x + w > sf.right - 12.0f) x = std::max(sf.left + 12.0f, sf.right - w - 12.0f);
+        if (y + h > bottom_limit) y = std::max(sf.top + 32.0f, bottom_limit - h);
+        if (y < sf.top + 32.0f) y = sf.top + 32.0f;
+        MoveTo(x, y);
+    }
+
+    void UpdateMemoryLabel(uint32_t mib) {
+        BString lbl;
+        lbl.SetToFormat("Memory: %" B_PRIu32 " MiB", mib);
+        mem_slider_->SetLabel(lbl.String());
+    }
+
+    void UpdateCpuLabel(uint32_t cpus) {
+        BString lbl;
+        lbl.SetToFormat("CPU Cores: %" B_PRIu32, cpus);
+        cpu_slider_->SetLabel(lbl.String());
+    }
+
+    uint64_t ParseIdleText() const {
+        const char* idle_txt = idle_ctrl_->Text();
+        if (idle_txt == nullptr || idle_txt[0] == '\0') return 0;
+        char* endp = nullptr;
+        unsigned long long v = std::strtoull(idle_txt, &endp, 10);
+        return (endp != idle_txt) ? static_cast<uint64_t>(v) : current_.idle_timeout_secs;
+    }
+
+    void SyncDirtyState() {
+        if (syncing_controls_) return;
+        uint32_t cur_mem = current_.memory_mib > 0 ? current_.memory_mib : 2048;
+        int32 expected_mem_step = std::clamp<int32>(
+            static_cast<int32>((cur_mem + 64) / 128), 2,
+            static_cast<int32>(max_mem_mib_ / 128));
+        int32 expected_cpus = std::clamp<int32>(
+            static_cast<int32>(current_.cpus > 0 ? current_.cpus : 1), 1,
+            static_cast<int32>(max_cpus_));
+
+        bool changed = (mem_slider_->Value() != expected_mem_step)
+            || (cpu_slider_->Value() != expected_cpus)
+            || (ParseIdleText() != current_.idle_timeout_secs)
+            || ((net_cb_->Value() == B_CONTROL_ON) != current_.net_enabled)
+            || ((balloon_cb_->Value() == B_CONTROL_ON) != current_.balloon_enabled)
+            || ((share_cb_->Value() == B_CONTROL_ON) != current_.share_enabled)
+            || ((gui_cb_->Value() == B_CONTROL_ON) != current_.gui_enabled);
+
+        dirty_ = changed;
+        bool busy = !current_.busy_msg.empty();
+        save_btn_->SetEnabled(!busy && dirty_);
+        apply_btn_->SetEnabled(!busy && dirty_ && current_.state != kVmStateStopped);
+        if (dirty_ && current_.state != kVmStateStopped) {
+            notice_view_->SetText("Unsaved changes — click Apply & Restart to activate now.");
+        } else if (dirty_) {
+            notice_view_->SetText("Unsaved changes — click Save to persist.");
+        } else if (!current_.notice_msg.empty()) {
+            notice_view_->SetText(current_.notice_msg.c_str());
+        } else if (!current_.disk_path.empty()) {
+            BString info;
+            info.SetToFormat("Disk: %s", current_.disk_path.c_str());
+            notice_view_->SetText(info.String());
+        } else {
+            notice_view_->SetText("");
+        }
+    }
+
+    void EmitAction(int32_t action) {
+        if (cb_.on_vm_action != nullptr) {
+            cb_.on_vm_action(cb_.user_data, action);
+        }
+    }
+
+    void EmitSetConfig(bool restart_if_running) {
+        if (cb_.on_vm_set_config == nullptr) return;
+        BeVmConfigEdit edit{};
+        edit.memory_mib = static_cast<uint32_t>(std::max<int32>(2, mem_slider_->Value())) * 128u;
+        edit.cpus = static_cast<uint32_t>(std::max<int32>(1, cpu_slider_->Value()));
+        const char* idle_txt = idle_ctrl_->Text();
+        if (idle_txt != nullptr && idle_txt[0] != '\0') {
+            char* endp = nullptr;
+            unsigned long long v = std::strtoull(idle_txt, &endp, 10);
+            if (endp != idle_txt) {
+                edit.idle_timeout_secs = static_cast<uint64_t>(v);
+            }
+        }
+        edit.net_enabled = (net_cb_->Value() == B_CONTROL_ON) ? 1 : 0;
+        edit.balloon_enabled = (balloon_cb_->Value() == B_CONTROL_ON) ? 1 : 0;
+        edit.share_enabled = (share_cb_->Value() == B_CONTROL_ON) ? 1 : 0;
+        edit.gui_enabled = (gui_cb_->Value() == B_CONTROL_ON) ? 1 : 0;
+        dirty_ = false;
+        cb_.on_vm_set_config(cb_.user_data, &edit, restart_if_running ? 1 : 0);
+    }
+
+    ShimApp* app_;
+    BeCallbacks cb_;
+    OwnedVmStatus current_;
+    uint32_t max_mem_mib_ = 8192;
+    uint32_t max_cpus_ = 8;
+    bool dirty_ = false;
+    bool syncing_controls_ = false;
+
+    RslIconView* icon_view_ = nullptr;
+    BStringView* status_view_ = nullptr;
+    BButton* start_btn_ = nullptr;
+    BButton* pause_btn_ = nullptr;
+    BButton* restart_btn_ = nullptr;
+    BButton* stop_btn_ = nullptr;
+    BSlider* mem_slider_ = nullptr;
+    BSlider* cpu_slider_ = nullptr;
+    BTextControl* idle_ctrl_ = nullptr;
+    BCheckBox* net_cb_ = nullptr;
+    BCheckBox* balloon_cb_ = nullptr;
+    BCheckBox* share_cb_ = nullptr;
+    BCheckBox* gui_cb_ = nullptr;
+    BStringView* notice_view_ = nullptr;
+    BButton* save_btn_ = nullptr;
+    BButton* apply_btn_ = nullptr;
+    BButton* close_btn_ = nullptr;
+};
+
+class ShimApp : public BApplication {
+public:
+    explicit ShimApp(BeCallbacks cb)
+        : BApplication(kRslGuiSignature), cb_(cb) {}
+
+    ~ShimApp() override {
+        RemoveFromDeskbar();
+        CloseConfigPopup();
+        StopClipboardWatch();
+        DestroyAllWindows();
+    }
+
+    void ReadyToRun() override {
+        // Ensure our own binary's HVIF icon & MIME info are registered for Tracker.
+        image_info self_img{};
+        int32 cookie = 0;
+        if (get_next_image_info(B_CURRENT_TEAM, &cookie, &self_img) == B_OK) {
+            update_mime_info(self_img.name, 0, 1, B_UPDATE_MIME_INFO_FORCE_KEEP_TYPE);
+        }
+
+        uint32_t sw = 1920, sh = 1080;
+        BScreen screen(B_MAIN_SCREEN_ID);
+        BRect f = screen.Frame();
+        if (f.IsValid()) {
+            sw = static_cast<uint32_t>(std::max(640.0f, f.Width() + 1.0f));
+            sh = static_cast<uint32_t>(std::max(480.0f, f.Height() + 1.0f));
+        }
+        if (be_clipboard != nullptr && be_clipboard->StartWatching(BMessenger(this)) == B_OK) {
+            watching_clipboard_ = true;
+        }
+        cb_.on_ready(cb_.user_data, sw, sh);
+    }
+
+    bool QuitRequested() override {
+        RemoveFromDeskbar();
+        CloseConfigPopup();
+        StopClipboardWatch();
+        DestroyAllWindows();
+        return true;
+    }
+
+    void MessageReceived(BMessage* msg) override {
+        switch (msg->what) {
+            case B_KEY_MAP_LOADED:
+                cb_.on_keymap_changed(cb_.user_data);
+                return;
+            case B_CLIPBOARD_CHANGED:
+                cb_.on_clipboard_changed(cb_.user_data);
+                return;
+            case kMsgTrayRegister: {
+                BMessenger tray;
+                if (msg->FindMessenger("tray", &tray) == B_OK && tray.IsValid()) {
+                    OwnedVmStatus snap;
+                    {
+                        std::lock_guard<std::mutex> lock(tray_mu_);
+                        tray_messenger_ = tray;
+                        has_tray_messenger_ = true;
+                        snap = last_status_;
+                    }
+                    PushStatusToTray(tray, snap);
+                }
+                return;
+            }
+            case kMsgToggleConfigPopup: {
+                BPoint where(-1.0f, -1.0f);
+                msg->FindPoint("where", &where);
+                if (cb_.on_tray_toggle_popup != nullptr) {
+                    cb_.on_tray_toggle_popup(cb_.user_data, where.x, where.y);
+                }
+                return;
+            }
+            case kMsgVmAction: {
+                int32 action = -1;
+                if (msg->FindInt32("action", &action) == B_OK && cb_.on_vm_action != nullptr) {
+                    cb_.on_vm_action(cb_.user_data, action);
+                }
+                return;
+            }
+            default:
+                BApplication::MessageReceived(msg);
+        }
+    }
+
+    void InstallInDeskbar(const char* tray_addon_path) {
+        if (tray_addon_path == nullptr || tray_addon_path[0] == '\0') return;
+        update_mime_info(tray_addon_path, 0, 1, B_UPDATE_MIME_INFO_FORCE_UPDATE_ALL);
+        create_app_meta_mime(tray_addon_path, 0, 1, 1);
+
+        BDeskbar deskbar;
+        if (!deskbar.IsRunning()) return;
+        if (deskbar.HasItem(kRslTrayReplicantName)) {
+            deskbar_installed_ = true;
+            return;
+        }
+        entry_ref ref;
+        if (get_ref_for_path(tray_addon_path, &ref) == B_OK) {
+            if (deskbar.AddItem(&ref) == B_OK) {
+                deskbar_installed_ = true;
+            }
+        }
+    }
+
+    void RemoveFromDeskbar() {
+        if (!deskbar_installed_) return;
+        deskbar_installed_ = false;
+        BDeskbar deskbar;
+        if (deskbar.IsRunning() && deskbar.HasItem(kRslTrayReplicantName)) {
+            deskbar.RemoveItem(kRslTrayReplicantName);
+        }
+    }
+
+    void UpdateVmStatus(const BeVmStatus* raw) {
+        OwnedVmStatus snap = OwnedVmStatus::FromC(raw);
+        BMessenger tray;
+        bool send_tray = false;
+        {
+            std::lock_guard<std::mutex> lock(tray_mu_);
+            last_status_ = snap;
+            if (has_tray_messenger_ && tray_messenger_.IsValid()) {
+                tray = tray_messenger_;
+                send_tray = true;
+            }
+        }
+        if (send_tray) {
+            PushStatusToTray(tray, snap);
+        }
+
+        BMessenger popup_msgr;
+        bool send_popup = false;
+        {
+            std::lock_guard<std::mutex> lock(popup_mu_);
+            if (has_popup_messenger_ && popup_messenger_.IsValid()) {
+                popup_msgr = popup_messenger_;
+                send_popup = true;
+            }
+        }
+        if (send_popup) {
+            BMessage upd(kMsgPopUpdate);
+            upd.AddInt32("state", snap.state);
+            upd.AddUInt32("memory_mib", snap.memory_mib);
+            upd.AddUInt32("cpus", snap.cpus);
+            upd.AddUInt64("idle", snap.idle_timeout_secs);
+            upd.AddBool("net", snap.net_enabled);
+            upd.AddBool("balloon", snap.balloon_enabled);
+            upd.AddBool("share", snap.share_enabled);
+            upd.AddBool("gui", snap.gui_enabled);
+            upd.AddString("disk", snap.disk_path.c_str());
+            upd.AddString("kernel", snap.kernel_path.c_str());
+            upd.AddString("busy", snap.busy_msg.c_str());
+            upd.AddString("notice", snap.notice_msg.c_str());
+            popup_msgr.SendMessage(&upd);
+        }
+    }
+
+    void ToggleConfigPopup(float screen_x, float screen_y, const BeVmStatus* raw) {
+        OwnedVmStatus snap = OwnedVmStatus::FromC(raw);
+        {
+            std::lock_guard<std::mutex> lock(tray_mu_);
+            last_status_ = snap;
+        }
+
+        BMessenger existing_msgr;
+        bool has_existing = false;
+        {
+            std::lock_guard<std::mutex> lock(popup_mu_);
+            if (has_popup_messenger_ && popup_messenger_.IsValid()) {
+                existing_msgr = popup_messenger_;
+                has_existing = true;
+            }
+        }
+        if (has_existing) {
+            // Toggle closed if already open (safe kernel-port message, zero UAF risk).
+            existing_msgr.SendMessage(B_QUIT_REQUESTED);
+            return;
+        }
+
+        auto* popup = new ConfigPopupWindow(this, cb_, snap, BPoint(screen_x, screen_y));
+        {
+            std::lock_guard<std::mutex> lock(popup_mu_);
+            config_popup_ = popup;
+            popup_messenger_ = BMessenger(popup);
+            has_popup_messenger_ = true;
+        }
+        popup->Show();
+    }
+
+    void ForgetConfigPopup(ConfigPopupWindow* expected) {
+        std::lock_guard<std::mutex> lock(popup_mu_);
+        if (config_popup_ == expected) {
+            config_popup_ = nullptr;
+            popup_messenger_ = BMessenger();
+            has_popup_messenger_ = false;
+        }
+    }
+
+    void CloseConfigPopup() {
+        BMessenger msgr;
+        bool send = false;
+        {
+            std::lock_guard<std::mutex> lock(popup_mu_);
+            config_popup_ = nullptr;
+            if (has_popup_messenger_ && popup_messenger_.IsValid()) {
+                msgr = popup_messenger_;
+                send = true;
+            }
+            popup_messenger_ = BMessenger();
+            has_popup_messenger_ = false;
+        }
+        if (send) {
+            msgr.SendMessage(B_QUIT_REQUESTED);
+        }
+    }
+
+    void CreateWindow(uint32_t wid, uint32_t w, uint32_t h, const char* title) {
+        if (wid == 0) return;
+        DestroyWindow(wid);
+        auto* win = new ShimWindow(this, wid, w, h, title, cb_);
+        {
+            std::lock_guard<std::mutex> lock(win_mu_);
+            windows_[wid] = win;
+        }
+        win->Show();
+    }
+
+    void ForgetWindow(uint32_t wid, ShimWindow* expected) {
+        std::lock_guard<std::mutex> lock(win_mu_);
+        auto it = windows_.find(wid);
+        if (it != windows_.end() && it->second == expected) {
+            windows_.erase(it);
+        }
+    }
+
+    void SetWindowTitle(uint32_t wid, const char* title) {
+        std::lock_guard<std::mutex> lock(win_mu_);
+        auto it = windows_.find(wid);
+        if (it != windows_.end() && it->second->LockLooper()) {
+            it->second->SetTitle((title != nullptr && title[0] != '\0') ? title : "Linux App");
+            it->second->UnlockLooper();
+        }
+    }
+
+    void BlitWindow(uint32_t wid, uint32_t buf_w, uint32_t buf_h, uint32_t dx, uint32_t dy,
+                    uint32_t dw, uint32_t dh, uint32_t stride,
+                    const uint8_t* pixels, size_t pixel_len) {
+        std::lock_guard<std::mutex> lock(win_mu_);
+        auto it = windows_.find(wid);
+        if (it != windows_.end() && it->second->LockLooper()) {
+            it->second->SurfaceView()->ApplyFrame(
+                buf_w, buf_h, dx, dy, dw, dh, stride, pixels, pixel_len);
+            it->second->UnlockLooper();
+        }
+    }
+
+    void DestroyWindow(uint32_t wid) {
+        ShimWindow* win = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(win_mu_);
+            auto it = windows_.find(wid);
+            if (it == windows_.end()) return;
+            win = it->second;
+            windows_.erase(it);
+        }
+        if (win->LockLooper()) {
+            win->AllowClose();
+            win->Quit();
+        }
+    }
+
+    void DestroyAllWindows() {
+        std::unordered_map<uint32_t, ShimWindow*> copy;
+        {
+            std::lock_guard<std::mutex> lock(win_mu_);
+            copy.swap(windows_);
+        }
+        for (auto& kv : copy) {
+            if (kv.second->LockLooper()) {
+                kv.second->AllowClose();
+                kv.second->Quit();
+            }
+        }
+    }
+
+private:
+    static void PushStatusToTray(BMessenger& tray, const OwnedVmStatus& snap) {
+        BMessage st(kMsgTrayStatus);
+        st.AddInt32("state", snap.state);
+        st.AddUInt32("memory_mib", snap.memory_mib);
+        st.AddUInt32("cpus", snap.cpus);
+        tray.SendMessage(&st);
+    }
+
+    void StopClipboardWatch() {
+        if (watching_clipboard_ && be_clipboard != nullptr) {
+            be_clipboard->StopWatching(BMessenger(this));
+            watching_clipboard_ = false;
+        }
+    }
+
+    BeCallbacks cb_;
+    std::mutex win_mu_;
+    std::unordered_map<uint32_t, ShimWindow*> windows_;
+    std::mutex popup_mu_;
+    ConfigPopupWindow* config_popup_ = nullptr;
+    BMessenger popup_messenger_;
+    bool has_popup_messenger_ = false;
+    std::mutex tray_mu_;
+    BMessenger tray_messenger_;
+    bool has_tray_messenger_ = false;
+    OwnedVmStatus last_status_;
+    bool watching_clipboard_ = false;
+    bool deskbar_installed_ = false;
+};
+
+bool ShimWindow::QuitRequested() {
+    if (force_close_) return true;
+    if (cb_.on_close_req(cb_.user_data, wid_) != 0) {
+        if (app_ != nullptr) app_->ForgetWindow(wid_, this);
+        return true;
+    }
+    return false;
+}
+
+bool ConfigPopupWindow::QuitRequested() {
+    if (app_ != nullptr) app_->ForgetConfigPopup(this);
+    return true;
+}
+
+}  // namespace
+
+extern "C" {
+
+BeAppHandle* be_app_create(BeCallbacks cb) {
+    return reinterpret_cast<BeAppHandle*>(new ShimApp(cb));
+}
+
+void be_app_run(BeAppHandle* app) {
+    if (app != nullptr) {
+        reinterpret_cast<ShimApp*>(app)->Run();
+    }
+}
+
+void be_app_quit(BeAppHandle* app) {
+    if (app != nullptr) {
+        reinterpret_cast<ShimApp*>(app)->PostMessage(B_QUIT_REQUESTED);
+    }
+}
+
+void be_app_destroy(BeAppHandle* app) {
+    delete reinterpret_cast<ShimApp*>(app);
+}
+
+void be_deskbar_install(BeAppHandle* app, const char* tray_addon_path) {
+    if (app != nullptr) {
+        reinterpret_cast<ShimApp*>(app)->InstallInDeskbar(tray_addon_path);
+    }
+}
+
+void be_deskbar_remove(BeAppHandle* app) {
+    if (app != nullptr) {
+        reinterpret_cast<ShimApp*>(app)->RemoveFromDeskbar();
+    }
+}
+
+void be_vm_status_update(BeAppHandle* app, const BeVmStatus* status) {
+    if (app != nullptr && status != nullptr) {
+        reinterpret_cast<ShimApp*>(app)->UpdateVmStatus(status);
+    }
+}
+
+void be_config_popup_toggle(BeAppHandle* app, float screen_x, float screen_y,
+                            const BeVmStatus* status) {
+    if (app != nullptr && status != nullptr) {
+        reinterpret_cast<ShimApp*>(app)->ToggleConfigPopup(screen_x, screen_y, status);
+    }
+}
+
+void be_win_create(BeAppHandle* app, uint32_t wid, uint32_t w, uint32_t h, const char* title) {
+    if (app != nullptr) reinterpret_cast<ShimApp*>(app)->CreateWindow(wid, w, h, title);
+}
+
+void be_win_set_title(BeAppHandle* app, uint32_t wid, const char* title) {
+    if (app != nullptr) reinterpret_cast<ShimApp*>(app)->SetWindowTitle(wid, title);
+}
+
+void be_win_blit(BeAppHandle* app, uint32_t wid, uint32_t buf_w, uint32_t buf_h,
+                 uint32_t dx, uint32_t dy, uint32_t dw, uint32_t dh, uint32_t stride,
+                 const uint8_t* pixels, size_t pixel_len) {
+    if (app != nullptr) {
+        reinterpret_cast<ShimApp*>(app)->BlitWindow(
+            wid, buf_w, buf_h, dx, dy, dw, dh, stride, pixels, pixel_len);
+    }
+}
+
+void be_win_destroy(BeAppHandle* app, uint32_t wid) {
+    if (app != nullptr) reinterpret_cast<ShimApp*>(app)->DestroyWindow(wid);
+}
+
+void be_win_destroy_all(BeAppHandle* app) {
+    if (app != nullptr) reinterpret_cast<ShimApp*>(app)->DestroyAllWindows();
+}
+
+void be_clipboard_read(void (*cb)(void* ud, const uint8_t* data, size_t len), void* ud) {
+    if (be_clipboard == nullptr || cb == nullptr) return;
+    if (be_clipboard->Lock()) {
+        BMessage* clip = be_clipboard->Data();
+        const void* raw = nullptr;
+        ssize_t raw_len = 0;
+        if (clip != nullptr
+            && clip->FindData("text/plain", B_MIME_TYPE, &raw, &raw_len) == B_OK
+            && raw != nullptr && raw_len >= 0) {
+            cb(ud, static_cast<const uint8_t*>(raw), static_cast<size_t>(raw_len));
+        }
+        be_clipboard->Unlock();
+    }
+}
+
+void be_clipboard_write(const uint8_t* data, size_t len) {
+    if (be_clipboard == nullptr) return;
+    if (be_clipboard->Lock()) {
+        be_clipboard->Clear();
+        BMessage* clip = be_clipboard->Data();
+        if (clip != nullptr) {
+            if (data != nullptr && len > 0) {
+                clip->AddData("text/plain", B_MIME_TYPE, data, len);
+            }
+            be_clipboard->Commit();
+        }
+        be_clipboard->Unlock();
+    }
+}
+
+void be_read_key_map(void (*cb)(void* ud, const BeKeyMapRaw* km), void* ud) {
+    if (cb == nullptr) return;
+    key_map* map = nullptr;
+    char* chars = nullptr;
+    get_key_map(&map, &chars);
+    if (map != nullptr && chars != nullptr) {
+        BeKeyMapRaw raw{};
+        raw.caps_key = map->caps_key;
+        raw.scroll_key = map->scroll_key;
+        raw.num_key = map->num_key;
+        raw.left_shift_key = map->left_shift_key;
+        raw.right_shift_key = map->right_shift_key;
+        raw.left_command_key = map->left_command_key;
+        raw.right_command_key = map->right_command_key;
+        raw.left_control_key = map->left_control_key;
+        raw.right_control_key = map->right_control_key;
+        raw.left_option_key = map->left_option_key;
+        raw.right_option_key = map->right_option_key;
+        raw.menu_key = map->menu_key;
+        raw.normal_map = map->normal_map;
+        raw.shift_map = map->shift_map;
+        raw.option_map = map->option_map;
+        raw.option_shift_map = map->option_shift_map;
+        raw.caps_map = map->caps_map;
+        raw.caps_shift_map = map->caps_shift_map;
+        raw.option_caps_map = map->option_caps_map;
+        raw.option_caps_shift_map = map->option_caps_shift_map;
+        raw.acute_dead_trigger = map->acute_dead_key[1];
+        raw.grave_dead_trigger = map->grave_dead_key[1];
+        raw.circumflex_dead_trigger = map->circumflex_dead_key[1];
+        raw.dieresis_dead_trigger = map->dieresis_dead_key[1];
+        raw.tilde_dead_trigger = map->tilde_dead_key[1];
+        raw.acute_tables = map->acute_tables;
+        raw.grave_tables = map->grave_tables;
+        raw.circumflex_tables = map->circumflex_tables;
+        raw.dieresis_tables = map->dieresis_tables;
+        raw.tilde_tables = map->tilde_tables;
+        raw.chars = reinterpret_cast<const uint8_t*>(chars);
+        cb(ud, &raw);
+    }
+    std::free(map);
+    std::free(chars);
+}
+
+}  // extern "C"

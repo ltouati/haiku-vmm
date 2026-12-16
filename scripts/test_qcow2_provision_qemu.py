@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: MIT
 """Automated QEMU (AMD SVM / nested KVM) end-to-end test for:
   1. First-boot automatic VM filesystem provisioning into a thin-provisioned 64 GiB QCOW2 disk
-     when `--disk` does not yet exist (`hsld` + `hsl-bootstrap.cpio.gz` + local `--rootfs-tar`).
+     when `--disk` does not yet exist (`rsld` + `rsl-bootstrap.cpio.gz` + local `--rootfs-tar`).
   2. Thin provisioning verification on real Haiku BFS (guest `df` sees ~64 GiB while host BFS
      `.qcow2` file stays < 32 MiB) + live `fstrim /` space reclamation shrinking the BFS file.
-  3. Existing raw `.ext4` conversion via `hsl --convert-disk` into a thin 64 GiB QCOW2 disk
-     + automatic online `resize2fs /dev/vda` by `hsl-agent` on first boot.
+  3. Existing raw `.ext4` conversion via `rsl --convert-disk` into a thin 64 GiB QCOW2 disk
+     + automatic online `resize2fs /dev/vda` by `rsl-agent` on first boot.
   4. Offline structural validation of both Haiku-created `.qcow2` files with `qemu-img check`.
 """
 
@@ -29,10 +29,10 @@ HAIKU_HPKG = HAIKU_NVMM / "generated.x86_64/objects/haiku/x86_64/packaging/packa
 BFS_SHELL = HAIKU_NVMM / "generated.x86_64/objects/linux/x86_64/release/tools/bfs_shell/bfs_shell"
 
 VMM_CLI = VMM_ROOT / "target/x86_64-unknown-haiku/release/vmm-cli"
-HSLD_BIN = VMM_ROOT / "target/x86_64-unknown-haiku/release/hsld"
-HSL_BIN = VMM_ROOT / "target/x86_64-unknown-haiku/release/hsl"
-HSL_AGENT = VMM_ROOT / "target/x86_64-unknown-linux-musl/release/hsl-agent"
-BOOTSTRAP_INITRD = VMM_ROOT / "target/hsl-bootstrap.cpio.gz"
+RSLD_BIN = VMM_ROOT / "target/x86_64-unknown-haiku/release/rsld"
+RSL_BIN = VMM_ROOT / "target/x86_64-unknown-haiku/release/rsl"
+RSL_AGENT = VMM_ROOT / "target/x86_64-unknown-linux-musl/release/rsl-agent"
+BOOTSTRAP_INITRD = VMM_ROOT / "target/rsl-bootstrap.cpio.gz"
 LINUX_KERNEL = (VMM_ROOT / "kernels/vmlinux-6.6.14").resolve()
 
 USER_BOOTSCRIPT = r"""#!/bin/sh
@@ -65,9 +65,9 @@ fi
 
 LOG="$DATA_DIR/test.log"
 exec >"$LOG" 2>&1
-HSLD_PID=""
+RSLD_PID=""
 cleanup() {
-    [ -n "$HSLD_PID" ] && kill "$HSLD_PID" 2>/dev/null || true
+    [ -n "$RSLD_PID" ] && kill "$RSLD_PID" 2>/dev/null || true
     sync
     shutdown -q
 }
@@ -77,70 +77,70 @@ cd "$DATA_DIR"
 
 echo "=== TEST 1: First-boot automatic creation of fresh 64 GiB thin QCOW2 VM ==="
 rm -f ./fresh64g.qcow2
-./hsld \
+./rsld \
     --vmm-cli ./vmm-cli \
     --kernel ./vmlinux-6.6.14 \
     --disk ./fresh64g.qcow2 \
     --disk-size-gb 64 \
     --rootfs-tar ./mini-rootfs.tar.gz \
-    --bootstrap-initrd ./hsl-bootstrap.cpio.gz \
-    --hsl-agent ./hsl-agent \
+    --bootstrap-initrd ./rsl-bootstrap.cpio.gz \
+    --rsl-agent ./rsl-agent \
     --cpus 2 \
     --share /boot \
     --vsock \
     --no-net \
     --no-save-autostart \
-    --socket /tmp/hsld-fresh.sock \
+    --socket /tmp/rsld-fresh.sock \
     --vmm-log "$DATA_DIR/vmm-fresh.log" \
     --idle-timeout 30 &
-HSLD_PID=$!
+RSLD_PID=$!
 
-i=0; while [ $i -lt 50 ]; do [ -S /tmp/hsld-fresh.sock ] && break; sleep 0.1; i=$((i+1)); done
-export HSL_SOCKET=/tmp/hsld-fresh.sock
+i=0; while [ $i -lt 50 ]; do [ -S /tmp/rsld-fresh.sock ] && break; sleep 0.1; i=$((i+1)); done
+export RSL_SOCKET=/tmp/rsld-fresh.sock
 
-UNAME_OUT=$(./hsl uname -a </dev/null)
+UNAME_OUT=$(./rsl uname -a </dev/null)
 echo "FRESH_UNAME: $UNAME_OUT"
 echo "$UNAME_OUT" | grep -q "Linux" && echo "TEST_FRESH_BOOT_OK"
 
-USER_ID_OUT=$(./hsl /bin/sh -c 'id -u; id -g; echo "$USER:$HOME"' </dev/null)
+USER_ID_OUT=$(./rsl /bin/sh -c 'id -u; id -g; echo "$USER:$HOME"' </dev/null)
 echo "DEFAULT_USER_ID: $USER_ID_OUT"
 echo "$USER_ID_OUT" | grep -q "user:/home/user" && echo "TEST_NONROOT_USER_OK"
-./hsl /bin/sh -c 'echo "hello-from-nonroot" > /mnt/boot/home/nonroot_9p_check.txt && rm -f /mnt/boot/home/nonroot_9p_check.txt' </dev/null && echo "TEST_NONROOT_9P_WRITE_OK"
+./rsl /bin/sh -c 'echo "hello-from-nonroot" > /mnt/boot/home/nonroot_9p_check.txt && rm -f /mnt/boot/home/nonroot_9p_check.txt' </dev/null && echo "TEST_NONROOT_9P_WRITE_OK"
 
-ROOT_UID=$(./hsl -u root id -u </dev/null)
+ROOT_UID=$(./rsl -u root id -u </dev/null)
 echo "ROOT_OVERRIDE_UID=$ROOT_UID"
 [ "$ROOT_UID" = "0" ] && echo "TEST_ROOT_OVERRIDE_OK"
 
-DF_KB=$(./hsl /bin/sh -c "df -k / | awk 'NR==2 {print \$2}'" </dev/null)
+DF_KB=$(./rsl /bin/sh -c "df -k / | awk 'NR==2 {print \$2}'" </dev/null)
 HOST_INIT=$(stat -c %s ./fresh64g.qcow2)
 echo "FRESH_GUEST_DF_KB=$DF_KB FRESH_HOST_BYTES=$HOST_INIT"
 # Guest ext4 must report > 60 GiB (62914560 KiB) while BFS host file is < 48 MiB (50331648 B)
 [ "$DF_KB" -gt 60000000 ] && [ "$HOST_INIT" -lt 50331648 ] && echo "TEST_FRESH_THIN_64G_OK"
 
 echo "=== TEST 2: Write 12 MiB non-zero data then fstrim / and verify BFS file shrinks ==="
-./hsl -u root /bin/sh -c "dd if=/dev/urandom of=/big.bin bs=1M count=12 status=none && sync" </dev/null
+./rsl -u root /bin/sh -c "dd if=/dev/urandom of=/big.bin bs=1M count=12 status=none && sync" </dev/null
 HOST_AFTER_WRITE=$(stat -c %s ./fresh64g.qcow2)
 echo "FRESH_HOST_AFTER_WRITE=$HOST_AFTER_WRITE"
 [ "$HOST_AFTER_WRITE" -gt $((HOST_INIT + 8000000)) ] && echo "TEST_THIN_GREW_OK"
 
-./hsl -u root /bin/sh -c "rm -f /big.bin && sync && fstrim -v /" </dev/null
+./rsl -u root /bin/sh -c "rm -f /big.bin && sync && fstrim -v /" </dev/null
 # Sync & shut down cleanly so all buffers flush before checking final BFS size
-./hsl --shutdown </dev/null
-kill "$HSLD_PID" 2>/dev/null || true
-wait "$HSLD_PID" 2>/dev/null || true
-HSLD_PID=""
+./rsl --shutdown </dev/null
+kill "$RSLD_PID" 2>/dev/null || true
+wait "$RSLD_PID" 2>/dev/null || true
+RSLD_PID=""
 
 HOST_AFTER_TRIM=$(stat -c %s ./fresh64g.qcow2)
 echo "FRESH_HOST_AFTER_TRIM=$HOST_AFTER_TRIM"
 [ "$HOST_AFTER_TRIM" -lt "$HOST_AFTER_WRITE" ] && echo "TEST_FSTRIM_SHRANK_BFS_OK"
 
 echo "=== TEST 3: Convert 64 MiB raw ext4 -> 64 GiB thin QCOW2 + online auto-resize2fs ==="
-./hsl --convert-disk ./small64m.ext4 ./migrated64g.qcow2 --disk-size-gb 64
+./rsl --convert-disk ./small64m.ext4 ./migrated64g.qcow2 --disk-size-gb 64
 MIG_HOST_INIT=$(stat -c %s ./migrated64g.qcow2)
 echo "MIGRATED_HOST_INIT=$MIG_HOST_INIT"
 [ "$MIG_HOST_INIT" -lt 25000000 ] && echo "TEST_CONVERT_THIN_OK"
 
-./hsld \
+./rsld \
     --vmm-cli ./vmm-cli \
     --kernel ./vmlinux-6.6.14 \
     --disk ./migrated64g.qcow2 \
@@ -149,25 +149,25 @@ echo "MIGRATED_HOST_INIT=$MIG_HOST_INIT"
     --vsock \
     --no-net \
     --no-save-autostart \
-    --socket /tmp/hsld-mig.sock \
+    --socket /tmp/rsld-mig.sock \
     --vmm-log "$DATA_DIR/vmm-mig.log" \
     --idle-timeout 30 &
-HSLD_PID=$!
+RSLD_PID=$!
 
-i=0; while [ $i -lt 50 ]; do [ -S /tmp/hsld-mig.sock ] && break; sleep 0.1; i=$((i+1)); done
-export HSL_SOCKET=/tmp/hsld-mig.sock
+i=0; while [ $i -lt 50 ]; do [ -S /tmp/rsld-mig.sock ] && break; sleep 0.1; i=$((i+1)); done
+export RSL_SOCKET=/tmp/rsld-mig.sock
 
-MIG_DF_KB=$(./hsl /bin/sh -c "df -k / | awk 'NR==2 {print \$2}'" </dev/null)
-MIG_MARKER=$(./hsl cat /etc/migrated-marker </dev/null)
+MIG_DF_KB=$(./rsl /bin/sh -c "df -k / | awk 'NR==2 {print \$2}'" </dev/null)
+MIG_MARKER=$(./rsl cat /etc/migrated-marker </dev/null)
 MIG_HOST_AFTER=$(stat -c %s ./migrated64g.qcow2)
 echo "MIGRATED_DF_KB=$MIG_DF_KB MARKER=$MIG_MARKER MIG_HOST_AFTER=$MIG_HOST_AFTER"
 [ "$MIG_MARKER" = "MIGRATED-OK" ] && echo "TEST_MIGRATED_DATA_OK"
 [ "$MIG_DF_KB" -gt 60000000 ] && [ "$MIG_HOST_AFTER" -lt 48000000 ] && echo "TEST_ONLINE_RESIZE2FS_64G_OK"
 
-./hsl --shutdown </dev/null
-kill "$HSLD_PID" 2>/dev/null || true
-wait "$HSLD_PID" 2>/dev/null || true
-HSLD_PID=""
+./rsl --shutdown </dev/null
+kill "$RSLD_PID" 2>/dev/null || true
+wait "$RSLD_PID" 2>/dev/null || true
+RSLD_PID=""
 
 echo "=== QEMU_QCOW2_PROVISION_SUITE_DONE ==="
 sync
@@ -221,8 +221,8 @@ def build_mini_rootfs_dir(root: Path, include_agent_and_resize: bool) -> None:
     (root / "etc/passwd").write_text("root:x:0:0:root:/:/bin/sh\n")
     (root / "etc/group").write_text("root:x:0:\n")
     if include_agent_and_resize:
-        shutil.copy2(HSL_AGENT, root / "sbin/hsl-agent")
-        (root / "sbin/hsl-agent").chmod(0o755)
+        shutil.copy2(RSL_AGENT, root / "sbin/rsl-agent")
+        (root / "sbin/rsl-agent").chmod(0o755)
         resize2fs = shutil.which("resize2fs") or "/usr/sbin/resize2fs"
         shutil.copy2(resize2fs, root / "sbin/resize2fs")
         (root / "sbin/resize2fs").chmod(0o755)
@@ -235,7 +235,7 @@ def build_mini_rootfs_dir(root: Path, include_agent_and_resize: bool) -> None:
 
 
 def main() -> None:
-    for path in (BASE_IMAGE, HAIKU_HPKG, BFS_SHELL, VMM_CLI, HSLD_BIN, HSL_BIN, HSL_AGENT, BOOTSTRAP_INITRD, LINUX_KERNEL):
+    for path in (BASE_IMAGE, HAIKU_HPKG, BFS_SHELL, VMM_CLI, RSLD_BIN, RSL_BIN, RSL_AGENT, BOOTSTRAP_INITRD, LINUX_KERNEL):
         if not path.exists():
             print(f"MISSING required artifact: {path}", file=sys.stderr)
             sys.exit(1)
@@ -251,7 +251,7 @@ def main() -> None:
             for item in sorted(mini_dir.iterdir()):
                 tf.add(item, arcname=item.name)
 
-        # 2. Build small 64 MiB raw ext4 image with resize2fs + hsl-agent for Test 3 (convert + online resize).
+        # 2. Build small 64 MiB raw ext4 image with resize2fs + rsl-agent for Test 3 (convert + online resize).
         mig_dir = tmp_dir / "mig-root"
         build_mini_rootfs_dir(mig_dir, include_agent_and_resize=True)
         small_ext4 = tmp_dir / "small64m.ext4"
@@ -271,17 +271,17 @@ def main() -> None:
         run_cmd([str(BFS_SHELL), "--initialize", str(data_img), "vmm-data"], input="quit\n")
         bfs_init = (
             f"cp :{VMM_CLI} /myfs/vmm-cli\n"
-            f"cp :{HSLD_BIN} /myfs/hsld\n"
-            f"cp :{HSL_BIN} /myfs/hsl\n"
-            f"cp :{HSL_AGENT} /myfs/hsl-agent\n"
-            f"cp :{BOOTSTRAP_INITRD} /myfs/hsl-bootstrap.cpio.gz\n"
+            f"cp :{RSLD_BIN} /myfs/rsld\n"
+            f"cp :{RSL_BIN} /myfs/rsl\n"
+            f"cp :{RSL_AGENT} /myfs/rsl-agent\n"
+            f"cp :{BOOTSTRAP_INITRD} /myfs/rsl-bootstrap.cpio.gz\n"
             f"cp :{LINUX_KERNEL} /myfs/vmlinux-6.6.14\n"
             f"cp :{mini_tar} /myfs/mini-rootfs.tar.gz\n"
             f"cp :{small_ext4} /myfs/small64m.ext4\n"
             "chmod 755 /myfs/vmm-cli\n"
-            "chmod 755 /myfs/hsld\n"
-            "chmod 755 /myfs/hsl\n"
-            "chmod 755 /myfs/hsl-agent\n"
+            "chmod 755 /myfs/rsld\n"
+            "chmod 755 /myfs/rsl\n"
+            "chmod 755 /myfs/rsl-agent\n"
             "quit\n"
         )
         run_cmd([str(BFS_SHELL), str(data_img)], input=bfs_init)

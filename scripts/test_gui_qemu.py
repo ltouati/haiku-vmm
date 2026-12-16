@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 """
 Automated QEMU (AMD SVM / nested KVM) end-to-end test for Phase 6c (WSLg-style GUI bridge):
-  1. Verifies `hsl-gui --help` runs cleanly on Haiku (linked against native libbe.so).
-  2. Launches `hsld --cpus 2 --vsock --no-net --balloon --gui --hsl-gui ./gui_verifier`
-     (zero VirtIO-Net NIC — pure VirtIO-Vsock for both hsl-agent and Wayland GUI bridge).
-  3. Verifies `hsl` child processes inherit `WAYLAND_DISPLAY=wayland-0` and `XDG_RUNTIME_DIR=/run/user/0`.
+  1. Verifies `rsl-gui --help` runs cleanly on Haiku (linked against native libbe.so).
+  2. Launches `rsld --cpus 2 --vsock --no-net --balloon --gui --rsl-gui ./gui_verifier`
+     (zero VirtIO-Net NIC — pure VirtIO-Vsock for both rsl-agent and Wayland GUI bridge).
+  3. Verifies `rsl` child processes inherit `WAYLAND_DISPLAY=wayland-0` and `XDG_RUNTIME_DIR=/run/user/0`.
   4. Runs Linux Wayland client `wl_demo` inside guest -> in-guest Rust Wayland compositor ->
-     VirtIO-Vsock port 20000 -> Haiku host Rust `gui-verifier` (using `hsl-proto`):
-       - Verifies `Hello` / `HelloAck`, `WindowCreate("HSL GUI E2E", 320x200)`, and exact
+     VirtIO-Vsock port 20000 -> Haiku host Rust `gui-verifier` (using `rsl-proto`):
+       - Verifies `Hello` / `HelloAck`, `WindowCreate("RSL GUI E2E", 320x200)`, and exact
          BGRA32 pixel values in `WindowFrame` (white border + Haiku yellow header bar).
        - Sends `PointerMotion`, `PointerButton(BTN_LEFT)`, `KeyEvent(KEY_A=30)`, `WindowClose`.
        - Verifies `wl_demo` receives button/key/close events and exits cleanly, and host
          receives `WindowDestroy`.
-  5. Verifies clean ACPI S5 shutdown (`hsl --shutdown`).
+  5. Verifies clean ACPI S5 shutdown (`rsl --shutdown`).
 """
 
 import shutil
@@ -31,11 +31,11 @@ HAIKU_HPKG = HAIKU_NVMM / "generated.x86_64/objects/haiku/x86_64/packaging/packa
 BFS_SHELL = HAIKU_NVMM / "generated.x86_64/objects/linux/x86_64/release/tools/bfs_shell/bfs_shell"
 
 VMM_CLI = VMM_ROOT / "target/x86_64-unknown-haiku/release/vmm-cli"
-HSLD_BIN = VMM_ROOT / "target/x86_64-unknown-haiku/release/hsld"
-HSL_BIN = VMM_ROOT / "target/x86_64-unknown-haiku/release/hsl"
-HSL_GUI = VMM_ROOT / "target/x86_64-unknown-haiku/release/hsl-gui"
+RSLD_BIN = VMM_ROOT / "target/x86_64-unknown-haiku/release/rsld"
+RSL_BIN = VMM_ROOT / "target/x86_64-unknown-haiku/release/rsl"
+RSL_GUI = VMM_ROOT / "target/x86_64-unknown-haiku/release/rsl-gui"
 GUI_VERIFIER = VMM_ROOT / "target/x86_64-unknown-haiku/release/gui-verifier"
-HSL_AGENT = VMM_ROOT / "target/x86_64-unknown-linux-musl/release/hsl-agent"
+RSL_AGENT = VMM_ROOT / "target/x86_64-unknown-linux-musl/release/rsl-agent"
 WL_DEMO = VMM_ROOT / "target/wl_demo"
 LINUX_KERNEL = (VMM_ROOT / "kernels/vmlinux-6.6.14").resolve()
 LINUX_DISK = VMM_ROOT / "kernels/ubuntu-jammy.ext4"
@@ -71,7 +71,7 @@ fi
 LOG="$DATA_DIR/test.log"
 exec >"$LOG" 2>&1
 cleanup() {
-    kill "$HSLD_PID" 2>/dev/null || true
+    kill "$RSLD_PID" 2>/dev/null || true
     sync
     shutdown -q
 }
@@ -79,11 +79,11 @@ trap cleanup EXIT
 set -e
 cd "$DATA_DIR"
 
-echo "=== STEP 0: Verify native Haiku hsl-gui binary links & runs on Haiku ==="
-./hsl-gui --help
-echo "TEST_HSL_GUI_BIN_OK"
+echo "=== STEP 0: Verify native Haiku rsl-gui binary links & runs on Haiku ==="
+./rsl-gui --help
+echo "TEST_RSL_GUI_BIN_OK"
 
-echo "=== STEP 1: Installing Wayland-enabled /sbin/hsl-agent and /usr/local/bin/wl_demo ==="
+echo "=== STEP 1: Installing Wayland-enabled /sbin/rsl-agent and /usr/local/bin/wl_demo ==="
 mkfifo /tmp/in.fifo
 ./vmm-cli \
     --kernel ./vmlinux-6.6.14 \
@@ -97,15 +97,15 @@ VPID=$!
     i=0; while [ $i -lt 300 ]; do grep -q "# " "$DATA_DIR/install.log" 2>/dev/null && break; sleep 0.1; i=$((i+1)); done
     printf 'mkdir -p /mnt/boot /usr/local/bin && mount -t 9p -o trans=virtio,version=9p2000.L,msize=512000,cache=loose host /mnt/boot\n' >&3
     sleep 0.3
-    printf 'cp /mnt/boot/home/vmm-data/hsl-agent /sbin/hsl-agent && cp /mnt/boot/home/vmm-data/wl_demo /usr/local/bin/wl_demo && chmod 755 /sbin/hsl-agent /usr/local/bin/wl_demo && sync && umount /mnt/boot && poweroff -f\n' >&3
+    printf 'cp /mnt/boot/home/vmm-data/rsl-agent /sbin/rsl-agent && cp /mnt/boot/home/vmm-data/wl_demo /usr/local/bin/wl_demo && chmod 755 /sbin/rsl-agent /usr/local/bin/wl_demo && sync && umount /mnt/boot && poweroff -f\n' >&3
     w=0; while [ $w -lt 40 ]; do kill -0 "$VPID" 2>/dev/null || break; sleep 0.5; w=$((w+1)); done
     exec 3>&-
 ) &
 wait "$VPID"
 echo "=== INSTALL_OK ==="
 
-echo "=== STEP 2: Starting hsld --cpus 2 --vsock --no-net --balloon --gui ==="
-./hsld \
+echo "=== STEP 2: Starting rsld --cpus 2 --vsock --no-net --balloon --gui ==="
+./rsld \
     --vmm-cli ./vmm-cli \
     --kernel ./vmlinux-6.6.14 \
     --disk ./ubuntu-jammy.ext4 \
@@ -115,22 +115,22 @@ echo "=== STEP 2: Starting hsld --cpus 2 --vsock --no-net --balloon --gui ==="
     --no-net \
     --balloon \
     --gui \
-    --hsl-gui ./gui_verifier \
-    --socket /tmp/hsld-gui.sock \
+    --rsl-gui ./gui_verifier \
+    --socket /tmp/rsld-gui.sock \
     --vmm-log "$DATA_DIR/vmm.log" \
     --idle-timeout 30 &
-HSLD_PID=$!
+RSLD_PID=$!
 
-i=0; while [ $i -lt 50 ]; do [ -S /tmp/hsld-gui.sock ] && break; sleep 0.1; i=$((i+1)); done
-export HSL_SOCKET=/tmp/hsld-gui.sock
+i=0; while [ $i -lt 50 ]; do [ -S /tmp/rsld-gui.sock ] && break; sleep 0.1; i=$((i+1)); done
+export RSL_SOCKET=/tmp/rsld-gui.sock
 
-ENV_OUT=$(./hsl env </dev/null)
+ENV_OUT=$(./rsl env </dev/null)
 echo "=== GUEST ENV ==="
 echo "$ENV_OUT" | grep -E 'WAYLAND_DISPLAY|XDG_RUNTIME_DIR|GDK_BACKEND|QT_QPA_PLATFORM'
 echo "$ENV_OUT" | grep -q 'WAYLAND_DISPLAY=wayland-0' && echo "TEST_GUI_ENV_OK"
 
 echo "=== STEP 3: Running Linux Wayland client wl_demo over VirtIO-Vsock ==="
-DEMO_OUT=$(./hsl /usr/local/bin/wl_demo --title "HSL GUI E2E" --width 320 --height 200 </dev/null)
+DEMO_OUT=$(./rsl /usr/local/bin/wl_demo --title "RSL GUI E2E" --width 320 --height 200 </dev/null)
 echo "$DEMO_OUT"
 echo "$DEMO_OUT" | grep -q 'WL_DEMO_BUTTON btn=0x110 state=1' && echo "TEST_GUI_BUTTON_OK"
 echo "$DEMO_OUT" | grep -q 'WL_DEMO_KEY key=30 state=1' && echo "TEST_GUI_KEY_OK"
@@ -140,9 +140,9 @@ echo "=== HOST GUI VERIFIER LOG ==="
 cat /tmp/gui_verifier.log
 
 echo "=== STEP 4: Clean ACPI S5 shutdown ==="
-./hsl --shutdown </dev/null
-kill "$HSLD_PID" 2>/dev/null || true
-wait "$HSLD_PID" 2>/dev/null || true
+./rsl --shutdown </dev/null
+kill "$RSLD_PID" 2>/dev/null || true
+wait "$RSLD_PID" 2>/dev/null || true
 echo "=== QEMU_GUI_SUITE_DONE ==="
 sync
 shutdown -q
@@ -158,7 +158,7 @@ def run_cmd(cmd, **kwargs):
 
 
 def main():
-    for path in (BASE_IMAGE, HAIKU_HPKG, BFS_SHELL, VMM_CLI, HSLD_BIN, HSL_BIN, HSL_GUI, GUI_VERIFIER, HSL_AGENT, WL_DEMO, LINUX_KERNEL, LINUX_DISK):
+    for path in (BASE_IMAGE, HAIKU_HPKG, BFS_SHELL, VMM_CLI, RSLD_BIN, RSL_BIN, RSL_GUI, GUI_VERIFIER, RSL_AGENT, WL_DEMO, LINUX_KERNEL, LINUX_DISK):
         if not path.exists():
             print(f"MISSING required artifact: {path}", file=sys.stderr)
             sys.exit(1)
@@ -177,20 +177,20 @@ def main():
         run_cmd([str(BFS_SHELL), "--initialize", str(data_img), "vmm-data"], input="quit\n")
         bfs_init = (
             f"cp :{VMM_CLI} /myfs/vmm-cli\n"
-            f"cp :{HSLD_BIN} /myfs/hsld\n"
-            f"cp :{HSL_BIN} /myfs/hsl\n"
-            f"cp :{HSL_GUI} /myfs/hsl-gui\n"
+            f"cp :{RSLD_BIN} /myfs/rsld\n"
+            f"cp :{RSL_BIN} /myfs/rsl\n"
+            f"cp :{RSL_GUI} /myfs/rsl-gui\n"
             f"cp :{GUI_VERIFIER} /myfs/gui_verifier\n"
-            f"cp :{HSL_AGENT} /myfs/hsl-agent\n"
+            f"cp :{RSL_AGENT} /myfs/rsl-agent\n"
             f"cp :{WL_DEMO} /myfs/wl_demo\n"
             f"cp :{LINUX_KERNEL} /myfs/vmlinux-6.6.14\n"
             f"cp :{LINUX_DISK} /myfs/ubuntu-jammy.ext4\n"
             "chmod 755 /myfs/vmm-cli\n"
-            "chmod 755 /myfs/hsld\n"
-            "chmod 755 /myfs/hsl\n"
-            "chmod 755 /myfs/hsl-gui\n"
+            "chmod 755 /myfs/rsld\n"
+            "chmod 755 /myfs/rsl\n"
+            "chmod 755 /myfs/rsl-gui\n"
             "chmod 755 /myfs/gui_verifier\n"
-            "chmod 755 /myfs/hsl-agent\n"
+            "chmod 755 /myfs/rsl-agent\n"
             "chmod 755 /myfs/wl_demo\n"
             "quit\n"
         )
@@ -253,7 +253,7 @@ def main():
         print(log_text)
 
         required = [
-            "TEST_HSL_GUI_BIN_OK",
+            "TEST_RSL_GUI_BIN_OK",
             "INSTALL_OK",
             "TEST_GUI_ENV_OK",
             "TEST_GUI_BUTTON_OK",

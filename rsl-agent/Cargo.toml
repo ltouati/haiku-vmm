@@ -1,0 +1,10 @@
+[package]
+name = "rsl-agent"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Lightweight Linux guest agent daemon for RSL (Renku Subsystem for Linux)"
+
+[dependencies]
+rsl-proto = { path = "../rsl-proto" }
+libc = "1.0.0-alpha.1"

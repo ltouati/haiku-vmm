@@ -1,0 +1,18 @@
+[package]
+name = "rsl-gui"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Native Haiku/RenkuOS GUI renderer for RSL Linux Wayland apps (Rust core + thin libbe shim)"
+
+[dependencies]
+rsl-proto = { path = "../rsl-proto" }
+libc = "0.2"
+
+[[bin]]
+name = "rsl-gui"
+path = "src/main.rs"
+
+[[bin]]
+name = "gui-verifier"
+path = "src/bin/gui_verifier.rs"

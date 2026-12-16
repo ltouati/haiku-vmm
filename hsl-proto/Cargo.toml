@@ -1,8 +1,0 @@
-[package]
-name = "hsl-proto"
-version = "0.1.0"
-edition = "2024"
-license = "MIT"
-description = "Wire protocol, binary framing, and Haiku<->Linux path mapping for HSL (Haiku Subsystem for Linux)"
-
-[dependencies]

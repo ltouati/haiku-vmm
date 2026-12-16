@@ -1,0 +1,410 @@
+// SPDX-License-Identifier: MIT
+//! `rsl-agent` — Linux guest daemon (and optional PID 1 `/init` bootstrapper) for RSL.
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+
+use rsl_agent::AgentServer;
+use rsl_agent::user::{self, GuestUser};
+#[cfg(target_os = "linux")]
+use rsl_agent::wayland::{
+    DEFAULT_WAYLAND_DISPLAY, DEFAULT_XDG_RUNTIME_DIR, GuiHostEndpoint, WaylandBridge,
+};
+use rsl_proto::gui::DEFAULT_GUI_PORT;
+use rsl_proto::{DEFAULT_AGENT_PORT, DEFAULT_HOST_MOUNT};
+
+fn run_best_effort(prog: &str, args: &[&str]) {
+    let _ = Command::new(prog).args(args).status();
+}
+
+const RESIZE_THRESHOLD_BYTES: u64 = 128 * 1024 * 1024;
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn should_resize_root(block_bytes: u64, fs_bytes: u64) -> bool {
+    // ext4 reserves ~2-3% of raw partition size for superblocks, inode tables,
+    // and journal, so `statvfs.f_blocks` is naturally ~97% of `block_bytes`.
+    // Only trigger online resize2fs when >8% AND >128 MiB of the block device is unused.
+    let min_expected_fs = (block_bytes / 100).saturating_mul(92);
+    block_bytes > fs_bytes.saturating_add(RESIZE_THRESHOLD_BYTES) && fs_bytes < min_expected_fs
+}
+
+#[cfg(target_os = "linux")]
+fn maybe_auto_resize_root() {
+    let Ok(sectors_str) = fs::read_to_string("/sys/block/vda/size") else {
+        return;
+    };
+    let Ok(sectors) = sectors_str.trim().parse::<u64>() else {
+        return;
+    };
+    let Some(block_bytes) = sectors.checked_mul(512) else {
+        return;
+    };
+
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    let root_c = c"/";
+    if unsafe { libc::statvfs(root_c.as_ptr(), &raw mut st) } != 0 {
+        return;
+    }
+    let fs_bytes = (st.f_blocks as u64).saturating_mul(st.f_frsize as u64);
+    if !should_resize_root(block_bytes, fs_bytes) {
+        return;
+    }
+
+    let resize_bin = ["/sbin/resize2fs", "/usr/sbin/resize2fs"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+        .unwrap_or("resize2fs");
+    eprintln!(
+        "rsl-agent: expanding root ext4 online ({} MiB -> {} MiB)...",
+        fs_bytes / (1024 * 1024),
+        block_bytes / (1024 * 1024)
+    );
+    match Command::new(resize_bin).arg("/dev/vda").status() {
+        Ok(s) if s.success() => eprintln!("rsl-agent: online rootfs resize complete"),
+        Ok(s) => eprintln!("rsl-agent: resize2fs exited with {s}"),
+        Err(e) => eprintln!("rsl-agent: resize2fs skipped ({e})"),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn maybe_auto_resize_root() {}
+
+#[cfg(target_os = "linux")]
+fn configure_guest_network_native() {
+    use std::mem::zeroed;
+    use std::net::Ipv4Addr;
+
+    fn make_sockaddr_in(ip: Ipv4Addr) -> libc::sockaddr {
+        let mut sa: libc::sockaddr_in = unsafe { zeroed() };
+        sa.sin_family = libc::AF_INET as libc::sa_family_t;
+        sa.sin_addr = libc::in_addr {
+            s_addr: u32::from_ne_bytes(ip.octets()),
+        };
+        unsafe { std::mem::transmute(sa) }
+    }
+
+    fn set_iface_ip_and_up(fd: libc::c_int, name: &str, ip: Ipv4Addr, mask: Ipv4Addr) -> bool {
+        let mut ifr: libc::ifreq = unsafe { zeroed() };
+        for (i, b) in name.bytes().take(libc::IFNAMSIZ - 1).enumerate() {
+            ifr.ifr_name[i] = b as libc::c_char;
+        }
+        ifr.ifr_ifru.ifru_addr = make_sockaddr_in(ip);
+        if unsafe { libc::ioctl(fd, libc::SIOCSIFADDR as libc::Ioctl, &raw mut ifr) } != 0 {
+            return false;
+        }
+        ifr.ifr_ifru.ifru_netmask = make_sockaddr_in(mask);
+        let _ = unsafe { libc::ioctl(fd, libc::SIOCSIFNETMASK as libc::Ioctl, &raw mut ifr) };
+        if unsafe { libc::ioctl(fd, libc::SIOCGIFFLAGS as libc::Ioctl, &raw mut ifr) } == 0 {
+            let flags = unsafe { ifr.ifr_ifru.ifru_flags };
+            ifr.ifr_ifru.ifru_flags = flags | (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
+            let _ = unsafe { libc::ioctl(fd, libc::SIOCSIFFLAGS as libc::Ioctl, &raw mut ifr) };
+        }
+        true
+    }
+
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+    if fd < 0 {
+        return;
+    }
+
+    let _ = set_iface_ip_and_up(
+        fd,
+        "lo",
+        Ipv4Addr::new(127, 0, 0, 1),
+        Ipv4Addr::new(255, 0, 0, 0),
+    );
+
+    if set_iface_ip_and_up(
+        fd,
+        "eth0",
+        Ipv4Addr::new(10, 0, 2, 15),
+        Ipv4Addr::new(255, 255, 255, 0),
+    ) {
+        let mut rt: libc::rtentry = unsafe { zeroed() };
+        rt.rt_dst = make_sockaddr_in(Ipv4Addr::UNSPECIFIED);
+        rt.rt_genmask = make_sockaddr_in(Ipv4Addr::UNSPECIFIED);
+        rt.rt_gateway = make_sockaddr_in(Ipv4Addr::new(10, 0, 2, 2));
+        rt.rt_flags = (libc::RTF_UP | libc::RTF_GATEWAY) as libc::c_ushort;
+        let _ = unsafe { libc::ioctl(fd, libc::SIOCADDRT as libc::Ioctl, &raw mut rt) };
+    }
+
+    unsafe {
+        libc::close(fd);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn configure_guest_network_native() {}
+
+/// Minimal PID 1 Linux guest bootstrap: mount virtual filesystems, configure `eth0`
+/// for `UserNetBackend` (`10.0.2.15/24`, gw `10.0.2.2`, dns `10.0.2.3`), mount
+/// the Haiku VirtIO-9P host drive at `/mnt/boot`, and ensure the configured non-root
+/// Linux user exists if `rsl.user=<name>:<uid>:<gid>` is present on `/proc/cmdline`.
+fn bootstrap_guest_init() -> Option<GuestUser> {
+    let _ = fs::create_dir_all("/proc");
+    let _ = fs::create_dir_all("/sys");
+    let _ = fs::create_dir_all("/dev/pts");
+    let _ = fs::create_dir_all("/dev/shm");
+    let _ = fs::create_dir_all("/tmp");
+    let _ = fs::create_dir_all("/tmp/.X11-unix");
+    let _ = fs::create_dir_all("/run/user/0");
+    let _ = fs::create_dir_all(DEFAULT_HOST_MOUNT);
+
+    run_best_effort("mount", &["-t", "proc", "proc", "/proc"]);
+    run_best_effort("mount", &["-t", "sysfs", "sysfs", "/sys"]);
+    run_best_effort("mount", &["-t", "devpts", "devpts", "/dev/pts"]);
+    run_best_effort("mount", &["-t", "tmpfs", "tmpfs", "/dev/shm"]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        for (target, link) in [
+            ("/proc/self/fd", "/dev/fd"),
+            ("/proc/self/fd/0", "/dev/stdin"),
+            ("/proc/self/fd/1", "/dev/stdout"),
+            ("/proc/self/fd/2", "/dev/stderr"),
+        ] {
+            if !Path::new(link).exists() {
+                let _ = symlink(target, link);
+            }
+        }
+    }
+    maybe_auto_resize_root();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions("/run/user/0", fs::Permissions::from_mode(0o700));
+        let _ = fs::set_permissions("/tmp/.X11-unix", fs::Permissions::from_mode(0o1777));
+    }
+
+    configure_guest_network_native();
+    let _ = fs::write("/etc/resolv.conf", "nameserver 10.0.2.3\n");
+
+    run_best_effort(
+        "mount",
+        &[
+            "-t",
+            "9p",
+            "-o",
+            "trans=virtio,version=9p2000.L,msize=512000,cache=loose",
+            "host",
+            DEFAULT_HOST_MOUNT,
+        ],
+    );
+
+    let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    if let Some(spec) = user::parse_cmdline_user(&cmdline) {
+        match user::ensure_user_in_root(Path::new("/"), &spec) {
+            Ok(resolved) => {
+                eprintln!(
+                    "rsl-agent: default user '{}' (uid={}, gid={}, home={})",
+                    resolved.name,
+                    resolved.uid,
+                    resolved.gid,
+                    resolved.home.display()
+                );
+                return Some(resolved);
+            }
+            Err(e) => {
+                eprintln!("rsl-agent: failed to ensure user '{}': {e}", spec.name);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn poweroff_guest() {
+    unsafe {
+        libc::sync();
+        libc::reboot(libc::LINUX_REBOOT_CMD_POWER_OFF);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn poweroff_guest() {}
+
+/// When running as PID 1, fork a child (PID 2) to run `AgentServer` while PID 1
+/// reaps all reparented orphan zombies via `waitpid(-1)` and powers off the VM
+/// cleanly once PID 2 exits.
+#[cfg(target_os = "linux")]
+fn run_pid1_reaper_if_needed() -> bool {
+    if std::process::id() != 1 {
+        return false;
+    }
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return false;
+    }
+    if pid == 0 {
+        // Child (PID 2): proceed to run AgentServer normally.
+        return false;
+    }
+    // Parent (PID 1): reap every zombie until our agent child exits.
+    loop {
+        let mut status: libc::c_int = 0;
+        let reaped = unsafe { libc::waitpid(-1, &raw mut status, 0) };
+        if reaped == pid {
+            break;
+        }
+        if reaped < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+    }
+    poweroff_guest();
+    true
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_pid1_reaper_if_needed() -> bool {
+    false
+}
+
+fn main() -> std::io::Result<()> {
+    let mut listen_addr = format!("0.0.0.0:{DEFAULT_AGENT_PORT}");
+    let mut init_mode = std::process::id() == 1;
+    let mut enable_gui = true;
+    let mut gui_port: u32 = u32::from(DEFAULT_GUI_PORT);
+
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--init" => init_mode = true,
+            "--no-gui" => enable_gui = false,
+            "--gui-port" => {
+                if let Some(p) = args.next()
+                    && let Ok(parsed) = p.parse::<u32>()
+                {
+                    gui_port = parsed;
+                }
+            }
+            "--listen" => {
+                if let Some(a) = args.next() {
+                    listen_addr = a;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let default_user = if init_mode {
+        let u = bootstrap_guest_init();
+        if run_pid1_reaper_if_needed() {
+            return Ok(());
+        }
+        u
+    } else {
+        None
+    };
+
+    #[cfg(target_os = "linux")]
+    let xdg_runtime_dir = default_user
+        .as_ref()
+        .map(|u| PathBuf::from(format!("/run/user/{}", u.uid)))
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_XDG_RUNTIME_DIR));
+
+    #[cfg(target_os = "linux")]
+    let _wayland_bridge: Option<WaylandBridge> = if enable_gui {
+        let sock_path = xdg_runtime_dir.join(DEFAULT_WAYLAND_DISPLAY);
+        match WaylandBridge::start(sock_path.clone(), GuiHostEndpoint::Vsock { port: gui_port }) {
+            Ok(b) => {
+                if let Some(ref u) = default_user {
+                    use std::ffi::CString;
+                    use std::os::unix::ffi::OsStrExt;
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Ok(c) = CString::new(sock_path.as_os_str().as_bytes()) {
+                        unsafe {
+                            let _ =
+                                libc::chown(c.as_ptr(), u.uid as libc::uid_t, u.gid as libc::gid_t);
+                        }
+                    }
+                    let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o660));
+                }
+                eprintln!(
+                    "rsl-agent Wayland bridge listening on {} -> AF_VSOCK port {gui_port}",
+                    sock_path.display()
+                );
+                Some(b)
+            }
+            Err(e) => {
+                eprintln!("rsl-agent Wayland bridge disabled: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    #[cfg(target_os = "linux")]
+    let mut xwayland_child: Option<Child> =
+        if _wayland_bridge.is_some() && Path::new("/usr/bin/Xwayland").exists() {
+            Command::new("/usr/bin/Xwayland")
+                .args([":0", "-rootless", "-noreset"])
+                .env("XDG_RUNTIME_DIR", &xdg_runtime_dir)
+                .env("WAYLAND_DISPLAY", DEFAULT_WAYLAND_DISPLAY)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()
+        } else {
+            None
+        };
+
+    #[cfg(target_os = "linux")]
+    let server = AgentServer::bind(&listen_addr)?
+        .with_vsock_port(u32::from(DEFAULT_AGENT_PORT))
+        .with_port_watcher(true)
+        .with_default_user(default_user)
+        .with_xdg_runtime_dir(xdg_runtime_dir);
+
+    #[cfg(not(target_os = "linux"))]
+    let server = AgentServer::bind(&listen_addr)?
+        .with_vsock_port(u32::from(DEFAULT_AGENT_PORT))
+        .with_port_watcher(true)
+        .with_default_user(default_user);
+    let shutdown = server.shutdown_handle();
+    if let Some(vp) = server.vsock_port() {
+        eprintln!(
+            "rsl-agent listening on {} and AF_VSOCK port {vp}",
+            server.local_addr()
+        );
+    } else {
+        eprintln!("rsl-agent listening on {}", server.local_addr());
+    }
+
+    let res = server.run_until_stopped();
+
+    #[cfg(target_os = "linux")]
+    if let Some(mut xw) = xwayland_child.take() {
+        let _ = xw.kill();
+        let _ = xw.wait();
+    }
+
+    if init_mode && std::process::id() == 1 && shutdown.is_requested() {
+        poweroff_guest();
+    }
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_resize_root;
+
+    #[test]
+    fn test_should_resize_root_threshold() {
+        let mib = 1024 * 1024u64;
+        let gib = 1024 * mib;
+        assert!(should_resize_root(64 * gib, 2 * gib));
+        assert!(should_resize_root(64 * gib, 50 * gib));
+        assert!(!should_resize_root(64 * gib, 64 * gib));
+        // Fresh 64 GiB ext4 reports ~63943 MiB data blocks (97.6%): must NOT trigger resize.
+        assert!(!should_resize_root(64 * gib, 63_943 * mib));
+        assert!(!should_resize_root(256 * mib, 200 * mib));
+    }
+}

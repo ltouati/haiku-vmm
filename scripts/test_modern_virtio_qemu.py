@@ -2,8 +2,8 @@
 """
 Automated QEMU (AMD SVM / nested KVM) end-to-end test for Phases 4 & 5:
   1. Slim Linux 6.6.14 kernel with Modern VirtIO 1.0 PCI (INTx + ISR_CFG)
-  2. VirtIO-Vsock (Slot 9, IRQ 10, CID=3) driving `hsld --vsock --no-net --balloon`
-     (full `hsl` execution with NO VirtIO-Net NIC attached!)
+  2. VirtIO-Vsock (Slot 9, IRQ 10, CID=3) driving `rsld --vsock --no-net --balloon`
+     (full `rsl` execution with NO VirtIO-Net NIC attached!)
   3. VirtIO-Balloon (Slot 8, IRQ 9) with automatic Free Page Reporting probed by Linux
   4. VirtIO-Blk DISCARD (`discard_max_bytes > 0` and `fstrim /` succeeding)
 """
@@ -23,9 +23,9 @@ BASE_IMAGE = HAIKU_NVMM / "generated.x86_64/haiku-nightly.image"
 HAIKU_HPKG = HAIKU_NVMM / "generated.x86_64/objects/haiku/x86_64/packaging/packages/haiku.hpkg"
 BFS_SHELL = HAIKU_NVMM / "generated.x86_64/objects/linux/x86_64/release/tools/bfs_shell/bfs_shell"
 VMM_CLI = VMM_ROOT / "target/x86_64-unknown-haiku/release/vmm-cli"
-HSLD_BIN = VMM_ROOT / "target/x86_64-unknown-haiku/release/hsld"
-HSL_BIN = VMM_ROOT / "target/x86_64-unknown-haiku/release/hsl"
-HSL_AGENT = VMM_ROOT / "target/x86_64-unknown-linux-musl/release/hsl-agent"
+RSLD_BIN = VMM_ROOT / "target/x86_64-unknown-haiku/release/rsld"
+RSL_BIN = VMM_ROOT / "target/x86_64-unknown-haiku/release/rsl"
+RSL_AGENT = VMM_ROOT / "target/x86_64-unknown-linux-musl/release/rsl-agent"
 LINUX_KERNEL = (VMM_ROOT / "kernels/vmlinux-6.6.14").resolve()
 LINUX_DISK = VMM_ROOT / "kernels/ubuntu-jammy.ext4"
 
@@ -62,7 +62,7 @@ exec >"$LOG" 2>&1
 set -e
 cd "$DATA_DIR"
 
-echo "=== STEP 1: Installing AF_VSOCK-enabled /sbin/hsl-agent into guest ext4 ==="
+echo "=== STEP 1: Installing AF_VSOCK-enabled /sbin/rsl-agent into guest ext4 ==="
 mkfifo /tmp/in.fifo
 ./vmm-cli \
     --kernel ./vmlinux-6.6.14 \
@@ -76,15 +76,15 @@ VPID=$!
     i=0; while [ $i -lt 300 ]; do grep -q "# " "$DATA_DIR/install.log" 2>/dev/null && break; sleep 0.1; i=$((i+1)); done
     printf 'mkdir -p /mnt/boot && mount -t 9p -o trans=virtio,version=9p2000.L,msize=512000,cache=loose host /mnt/boot\n' >&3
     sleep 0.3
-    printf 'cp /mnt/boot/home/vmm-data/hsl-agent /sbin/hsl-agent && chmod 755 /sbin/hsl-agent && sync && umount /mnt/boot && poweroff -f\n' >&3
+    printf 'cp /mnt/boot/home/vmm-data/rsl-agent /sbin/rsl-agent && chmod 755 /sbin/rsl-agent && sync && umount /mnt/boot && poweroff -f\n' >&3
     w=0; while [ $w -lt 40 ]; do kill -0 "$VPID" 2>/dev/null || break; sleep 0.5; w=$((w+1)); done
     exec 3>&-
 ) &
 wait "$VPID"
 echo "=== INSTALL_OK ==="
 
-echo "=== STEP 2: Starting hsld in pure VirtIO-Vsock + Balloon mode (--vsock --no-net --balloon) ==="
-./hsld \
+echo "=== STEP 2: Starting rsld in pure VirtIO-Vsock + Balloon mode (--vsock --no-net --balloon) ==="
+./rsld \
     --vmm-cli ./vmm-cli \
     --kernel ./vmlinux-6.6.14 \
     --disk ./ubuntu-jammy.ext4 \
@@ -92,30 +92,30 @@ echo "=== STEP 2: Starting hsld in pure VirtIO-Vsock + Balloon mode (--vsock --n
     --vsock \
     --no-net \
     --balloon \
-    --socket /tmp/hsld-vsock.sock \
+    --socket /tmp/rsld-vsock.sock \
     --vmm-log "$DATA_DIR/vmm.log" \
     --idle-timeout 30 &
-HSLD_PID=$!
+RSLD_PID=$!
 
-i=0; while [ $i -lt 50 ]; do [ -S /tmp/hsld-vsock.sock ] && break; sleep 0.1; i=$((i+1)); done
-export HSL_SOCKET=/tmp/hsld-vsock.sock
+i=0; while [ $i -lt 50 ]; do [ -S /tmp/rsld-vsock.sock ] && break; sleep 0.1; i=$((i+1)); done
+export RSL_SOCKET=/tmp/rsld-vsock.sock
 
-# 1. Verify hsl executes cleanly over VirtIO-Vsock with NO NIC attached
-PWD_OUT=$(./hsl pwd </dev/null)
+# 1. Verify rsl executes cleanly over VirtIO-Vsock with NO NIC attached
+PWD_OUT=$(./rsl pwd </dev/null)
 echo "VSOCK_PWD=$PWD_OUT"
 [ "$PWD_OUT" = "/mnt/boot/home/vmm-data" ] && echo "TEST_VSOCK_CWD_OK"
 
-PIPE_OUT=$(printf 'modern virtio vsock\n' | ./hsl tr a-z A-Z)
+PIPE_OUT=$(printf 'modern virtio vsock\n' | ./rsl tr a-z A-Z)
 echo "VSOCK_PIPE=$PIPE_OUT"
 [ "$PIPE_OUT" = "MODERN VIRTIO VSOCK" ] && echo "TEST_VSOCK_PIPE_OK"
 
 # Confirm eth0 does NOT exist (proving transport is 100% VirtIO-Vsock, not TCP/IP!)
-NIC_CHECK=$(./hsl /bin/sh -c 'if [ -d /sys/class/net/eth0 ]; then echo HAS_ETH0; else echo NO_ETH0; fi' </dev/null)
+NIC_CHECK=$(./rsl /bin/sh -c 'if [ -d /sys/class/net/eth0 ]; then echo HAS_ETH0; else echo NO_ETH0; fi' </dev/null)
 echo "NIC_CHECK=$NIC_CHECK"
 [ "$NIC_CHECK" = "NO_ETH0" ] && echo "TEST_VSOCK_NO_NET_OK"
 
 # 2. Verify Modern VirtIO-Vsock & VirtIO-Balloon drivers bound in sysfs
-DRV_CHECK=$(./hsl /bin/sh -c '
+DRV_CHECK=$(./rsl /bin/sh -c '
     echo "DRIVERS:"
     ls -1 /sys/bus/virtio/drivers/
     ls -1 /sys/bus/virtio/drivers/virtio_balloon/ 2>/dev/null | grep -q "^virtio" && echo "BALLOON_BOUND"
@@ -126,7 +126,7 @@ echo "$DRV_CHECK" | grep -q "BALLOON_BOUND" && echo "TEST_MODERN_BALLOON_BOUND_O
 echo "$DRV_CHECK" | grep -q "VSOCK_BOUND" && echo "TEST_MODERN_VSOCK_BOUND_OK"
 
 # 3. Verify VirtIO-Blk DISCARD advertised & fstrim / succeeds
-DISCARD_OUT=$(./hsl /bin/sh -c '
+DISCARD_OUT=$(./rsl /bin/sh -c '
     DMAX=$(cat /sys/block/vda/queue/discard_max_bytes)
     echo "DISCARD_MAX=$DMAX"
     [ "$DMAX" -gt 0 ] && echo "DISCARD_ADV_OK"
@@ -141,19 +141,19 @@ echo "$DISCARD_OUT" | grep -q "DISCARD_ADV_OK" && echo "TEST_BLK_DISCARD_ADV_OK"
 echo "$DISCARD_OUT" | grep -q "FSTRIM_OK" && echo "TEST_BLK_FSTRIM_OK"
 
 # 4. Concurrent multiplexed sessions over VirtIO-Vsock
-./hsl /bin/sh -c 'sleep 0.2; echo vsock-tab-1' </dev/null >/tmp/vt1 &
+./rsl /bin/sh -c 'sleep 0.2; echo vsock-tab-1' </dev/null >/tmp/vt1 &
 P1=$!
-./hsl /bin/sh -c 'echo vsock-tab-2' </dev/null >/tmp/vt2 &
+./rsl /bin/sh -c 'echo vsock-tab-2' </dev/null >/tmp/vt2 &
 P2=$!
 wait "$P1" "$P2"
 [ "$(cat /tmp/vt1)" = "vsock-tab-1" ] && [ "$(cat /tmp/vt2)" = "vsock-tab-2" ] && echo "TEST_VSOCK_CONCURRENT_OK"
 
 # 5. Clean shutdown over VirtIO-Vsock
-./hsl --shutdown </dev/null
+./rsl --shutdown </dev/null
 echo "TEST_VSOCK_SHUTDOWN_OK"
 
-kill -TERM "$HSLD_PID" 2>/dev/null || true
-wait "$HSLD_PID" 2>/dev/null || true
+kill -TERM "$RSLD_PID" 2>/dev/null || true
+wait "$RSLD_PID" 2>/dev/null || true
 echo "=== QEMU_MODERN_VIRTIO_SUITE_DONE ==="
 sync
 cd /boot/home
@@ -200,9 +200,9 @@ def main() -> int:
         HAIKU_HPKG,
         BFS_SHELL,
         VMM_CLI,
-        HSLD_BIN,
-        HSL_BIN,
-        HSL_AGENT,
+        RSLD_BIN,
+        RSL_BIN,
+        RSL_AGENT,
         LINUX_KERNEL,
         LINUX_DISK,
     ):
@@ -257,12 +257,12 @@ def main() -> int:
             data_img,
             f"cp :{VMM_CLI} /myfs/vmm-cli\n"
             f"chmod 755 /myfs/vmm-cli\n"
-            f"cp :{HSLD_BIN} /myfs/hsld\n"
-            f"chmod 755 /myfs/hsld\n"
-            f"cp :{HSL_BIN} /myfs/hsl\n"
-            f"chmod 755 /myfs/hsl\n"
-            f"cp :{HSL_AGENT} /myfs/hsl-agent\n"
-            f"chmod 755 /myfs/hsl-agent\n"
+            f"cp :{RSLD_BIN} /myfs/rsld\n"
+            f"chmod 755 /myfs/rsld\n"
+            f"cp :{RSL_BIN} /myfs/rsl\n"
+            f"chmod 755 /myfs/rsl\n"
+            f"cp :{RSL_AGENT} /myfs/rsl-agent\n"
+            f"chmod 755 /myfs/rsl-agent\n"
             f"cp :{LINUX_KERNEL} /myfs/vmlinux-6.6.14\n"
             f"cp :{LINUX_DISK} /myfs/ubuntu-jammy.ext4\n"
             f"quit\n",

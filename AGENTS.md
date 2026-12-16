@@ -1,8 +1,8 @@
-# Agent Instructions — Haiku VMM & HSL (`haiku-vmm`)
+# Agent Instructions — Haiku VMM & RSL (`haiku-vmm`)
 
 ## Project Overview
 
-This repository implements a Rust **NVMM Virtual Machine Monitor** (`vmm`, `vmm-cli`) and a **WSL2/WSLg-style Linux subsystem** (`hsl` — *Haiku Subsystem for Linux* / *Renku Linux Subsystem*) targeting **Haiku / RenkuOS** (`x86_64-unknown-haiku`) using the Haiku NVMM kernel hypervisor (AMD SVM and Intel VMX).
+This repository implements a Rust **NVMM Virtual Machine Monitor** (`vmm`, `vmm-cli`) and a **WSL2/WSLg-style Linux subsystem** (`rsl` — *Renku Subsystem for Linux* / *Renku Subsystem for Linux*) targeting **Haiku / RenkuOS** (`x86_64-unknown-haiku`) using the Haiku NVMM kernel hypervisor (AMD SVM and Intel VMX).
 
 ## Workspace Crates
 
@@ -13,10 +13,10 @@ This repository implements a Rust **NVMM Virtual Machine Monitor** (`vmm`, `vmm-
 | `qcow2` | Haiku, Linux | Pure-Rust QCOW2 v2/v3 thin-provisioned virtual disk engine (64 KiB clusters, online `DISCARD`/`fstrim` tail compaction) |
 | `linux-loader` | Haiku, Linux | ELF / bzImage Linux kernel loader & zero-page boot parameters |
 | `vmm-bench` | Haiku, Linux | 3-tier VMM performance & stress benchmark suite |
-| `hsl-proto` | Haiku, Linux | Wire protocol for `hsld` ↔ `hsl` / `hsl-agent` control, multiplexed PTY/exec, port updates, VM lifecycle/config, and Wayland GUI bridge |
-| `hsl-agent` | Linux (`x86_64-unknown-linux-musl`) | Static in-guest PID 1 init + daemon: session multiplexer, `/proc/net/tcp` port watcher, pure-Rust Wayland compositor (`wl_shm`, `xdg-shell`, `xdg_positioner`, IVSHMEM zero-copy, bidirectional clipboard, live XKB keymap) |
-| `hsl-gui` | Haiku (`x86_64-unknown-haiku`), Linux (tests) | Native Haiku desktop renderer (Rust core + thin `libbe.so` C++ shim `native/be_shim.cpp`), Deskbar tray replicant (`native/hsl_tray.cpp`), BeOS HVIF vector icon (`native/hsl_icon.rdef`), and VM Configuration & Control Popup |
-| `hsl` | Haiku, Linux (tests) | `hsld` background VM supervisor daemon, `hsl` CLI client, first-boot thin QCOW2 distro provisioning (`provision.rs`), and Deskbar `.desktop` shortcut manager (`shortcuts.rs`) |
+| `rsl-proto` | Haiku, Linux | Wire protocol for `rsld` ↔ `rsl` / `rsl-agent` control, multiplexed PTY/exec, port updates, VM lifecycle/config, and Wayland GUI bridge |
+| `rsl-agent` | Linux (`x86_64-unknown-linux-musl`) | Static in-guest PID 1 init + daemon: session multiplexer, `/proc/net/tcp` port watcher, pure-Rust Wayland compositor (`wl_shm`, `xdg-shell`, `xdg_positioner`, IVSHMEM zero-copy, bidirectional clipboard, live XKB keymap) |
+| `rsl-gui` | Haiku (`x86_64-unknown-haiku`), Linux (tests) | Native Haiku desktop renderer (Rust core + thin `libbe.so` C++ shim `native/be_shim.cpp`), Deskbar tray replicant (`native/rsl_tray.cpp`), BeOS HVIF vector icon (`native/rsl_icon.rdef`), and VM Configuration & Control Popup |
+| `rsl` | Haiku, Linux (tests) | `rsld` background VM supervisor daemon, `rsl` CLI client, first-boot thin QCOW2 distro provisioning (`provision.rs`), and Deskbar `.desktop` shortcut manager (`shortcuts.rs`) |
 
 ## PCI Device & MMIO Map (Do Not Collide)
 
@@ -30,11 +30,11 @@ This repository implements a Rust **NVMM Virtual Machine Monitor** (`vmm`, `vmm-
 | Slot 8 | `virtio-balloon` | Modern VirtIO 1.0 + MSI-X, Free Page Reporting + `--balloon-ctl` UDS |
 | Slot 9 | `virtio-vsock` (`CID=3`) | Modern VirtIO 1.0 + MSI-X, host UDS `<sock>` & `<sock>_<port>` |
 | Slot 10 | `virtio-fs` (`--virtiofs`) | Modern VirtIO 1.0 + MSI-X, FUSE v7 symlink-jailed host share |
-| Slot 11 | `ivshmem` (`1AF4:1110`) | 32 MiB zero-copy framebuffer BAR2 (`GPA 0xE400_0000`) for `hsl-gui` |
+| Slot 11 | `ivshmem` (`1AF4:1110`) | 32 MiB zero-copy framebuffer BAR2 (`GPA 0xE400_0000`) for `rsl-gui` |
 
 ## Critical Haiku / NVMM Invariants
 
-1. **NEVER pass `-fno-rtti` when compiling Haiku `libbe.so` C++** (`hsl-gui/native/be_shim.cpp`, `hsl-gui/native/hsl_tray.cpp`): `libbe.so` uses `dynamic_cast<BView*>` internally (e.g. `BWindow::_FindView`) and will segfault in `__dynamic_cast` if RTTI is disabled.
+1. **NEVER pass `-fno-rtti` when compiling Haiku `libbe.so` C++** (`rsl-gui/native/be_shim.cpp`, `rsl-gui/native/rsl_tray.cpp`): `libbe.so` uses `dynamic_cast<BView*>` internally (e.g. `BWindow::_FindView`) and will segfault in `__dynamic_cast` if RTTI is disabled.
 2. **Never call `BWindow::Quit()` synchronously inside `QuitRequested()`**: Remove the window from tracking maps and return `true` from `QuitRequested()`.
 3. **Use `BMessenger` for cross-thread Haiku window/replicant messages**: Never dereference a raw `BWindow*` across threads without kernel-port-backed `BMessenger`.
 4. **Export `BArchivable::Instantiate(BMessage*)` out-of-line in Deskbar add-ons**: Inline definitions inside the class body are not emitted into the dynamic symbol table and cause `instantiate_object` to fail in Deskbar.
@@ -46,7 +46,7 @@ This repository implements a Rust **NVMM Virtual Machine Monitor** (`vmm`, `vmm-
 
 1. **TDD first**: Write failing unit or integration tests before implementing fixes or features.
 2. **Local verification**: Run `cargo clippy --no-deps --all-targets -- -D warnings` and `cargo test` for all modified crates.
-3. **Cross-compilation & runtime verification**: Never claim a Haiku or guest change works merely because it compiles on Linux. Cross-compile for `x86_64-unknown-haiku` (and `x86_64-unknown-linux-musl` when modifying `hsl-agent`) and run the relevant QEMU nested-SVM E2E test in `scripts/` (and bare-metal Haiku hardware when available).
+3. **Cross-compilation & runtime verification**: Never claim a Haiku or guest change works merely because it compiles on Linux. Cross-compile for `x86_64-unknown-haiku` (and `x86_64-unknown-linux-musl` when modifying `rsl-agent`) and run the relevant QEMU nested-SVM E2E test in `scripts/` (and bare-metal Haiku hardware when available).
 4. **Pre-commit audit**: Run `/strict-code-reviewer` (see `.agents/skills/strict-code-reviewer/SKILL.md`) and, for security-sensitive changes, `/security-reviewer` (see `.agents/skills/security-reviewer/SKILL.md`) before committing.
 5. **Licensing & commits**:
    - New source files must include `// SPDX-License-Identifier: MIT` (or `/* SPDX-License-Identifier: MIT */`).

@@ -424,7 +424,7 @@ impl UserNetBackend {
         })
     }
 
-    /// Dynamically bind a new host-to-guest TCP forward at runtime (e.g. from `hsl-agent`).
+    /// Dynamically bind a new host-to-guest TCP forward at runtime (e.g. from `rsl-agent`).
     pub fn add_dynamic_hostfwd(&mut self, rule: HostFwdRule) -> io::Result<()> {
         if rule.host_port == 0 || rule.guest_port == 0 {
             return Err(io::Error::new(

@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Build the tiny self-contained Linux bootstrap initramfs (`hsl-bootstrap.cpio.gz`).
+"""Build the tiny self-contained Linux bootstrap initramfs (`rsl-bootstrap.cpio.gz`).
 
-When `hsld` boots for the first time and the target `.qcow2` disk does not yet
-exist, `hsld` creates a thin-provisioned 64 GiB QCOW2 disk, stages a Linux
-rootfs tarball + `hsl-agent` binary in a temporary directory shared over
-VirtIO-9P (`tag=stage`), and boots `vmm-cli --initrd hsl-bootstrap.cpio.gz`.
+When `rsld` boots for the first time and the target `.qcow2` disk does not yet
+exist, `rsld` creates a thin-provisioned 64 GiB QCOW2 disk, stages a Linux
+rootfs tarball + `rsl-agent` binary in a temporary directory shared over
+VirtIO-9P (`tag=stage`), and boots `vmm-cli --initrd rsl-bootstrap.cpio.gz`.
 
 Inside the VM, `/init`:
   1. Waits for `/dev/vda` and mounts the host staging directory at `/stage`.
   2. Formats `/dev/vda` as ext4 (with lazy init + nodiscard for instant thin provisioning).
   3. Extracts `/stage/rootfs.tar*` onto `/target`.
-  4. Installs `/stage/hsl-agent` -> `/target/sbin/hsl-agent` (and optional `wl_demo`).
+  4. Installs `/stage/rsl-agent` -> `/target/sbin/rsl-agent` (and optional `wl_demo`).
   5. Writes baseline `/etc/resolv.conf`, `/etc/hosts`, `/etc/hostname` and mountpoints.
   6. Unmounts cleanly, writes `/stage/.provision_ok`, and powers off via ACPI S5.
 """
@@ -37,7 +37,7 @@ mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
 
 fail() {
-    echo "hsl-bootstrap ERROR: $1"
+    echo "rsl-bootstrap ERROR: $1"
     if [ -d /stage ]; then
         printf '%s\n' "$1" > /stage/.provision_err 2>/dev/null || true
         sync
@@ -49,7 +49,7 @@ fail() {
     exit 1
 }
 
-echo "hsl-bootstrap: waiting for /dev/vda..."
+echo "rsl-bootstrap: waiting for /dev/vda..."
 i=0
 while [ ! -b /dev/vda ] && [ "$i" -lt 50 ]; do
     usleep 100000 2>/dev/null || sleep 1
@@ -61,10 +61,10 @@ mkdir -p /stage /target
 mount -t 9p -o trans=virtio,version=9p2000.L,msize=512000,cache=loose stage /stage \
     || fail "failed to mount VirtIO-9P stage share"
 
-echo "hsl-bootstrap: formatting /dev/vda as ext4..."
+echo "rsl-bootstrap: formatting /dev/vda as ext4..."
 /sbin/mke2fs -t ext4 -F -q \
     -E lazy_itable_init=1,lazy_journal_init=1,nodiscard \
-    -L hsl-root /dev/vda \
+    -L rsl-root /dev/vda \
     || fail "mke2fs failed on /dev/vda"
 
 mount -t ext4 /dev/vda /target || fail "failed to mount new ext4 rootfs"
@@ -78,7 +78,7 @@ for cand in /stage/rootfs.tar.gz /stage/rootfs.tgz /stage/rootfs.tar.xz /stage/r
 done
 [ -n "$ROOTFS_TAR" ] || fail "no rootfs tarball found in /stage"
 
-echo "hsl-bootstrap: extracting $ROOTFS_TAR..."
+echo "rsl-bootstrap: extracting $ROOTFS_TAR..."
 case "$ROOTFS_TAR" in
     *.tar.gz|*.tgz)
         gunzip -c "$ROOTFS_TAR" | tar -xpf - -C /target || fail "failed to extract gzip rootfs tarball"
@@ -94,11 +94,11 @@ case "$ROOTFS_TAR" in
         ;;
 esac
 
-if [ -f /stage/hsl-agent ]; then
-    echo "hsl-bootstrap: installing /sbin/hsl-agent..."
+if [ -f /stage/rsl-agent ]; then
+    echo "rsl-bootstrap: installing /sbin/rsl-agent..."
     mkdir -p /target/sbin
-    cp /stage/hsl-agent /target/sbin/hsl-agent || fail "failed to install /sbin/hsl-agent"
-    chmod 0755 /target/sbin/hsl-agent
+    cp /stage/rsl-agent /target/sbin/rsl-agent || fail "failed to install /sbin/rsl-agent"
+    chmod 0755 /target/sbin/rsl-agent
 fi
 
 if [ -f /stage/wl_demo ]; then
@@ -114,10 +114,10 @@ chmod 0700 /target/run/user/0
 
 printf 'nameserver 10.0.2.3\n' > /target/etc/resolv.conf
 if [ ! -f /target/etc/hosts ]; then
-    printf '127.0.0.1 localhost hsl\n::1 localhost ip6-localhost ip6-loopback\n' > /target/etc/hosts
+    printf '127.0.0.1 localhost rsl\n::1 localhost ip6-localhost ip6-loopback\n' > /target/etc/hosts
 fi
 if [ ! -f /target/etc/hostname ]; then
-    printf 'hsl\n' > /target/etc/hostname
+    printf 'rsl\n' > /target/etc/hostname
 fi
 
 sync
@@ -126,7 +126,7 @@ echo "OK" > /stage/.provision_ok
 sync
 umount /stage || true
 
-echo "hsl-bootstrap: provisioning complete, powering off."
+echo "rsl-bootstrap: provisioning complete, powering off."
 sync
 poweroff -f
 sleep 5
@@ -161,7 +161,7 @@ def build_initrd(output: Path) -> None:
     if not os.path.exists(mke2fs):
         sys.exit("ERROR: mke2fs binary not found on host")
 
-    with tempfile.TemporaryDirectory(prefix="hsl-bootstrap-") as tmpdir:
+    with tempfile.TemporaryDirectory(prefix="rsl-bootstrap-") as tmpdir:
         root = Path(tmpdir)
         for d in ["bin", "sbin", "usr/bin", "usr/sbin", "etc", "proc", "sys", "dev", "lib", "lib64", "stage", "target"]:
             (root / d).mkdir(parents=True, exist_ok=True)
@@ -226,12 +226,12 @@ def build_initrd(output: Path) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build HSL bootstrap initramfs")
+    parser = argparse.ArgumentParser(description="Build RSL bootstrap initramfs")
     parser.add_argument(
         "-o",
         "--output",
         type=Path,
-        default=Path("target/hsl-bootstrap.cpio.gz"),
+        default=Path("target/rsl-bootstrap.cpio.gz"),
         help="Output cpio.gz path",
     )
     args = parser.parse_args()

@@ -4,7 +4,7 @@
 //!
 //! Backed by an NVMM-mapped host memory region (`nvmm_hva_map` + `nvmm_gpa_map`). On Haiku/RenkuOS,
 //! `nvmm_hva_map` creates a cloneable userland `VMArea` (`area_for(hva_ptr)`) backed by the exact
-//! `VMAnonymousCache` mapped into guest EPT/NPT tables, allowing `hsl-gui` to `clone_area()` the
+//! `VMAnonymousCache` mapped into guest EPT/NPT tables, allowing `rsl-gui` to `clone_area()` the
 //! shared framebuffer with zero VM-exits on pixel writes.
 
 use std::io;
@@ -84,7 +84,7 @@ impl IvshmemHostBacking {
 
     /// Map this backing region into the VM's hypervisor address space at `gpa` (`NVMM_PROT_READ |
     /// NVMM_PROT_WRITE`). On Haiku, queries `area_for()` after `nvmm_hva_map` so peer processes
-    /// (`hsl-gui`) can `clone_area()` the exact shared `VMCache`.
+    /// (`rsl-gui`) can `clone_area()` the exact shared `VMCache`.
     pub fn map_into_machine<B: HypervisorBackend>(
         &mut self,
         machine: &mut Machine<B>,
@@ -99,7 +99,7 @@ impl IvshmemHostBacking {
             if aid < 0 {
                 return Err(anyhow!("area_for() failed on ivshmem HVA: {aid}"));
             }
-            // Mark the NVMM-backed VMArea cloneable so sibling `hsl-gui` can `clone_area()` it
+            // Mark the NVMM-backed VMArea cloneable so sibling `rsl-gui` can `clone_area()` it
             // read-only (`vm_clone_area` requires `B_CLONEABLE_AREA` across teams).
             let prot_status =
                 unsafe { set_area_protection(aid, B_READ_AREA | B_WRITE_AREA | B_CLONEABLE_AREA) };

@@ -1,0 +1,5924 @@
+// SPDX-License-Identifier: MIT
+//! Lightweight in-guest Wayland compositor bridging Linux Wayland clients
+//! (`/run/user/0/wayland-0`) to the Haiku host `rsl-gui` renderer over
+//! `rsl_proto::gui` (VirtIO-Vsock port 20000 or Unix socket for tests).
+
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use rsl_proto::gui::{
+    GUI_PROTOCOL_VERSION, GuiGuestMsg, GuiHostMsg, MAX_GUI_CLIPBOARD_LEN, MAX_GUI_DIM,
+    read_gui_host_msg, write_gui_guest_msg,
+};
+
+pub const DEFAULT_XDG_RUNTIME_DIR: &str = "/run/user/0";
+pub const DEFAULT_WAYLAND_DISPLAY: &str = "wayland-0";
+
+const AF_VSOCK: libc::c_int = 40;
+const VMADDR_CID_HOST: u32 = 2;
+const MAX_SHM_POOL_SIZE: usize = 256 * 1024 * 1024;
+const MAX_FRAME_STRIP_BYTES: usize = 8 * 1024 * 1024;
+const MAX_QUEUED_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const IVSHMEM_SLOT_BYTES: usize = 8 * 1024 * 1024;
+const FRAME_ACK_TIMEOUT: Duration = Duration::from_millis(50);
+const MFD_NOEXEC_SEAL: libc::c_uint = 0x0008;
+const MAX_WL_MSG_SIZE: usize = 4096;
+const MAX_PENDING_FDS: usize = 64;
+const MAX_WL_OBJECTS: usize = 16_384;
+const WL_SERVER_ID_START: u32 = 0xFF00_0000;
+const MAX_LIVE_DATA_OFFERS: usize = 64;
+const MAX_DATA_SOURCE_MIMES: usize = 32;
+const MAX_CONCURRENT_CLIPBOARD_IO: usize = 8;
+const CLIPBOARD_IO_TIMEOUT: Duration = Duration::from_secs(2);
+
+static ACTIVE_CLIPBOARD_IO: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+struct ClipboardIoGuard;
+
+impl ClipboardIoGuard {
+    fn try_acquire() -> Option<Self> {
+        ACTIVE_CLIPBOARD_IO
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < MAX_CONCURRENT_CLIPBOARD_IO).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for ClipboardIoGuard {
+    fn drop(&mut self) {
+        ACTIVE_CLIPBOARD_IO.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+// Wayland SHM pixel formats
+const WL_SHM_FORMAT_ARGB8888: u32 = 0;
+const WL_SHM_FORMAT_XRGB8888: u32 = 1;
+
+// Wayland seat capabilities
+const WL_SEAT_CAPABILITY_POINTER: u32 = 1;
+const WL_SEAT_CAPABILITY_KEYBOARD: u32 = 2;
+
+// Wayland xdg_toplevel states & decoration modes
+const XDG_TOPLEVEL_STATE_ACTIVATED: u32 = 4;
+const ZXDG_DECORATION_MODE_SERVER_SIDE: u32 = 2;
+
+// Wayland keyboard keymap format
+const WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1: u32 = 1;
+
+// Global registry IDs
+const GLOBAL_COMPOSITOR: u32 = 1;
+const GLOBAL_SHM: u32 = 2;
+const GLOBAL_XDG_WM_BASE: u32 = 3;
+const GLOBAL_SEAT: u32 = 4;
+const GLOBAL_OUTPUT: u32 = 5;
+const GLOBAL_SUBCOMPOSITOR: u32 = 6;
+const GLOBAL_DATA_DEVICE_MGR: u32 = 7;
+const GLOBAL_XDG_DECORATION_MGR: u32 = 8;
+
+/// Minimal valid XKB v1 US QWERTY keymap matching standard Linux evdev keycodes (+8 XKB offset).
+const MINIMAL_XKB_KEYMAP: &str = r#"xkb_keymap {
+xkb_keycodes "(unnamed)" {
+    minimum = 8;
+    maximum = 255;
+    <ESC>  = 9;
+    <AE01> = 10; <AE02> = 11; <AE03> = 12; <AE04> = 13; <AE05> = 14;
+    <AE06> = 15; <AE07> = 16; <AE08> = 17; <AE09> = 18; <AE10> = 19;
+    <AE11> = 20; <AE12> = 21; <BKSP> = 22; <TAB>  = 23;
+    <AD01> = 24; <AD02> = 25; <AD03> = 26; <AD04> = 27; <AD05> = 28;
+    <AD06> = 29; <AD07> = 30; <AD08> = 31; <AD09> = 32; <AD10> = 33;
+    <AD11> = 34; <AD12> = 35; <RTRN> = 36; <LCTL> = 37;
+    <AC01> = 38; <AC02> = 39; <AC03> = 40; <AC04> = 41; <AC05> = 42;
+    <AC06> = 43; <AC07> = 44; <AC08> = 45; <AC09> = 46; <AC10> = 47;
+    <AC11> = 48; <TLDE> = 49; <LFSH> = 50; <BKSL> = 51;
+    <AB01> = 52; <AB02> = 53; <AB03> = 54; <AB04> = 55; <AB05> = 56;
+    <AB06> = 57; <AB07> = 58; <AB08> = 59; <AB09> = 60; <AB10> = 61;
+    <RTSH> = 62; <LALT> = 64; <SPCE> = 65; <CAPS> = 66;
+    <FK01> = 67; <FK02> = 68; <FK03> = 69; <FK04> = 70; <FK05> = 71;
+    <FK06> = 72; <FK07> = 73; <FK08> = 74; <FK09> = 75; <FK10> = 76;
+    <FK11> = 95; <FK12> = 96; <RCTL> = 105; <RALT> = 108;
+    <HOME> = 110; <UP> = 111; <PGUP> = 112; <LEFT> = 113; <RGHT> = 114;
+    <END> = 115; <DOWN> = 116; <PGDN> = 117; <INS> = 118; <DELE> = 119;
+    <LWIN> = 133; <RWIN> = 134;
+};
+xkb_types "(unnamed)" {
+    virtual_modifiers NumLock,Alt,LevelThree,Super;
+    type "ONE_LEVEL" {
+        modifiers = none;
+        level_name[Level1] = "Any";
+    };
+    type "ALPHABETIC" {
+        modifiers = Shift+Lock;
+        map[Shift] = Level2;
+        map[Lock] = Level2;
+        level_name[Level1] = "Base";
+        level_name[Level2] = "Caps";
+    };
+    type "TWO_LEVEL" {
+        modifiers = Shift;
+        map[Shift] = Level2;
+        level_name[Level1] = "Base";
+        level_name[Level2] = "Shift";
+    };
+};
+xkb_compatibility "(unnamed)" {
+    interpret Any+AnyOf(all) { action = SetMods(modifiers=modMapMods,clearLocks); };
+};
+xkb_symbols "(unnamed)" {
+    key <ESC>  { [ Escape ] };
+    key <AE01> { [ 1, exclam ] };
+    key <AE02> { [ 2, at ] };
+    key <AE03> { [ 3, numbersign ] };
+    key <AE04> { [ 4, dollar ] };
+    key <AE05> { [ 5, percent ] };
+    key <AE06> { [ 6, asciicircum ] };
+    key <AE07> { [ 7, ampersand ] };
+    key <AE08> { [ 8, asterisk ] };
+    key <AE09> { [ 9, parenleft ] };
+    key <AE10> { [ 0, parenright ] };
+    key <AE11> { [ minus, underscore ] };
+    key <AE12> { [ equal, plus ] };
+    key <BKSP> { [ BackSpace ] };
+    key <TAB>  { [ Tab, ISO_Left_Tab ] };
+    key <AD01> { [ q, Q ] }; key <AD02> { [ w, W ] }; key <AD03> { [ e, E ] };
+    key <AD04> { [ r, R ] }; key <AD05> { [ t, T ] }; key <AD06> { [ y, Y ] };
+    key <AD07> { [ u, U ] }; key <AD08> { [ i, I ] }; key <AD09> { [ o, O ] };
+    key <AD10> { [ p, P ] }; key <AD11> { [ bracketleft, braceleft ] };
+    key <AD12> { [ bracketright, braceright ] }; key <RTRN> { [ Return ] };
+    key <LCTL> { [ Control_L ] };
+    key <AC01> { [ a, A ] }; key <AC02> { [ s, S ] }; key <AC03> { [ d, D ] };
+    key <AC04> { [ f, F ] }; key <AC05> { [ g, G ] }; key <AC06> { [ h, H ] };
+    key <AC07> { [ j, J ] }; key <AC08> { [ k, K ] }; key <AC09> { [ l, L ] };
+    key <AC10> { [ semicolon, colon ] }; key <AC11> { [ apostrophe, quotedbl ] };
+    key <TLDE> { [ grave, asciitilde ] }; key <LFSH> { [ Shift_L ] };
+    key <BKSL> { [ backslash, bar ] };
+    key <AB01> { [ z, Z ] }; key <AB02> { [ x, X ] }; key <AB03> { [ c, C ] };
+    key <AB04> { [ v, V ] }; key <AB05> { [ b, B ] }; key <AB06> { [ n, N ] };
+    key <AB07> { [ m, M ] }; key <AB08> { [ comma, less ] };
+    key <AB09> { [ period, greater ] }; key <AB10> { [ slash, question ] };
+    key <RTSH> { [ Shift_R ] }; key <LALT> { [ Alt_L ] };
+    key <SPCE> { [ space ] }; key <CAPS> { [ Caps_Lock ] };
+    key <FK01> { [ F1 ] }; key <FK02> { [ F2 ] }; key <FK03> { [ F3 ] };
+    key <FK04> { [ F4 ] }; key <FK05> { [ F5 ] }; key <FK06> { [ F6 ] };
+    key <FK07> { [ F7 ] }; key <FK08> { [ F8 ] }; key <FK09> { [ F9 ] };
+    key <FK10> { [ F10 ] }; key <FK11> { [ F11 ] }; key <FK12> { [ F12 ] };
+    key <RCTL> { [ Control_R ] }; key <RALT> { [ Alt_R ] };
+    key <HOME> { [ Home ] }; key <UP>   { [ Up ] }; key <PGUP> { [ Prior ] };
+    key <LEFT> { [ Left ] }; key <RGHT> { [ Right ] }; key <END> { [ End ] };
+    key <DOWN> { [ Down ] }; key <PGDN> { [ Next ] };
+    key <INS>  { [ Insert ] }; key <DELE> { [ Delete ] };
+    key <LWIN> { [ Super_L ] }; key <RWIN> { [ Super_R ] };
+    modifier_map Shift   { <LFSH>, <RTSH> };
+    modifier_map Lock    { <CAPS> };
+    modifier_map Control { <LCTL>, <RCTL> };
+    modifier_map Mod1    { <LALT>, <RALT> };
+    modifier_map Mod4    { <LWIN>, <RWIN> };
+};
+};
+"#;
+
+#[repr(C)]
+struct SockAddrVm {
+    svm_family: libc::sa_family_t,
+    svm_reserved1: u16,
+    svm_port: u32,
+    svm_cid: u32,
+    svm_flags: u8,
+    svm_zero: [u8; 3],
+}
+
+/// Where the in-guest Wayland bridge connects to reach the Haiku host `rsl-gui` renderer.
+#[derive(Clone, Debug)]
+pub enum GuiHostEndpoint {
+    /// VirtIO-Vsock `(VMADDR_CID_HOST = 2, port)`.
+    Vsock { port: u32 },
+    /// Unix domain socket (used in host unit tests).
+    Unix(PathBuf),
+}
+
+enum HostStream {
+    Unix(UnixStream),
+    Fd(OwnedFd),
+}
+
+impl HostStream {
+    fn try_clone(&self) -> io::Result<Self> {
+        match self {
+            Self::Unix(s) => Ok(Self::Unix(s.try_clone()?)),
+            Self::Fd(fd) => {
+                let dup = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+                if dup < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(Self::Fd(unsafe { OwnedFd::from_raw_fd(dup) }))
+            }
+        }
+    }
+}
+
+impl Read for HostStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Unix(s) => s.read(buf),
+            Self::Fd(fd) => loop {
+                let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+                if n >= 0 {
+                    return Ok(n as usize);
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() != ErrorKind::Interrupted {
+                    return Err(err);
+                }
+            },
+        }
+    }
+}
+
+impl Write for HostStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Unix(s) => s.write(buf),
+            Self::Fd(fd) => loop {
+                let n = unsafe { libc::write(fd.as_raw_fd(), buf.as_ptr().cast(), buf.len()) };
+                if n >= 0 {
+                    return Ok(n as usize);
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() != ErrorKind::Interrupted {
+                    return Err(err);
+                }
+            },
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Unix(s) => s.flush(),
+            Self::Fd(_) => Ok(()),
+        }
+    }
+}
+
+fn connect_host_stream(endpoint: &GuiHostEndpoint) -> io::Result<HostStream> {
+    match endpoint {
+        GuiHostEndpoint::Unix(path) => Ok(HostStream::Unix(UnixStream::connect(path)?)),
+        GuiHostEndpoint::Vsock { port } => {
+            let raw_fd =
+                unsafe { libc::socket(AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+            if raw_fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+            let addr = SockAddrVm {
+                svm_family: AF_VSOCK as libc::sa_family_t,
+                svm_reserved1: 0,
+                svm_port: *port,
+                svm_cid: VMADDR_CID_HOST,
+                svm_flags: 0,
+                svm_zero: [0; 3],
+            };
+            let rc = unsafe {
+                libc::connect(
+                    fd.as_raw_fd(),
+                    (&raw const addr).cast::<libc::sockaddr>(),
+                    std::mem::size_of::<SockAddrVm>() as libc::socklen_t,
+                )
+            };
+            if rc < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(HostStream::Fd(fd))
+        }
+    }
+}
+
+/// Pipe-backed wakeup queue delivering `GuiHostMsg` events into a Wayland client thread.
+struct ClientEventQueue {
+    queue: Mutex<VecDeque<GuiHostMsg>>,
+    wake_rx: OwnedFd,
+    wake_tx: OwnedFd,
+}
+
+impl ClientEventQueue {
+    fn new() -> io::Result<Self> {
+        let mut fds = [0 as RawFd; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            queue: Mutex::new(VecDeque::new()),
+            wake_rx: unsafe { OwnedFd::from_raw_fd(fds[0]) },
+            wake_tx: unsafe { OwnedFd::from_raw_fd(fds[1]) },
+        })
+    }
+
+    fn rx_fd(&self) -> RawFd {
+        self.wake_rx.as_raw_fd()
+    }
+
+    fn push(&self, msg: GuiHostMsg) {
+        if let Ok(mut q) = self.queue.lock() {
+            q.push_back(msg);
+        }
+        let b = [1u8];
+        let _ = unsafe { libc::write(self.wake_tx.as_raw_fd(), b.as_ptr().cast(), 1) };
+    }
+
+    fn drain(&self) -> Vec<GuiHostMsg> {
+        let mut drain_buf = [0u8; 64];
+        loop {
+            let n = unsafe {
+                libc::read(
+                    self.wake_rx.as_raw_fd(),
+                    drain_buf.as_mut_ptr().cast(),
+                    drain_buf.len(),
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+        }
+        self.queue
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default()
+    }
+}
+
+/// Mapped IVSHMEM PCI BAR2 ring buffer (`4 x 8 MiB = 32 MiB`) shared directly with Haiku
+/// `rsl-gui` for zero-copy, zero-VM-exit framebuffer transfers.
+struct IvshmemRing {
+    _file: fs::File,
+    ptr: *mut u8,
+    len: usize,
+    slot_bytes: usize,
+    num_slots: usize,
+    next_slot: usize,
+    next_seq: u32,
+}
+
+// SAFETY: Access to `IvshmemRing` is serialized through `Mutex<Option<IvshmemRing>>`.
+unsafe impl Send for IvshmemRing {}
+
+impl IvshmemRing {
+    /// Discover the `ivshmem-plain` PCI device (`1af4:1110`) via Linux sysfs, enable memory
+    /// space, and `mmap` its prefetchable BAR2 (`resource2`).
+    fn open_pci() -> Option<Self> {
+        let entries = fs::read_dir("/sys/bus/pci/devices").ok()?;
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            let Ok(vendor) = fs::read_to_string(dir.join("vendor")) else {
+                continue;
+            };
+            let Ok(device) = fs::read_to_string(dir.join("device")) else {
+                continue;
+            };
+            if vendor.trim().eq_ignore_ascii_case("0x1af4")
+                && device.trim().eq_ignore_ascii_case("0x1110")
+            {
+                let _ = fs::write(dir.join("enable"), b"1");
+                if let Ok(ring) = Self::from_path(&dir.join("resource2"), IVSHMEM_SLOT_BYTES) {
+                    return Some(ring);
+                }
+            }
+        }
+        None
+    }
+
+    fn from_path(path: &Path, slot_bytes: usize) -> io::Result<Self> {
+        let file = fs::OpenOptions::new().read(true).write(true).open(path)?;
+        let len = file.metadata()?.len() as usize;
+        if len < slot_bytes || slot_bytes < 4096 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "ivshmem region smaller than one slot",
+            ));
+        }
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let num_slots = (len / slot_bytes).clamp(1, 8);
+        Ok(Self {
+            _file: file,
+            ptr: ptr.cast::<u8>(),
+            len,
+            slot_bytes,
+            num_slots,
+            next_slot: 0,
+            next_seq: 1,
+        })
+    }
+
+    fn alloc_slot(&mut self, needed_bytes: usize) -> Option<(u32, u32, &mut [u8])> {
+        if needed_bytes == 0 || needed_bytes > self.slot_bytes {
+            return None;
+        }
+        let slot_off = self.next_slot * self.slot_bytes;
+        if slot_off + needed_bytes > self.len {
+            return None;
+        }
+        self.next_slot = (self.next_slot + 1) % self.num_slots;
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        let slice = unsafe { std::slice::from_raw_parts_mut(self.ptr.add(slot_off), needed_bytes) };
+        Some((slot_off as u32, seq, slice))
+    }
+}
+
+impl Drop for IvshmemRing {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                libc::munmap(self.ptr.cast(), self.len);
+            }
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+struct OutboundQueue {
+    msgs: VecDeque<GuiGuestMsg>,
+    queued_frame_bytes: usize,
+    writer_active: bool,
+}
+
+fn msg_frame_bytes(msg: &GuiGuestMsg) -> usize {
+    match msg {
+        GuiGuestMsg::WindowFrame { pixels, .. } => pixels.len(),
+        _ => 0,
+    }
+}
+
+/// Shared link between all Wayland clients and the single Haiku host GUI renderer connection.
+/// Uses a dedicated async writer thread (`rsl-gui-tx`) so multi-hundred-KiB frame transfers over
+/// VirtIO-Vsock never block `WaylandClient::run` from forwarding keyboard/mouse input events.
+struct SharedHostBridge {
+    endpoint: GuiHostEndpoint,
+    connect_lock: Mutex<()>,
+    tx: Mutex<OutboundQueue>,
+    tx_data_cv: Condvar,
+    tx_space_cv: Condvar,
+    screen_size: Mutex<(u32, u32)>,
+    keymap: Mutex<String>,
+    clipboard: Mutex<(u64, String)>,
+    ivshmem: Mutex<Option<IvshmemRing>>,
+    host_shm_size: AtomicU32,
+    host_supports_ack: AtomicBool,
+    in_flight_shm: AtomicU32,
+    next_window_id: AtomicU32,
+    window_routes: Mutex<HashMap<u32, Arc<ClientEventQueue>>>,
+    client_queues: Mutex<Vec<Weak<ClientEventQueue>>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl SharedHostBridge {
+    #[cfg(test)]
+    fn new(endpoint: GuiHostEndpoint, stop: Arc<AtomicBool>) -> Arc<Self> {
+        Self::new_with_ivshmem(endpoint, stop, None)
+    }
+
+    fn new_with_ivshmem(
+        endpoint: GuiHostEndpoint,
+        stop: Arc<AtomicBool>,
+        ivshmem: Option<IvshmemRing>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            endpoint,
+            connect_lock: Mutex::new(()),
+            tx: Mutex::new(OutboundQueue {
+                msgs: VecDeque::new(),
+                queued_frame_bytes: 0,
+                writer_active: false,
+            }),
+            tx_data_cv: Condvar::new(),
+            tx_space_cv: Condvar::new(),
+            screen_size: Mutex::new((1920, 1080)),
+            keymap: Mutex::new(MINIMAL_XKB_KEYMAP.to_owned()),
+            clipboard: Mutex::new((0, String::new())),
+            ivshmem: Mutex::new(ivshmem),
+            host_shm_size: AtomicU32::new(0),
+            host_supports_ack: AtomicBool::new(false),
+            in_flight_shm: AtomicU32::new(0),
+            next_window_id: AtomicU32::new(1),
+            window_routes: Mutex::new(HashMap::new()),
+            client_queues: Mutex::new(Vec::new()),
+            stop,
+        })
+    }
+
+    fn host_supports_ack(&self) -> bool {
+        self.host_supports_ack.load(Ordering::Acquire)
+    }
+
+    /// Attempt zero-copy frame transmission through the IVSHMEM PCI BAR ring.
+    /// Returns `Some(strips_sent)` if all strips were written to IVSHMEM and queued as 45-byte
+    /// `WindowFrameShm` descriptors; returns `None` if SHM is unavailable or saturated.
+    fn try_send_frame_shm(
+        self: &Arc<Self>,
+        wid: u32,
+        buf_size: (u32, u32),
+        damage: (u32, u32, u32, u32),
+        src_origin: (u32, u32),
+        src_pixels: &[u8],
+        src_stride: usize,
+    ) -> Option<u32> {
+        let host_sz = self.host_shm_size.load(Ordering::Acquire) as usize;
+        if host_sz == 0 {
+            return None;
+        }
+        let (buf_w, buf_h) = buf_size;
+        let (dx, dy, dw, dh) = damage;
+        let (src_x, src_y) = src_origin;
+        if dw == 0 || dh == 0 {
+            return Some(0);
+        }
+        let row_bytes = (dw as usize) * 4;
+        let mut guard = self.ivshmem.lock().ok()?;
+        let ring = guard.as_mut()?;
+        let effective_len = ring.len.min(host_sz);
+        if effective_len < ring.slot_bytes || row_bytes > ring.slot_bytes {
+            return None;
+        }
+        let max_rows = (ring.slot_bytes / row_bytes).max(1) as u32;
+        let num_strips = dh.div_ceil(max_rows);
+        // Never overwrite an un-acked IVSHMEM slot or wrap within a single multi-strip frame.
+        let in_flight = self.in_flight_shm.load(Ordering::Acquire) as usize;
+        if (num_strips as usize) > ring.num_slots
+            || in_flight.saturating_add(num_strips as usize) > ring.num_slots
+        {
+            return None;
+        }
+        let mut msgs = Vec::with_capacity(num_strips as usize);
+        let mut y_off = 0u32;
+        while y_off < dh {
+            let strip_h = (dh - y_off).min(max_rows);
+            let needed = row_bytes * (strip_h as usize);
+            let (shm_off, seq, dst) = ring.alloc_slot(needed)?;
+            if (shm_off as usize) + needed > effective_len {
+                return None;
+            }
+            if src_x == 0 && src_stride == row_bytes {
+                let src_off = ((src_y + y_off) as usize) * src_stride;
+                if src_off + needed <= src_pixels.len() {
+                    dst[..needed].copy_from_slice(&src_pixels[src_off..src_off + needed]);
+                }
+            } else {
+                for row in 0..(strip_h as usize) {
+                    let src_off =
+                        ((src_y + y_off) as usize + row) * src_stride + (src_x as usize) * 4;
+                    let dst_off = row * row_bytes;
+                    if src_off + row_bytes <= src_pixels.len() {
+                        dst[dst_off..dst_off + row_bytes]
+                            .copy_from_slice(&src_pixels[src_off..src_off + row_bytes]);
+                    }
+                }
+            }
+            msgs.push(GuiGuestMsg::WindowFrameShm {
+                window_id: wid,
+                buf_width: buf_w,
+                buf_height: buf_h,
+                damage_x: dx,
+                damage_y: dy + y_off,
+                damage_w: dw,
+                damage_h: strip_h,
+                stride: row_bytes as u32,
+                shm_offset: shm_off,
+                seq,
+            });
+            y_off += strip_h;
+        }
+        std::sync::atomic::fence(Ordering::Release);
+        self.in_flight_shm.fetch_add(num_strips, Ordering::AcqRel);
+        drop(guard);
+        let mut sent = 0u32;
+        for m in msgs {
+            if self.send(m).is_ok() {
+                sent += 1;
+            }
+        }
+        if sent < num_strips {
+            let unsent = num_strips - sent;
+            let _ = self
+                .in_flight_shm
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                    Some(v.saturating_sub(unsent))
+                });
+        }
+        Some(sent)
+    }
+
+    fn register_client(&self, queue: &Arc<ClientEventQueue>) {
+        if let Ok(mut clients) = self.client_queues.lock() {
+            clients.retain(|w| w.strong_count() > 0);
+            clients.push(Arc::downgrade(queue));
+        }
+    }
+
+    fn current_keymap(&self) -> String {
+        self.keymap
+            .lock()
+            .map(|k| k.clone())
+            .unwrap_or_else(|_| MINIMAL_XKB_KEYMAP.to_owned())
+    }
+
+    fn current_clipboard(&self) -> (u64, String) {
+        self.clipboard
+            .lock()
+            .map(|c| c.clone())
+            .unwrap_or_else(|_| (0, String::new()))
+    }
+
+    fn broadcast_clipboard(&self, text: &str, skip_origin: Option<&Arc<ClientEventQueue>>) {
+        let targets: Vec<Arc<ClientEventQueue>> = self
+            .client_queues
+            .lock()
+            .map(|mut list| {
+                list.retain(|w| w.strong_count() > 0);
+                list.iter().filter_map(Weak::upgrade).collect()
+            })
+            .unwrap_or_default();
+        for q in targets {
+            if let Some(orig) = skip_origin
+                && Arc::ptr_eq(&q, orig)
+            {
+                continue;
+            }
+            q.push(GuiHostMsg::ClipboardUpdate {
+                text: text.to_owned(),
+            });
+        }
+    }
+
+    fn next_clipboard_epoch(&self) -> u64 {
+        if let Ok(mut cb) = self.clipboard.lock() {
+            cb.0 = cb.0.wrapping_add(1).max(1);
+            cb.0
+        } else {
+            0
+        }
+    }
+
+    fn set_clipboard_from_host(&self, text: String) {
+        if let Ok(mut cb) = self.clipboard.lock() {
+            cb.0 = cb.0.wrapping_add(1).max(1);
+            cb.1 = text.clone();
+        }
+        self.broadcast_clipboard(&text, None);
+    }
+
+    fn set_clipboard_from_client(
+        self: &Arc<Self>,
+        origin: &Arc<ClientEventQueue>,
+        raw_bytes: &[u8],
+        expected_epoch: u64,
+    ) -> bool {
+        let text = clamp_utf8_clipboard(raw_bytes, MAX_GUI_CLIPBOARD_LEN);
+        if text.is_empty() {
+            return false;
+        }
+        if let Ok(mut cb) = self.clipboard.lock() {
+            if expected_epoch != 0 && cb.0 != expected_epoch {
+                // Superseded by a newer host or guest selection; discard stale async pipe read.
+                return false;
+            }
+            cb.0 = cb.0.wrapping_add(1).max(1);
+            cb.1 = text.clone();
+        }
+        self.broadcast_clipboard(&text, Some(origin));
+        let _ = self.send(GuiGuestMsg::ClipboardSet { text });
+        true
+    }
+
+    fn notify_stop(&self) {
+        self.tx_data_cv.notify_all();
+        self.tx_space_cv.notify_all();
+    }
+
+    fn alloc_window_id(&self) -> u32 {
+        self.next_window_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn register_window(&self, window_id: u32, queue: Arc<ClientEventQueue>) {
+        if let Ok(mut routes) = self.window_routes.lock() {
+            routes.insert(window_id, queue);
+        }
+    }
+
+    fn unregister_window(&self, window_id: u32) {
+        if let Ok(mut routes) = self.window_routes.lock() {
+            routes.remove(&window_id);
+        }
+    }
+
+    fn screen_size(&self) -> (u32, u32) {
+        self.screen_size.lock().map(|s| *s).unwrap_or((1920, 1080))
+    }
+
+    /// Lazily establish the host GUI connection (with `Hello` / `HelloAck` handshake)
+    /// and spawn dedicated `rsl-gui-rx` and `rsl-gui-tx` I/O threads if not already connected.
+    fn ensure_connected(self: &Arc<Self>) -> io::Result<()> {
+        if self.tx.lock().is_ok_and(|q| q.writer_active) {
+            return Ok(());
+        }
+        let _connect_guard = self
+            .connect_lock
+            .lock()
+            .map_err(|_| io::Error::other("poisoned host connect lock"))?;
+        if self.tx.lock().is_ok_and(|q| q.writer_active) {
+            return Ok(());
+        }
+
+        let mut stream = connect_host_stream(&self.endpoint)?;
+        write_gui_guest_msg(
+            &mut stream,
+            &GuiGuestMsg::Hello {
+                version: GUI_PROTOCOL_VERSION,
+            },
+        )?;
+        match read_gui_host_msg(&mut stream)? {
+            GuiHostMsg::HelloAck {
+                version,
+                ok,
+                screen_width,
+                screen_height,
+            } if version == GUI_PROTOCOL_VERSION && ok => {
+                if let Ok(mut sz) = self.screen_size.lock()
+                    && screen_width > 0
+                    && screen_height > 0
+                {
+                    *sz = (
+                        screen_width.min(MAX_GUI_DIM),
+                        screen_height.min(MAX_GUI_DIM),
+                    );
+                }
+            }
+            other => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("unexpected GUI HelloAck: {other:?}"),
+                ));
+            }
+        }
+
+        let reader_stream = stream.try_clone()?;
+        {
+            let mut q = self
+                .tx
+                .lock()
+                .map_err(|_| io::Error::other("poisoned host tx lock"))?;
+            q.writer_active = true;
+        }
+
+        let rx_bridge = Arc::clone(self);
+        thread::Builder::new()
+            .name("rsl-gui-rx".into())
+            .spawn(move || rx_bridge.host_reader_loop(reader_stream))
+            .map_err(io::Error::other)?;
+
+        let tx_bridge = Arc::clone(self);
+        thread::Builder::new()
+            .name("rsl-gui-tx".into())
+            .spawn(move || tx_bridge.host_writer_loop(stream))
+            .map_err(io::Error::other)?;
+        Ok(())
+    }
+
+    fn host_writer_loop(&self, mut writer: HostStream) {
+        loop {
+            let next = {
+                let Ok(mut q) = self.tx.lock() else {
+                    return;
+                };
+                while q.msgs.is_empty() && q.writer_active && !self.stop.load(Ordering::SeqCst) {
+                    let Ok(guard) = self.tx_data_cv.wait(q) else {
+                        return;
+                    };
+                    q = guard;
+                }
+                if let Some(msg) = q.msgs.pop_front() {
+                    q.queued_frame_bytes =
+                        q.queued_frame_bytes.saturating_sub(msg_frame_bytes(&msg));
+                    self.tx_space_cv.notify_all();
+                    Some(msg)
+                } else {
+                    None
+                }
+            };
+            let Some(msg) = next else {
+                break;
+            };
+            if write_gui_guest_msg(&mut writer, &msg).is_err() {
+                break;
+            }
+        }
+        if let Ok(mut q) = self.tx.lock() {
+            q.writer_active = false;
+            q.msgs.clear();
+            q.queued_frame_bytes = 0;
+            self.tx_space_cv.notify_all();
+        }
+    }
+
+    fn host_reader_loop(&self, mut reader: HostStream) {
+        while !self.stop.load(Ordering::SeqCst) {
+            match read_gui_host_msg(&mut reader) {
+                Ok(GuiHostMsg::Keymap { xkb_keymap }) => {
+                    if !xkb_keymap.is_empty() {
+                        if let Ok(mut km) = self.keymap.lock() {
+                            *km = xkb_keymap.clone();
+                        }
+                        let targets: Vec<Arc<ClientEventQueue>> = self
+                            .client_queues
+                            .lock()
+                            .map(|mut list| {
+                                list.retain(|w| w.strong_count() > 0);
+                                list.iter().filter_map(Weak::upgrade).collect()
+                            })
+                            .unwrap_or_default();
+                        for q in targets {
+                            q.push(GuiHostMsg::Keymap {
+                                xkb_keymap: xkb_keymap.clone(),
+                            });
+                        }
+                    }
+                }
+                Ok(GuiHostMsg::ClipboardUpdate { text }) => {
+                    self.set_clipboard_from_host(text);
+                }
+                Ok(GuiHostMsg::FrameAck { window_id: 0, seq }) => {
+                    // Capability announcement from host: FrameAck pacing enabled + cloned SHM size.
+                    self.host_supports_ack.store(true, Ordering::Release);
+                    self.host_shm_size.store(seq, Ordering::Release);
+                }
+                Ok(msg) => {
+                    if let GuiHostMsg::FrameAck { window_id, seq } = msg
+                        && window_id != 0
+                        && seq != 0
+                    {
+                        let _ = self.in_flight_shm.try_update(
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                            |v| Some(v.saturating_sub(1)),
+                        );
+                    }
+                    let target_id = match &msg {
+                        GuiHostMsg::WindowConfigure { window_id, .. }
+                        | GuiHostMsg::WindowClose { window_id }
+                        | GuiHostMsg::PointerEnter { window_id, .. }
+                        | GuiHostMsg::PointerLeave { window_id }
+                        | GuiHostMsg::PointerMotion { window_id, .. }
+                        | GuiHostMsg::PointerButton { window_id, .. }
+                        | GuiHostMsg::PointerWheel { window_id, .. }
+                        | GuiHostMsg::KeyEvent { window_id, .. }
+                        | GuiHostMsg::FrameAck { window_id, .. } => Some(*window_id),
+                        GuiHostMsg::HelloAck { .. }
+                        | GuiHostMsg::ClipboardUpdate { .. }
+                        | GuiHostMsg::Keymap { .. } => None,
+                    };
+                    if let Some(wid) = target_id {
+                        let sink = self
+                            .window_routes
+                            .lock()
+                            .ok()
+                            .and_then(|r| r.get(&wid).cloned());
+                        if let Some(q) = sink {
+                            q.push(msg);
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        // Mark writer inactive and reset negotiated capabilities so reconnect starts clean.
+        self.host_supports_ack.store(false, Ordering::Release);
+        self.host_shm_size.store(0, Ordering::Release);
+        self.in_flight_shm.store(0, Ordering::Release);
+        if let Ok(mut q) = self.tx.lock() {
+            q.writer_active = false;
+            self.tx_data_cv.notify_all();
+            self.tx_space_cv.notify_all();
+        }
+    }
+
+    fn send(self: &Arc<Self>, msg: GuiGuestMsg) -> io::Result<()> {
+        self.send_tracked(msg).map(|_| ())
+    }
+
+    /// Enqueue `msg` for the host writer thread. Returns `Ok(true)` if a new wire message
+    /// was queued, or `Ok(false)` if an identical-rect `WindowFrame` was coalesced in-place.
+    fn send_tracked(self: &Arc<Self>, msg: GuiGuestMsg) -> io::Result<bool> {
+        self.ensure_connected()?;
+        let msg_bytes = msg_frame_bytes(&msg);
+        let mut q = self
+            .tx
+            .lock()
+            .map_err(|_| io::Error::other("poisoned host tx lock"))?;
+
+        // Coalesce back-to-back identical-rect frames in-place so rapid cursor/omnibox
+        // redraws never build up frame latency while an earlier frame is draining.
+        if msg_bytes > 0
+            && let (
+                Some(GuiGuestMsg::WindowFrame {
+                    window_id: prev_wid,
+                    buf_width: prev_bw,
+                    buf_height: prev_bh,
+                    damage_x: prev_dx,
+                    damage_y: prev_dy,
+                    damage_w: prev_dw,
+                    damage_h: prev_dh,
+                    stride: prev_stride,
+                    pixels: prev_pixels,
+                }),
+                GuiGuestMsg::WindowFrame {
+                    window_id,
+                    buf_width,
+                    buf_height,
+                    damage_x,
+                    damage_y,
+                    damage_w,
+                    damage_h,
+                    stride,
+                    pixels,
+                },
+            ) = (q.msgs.back_mut(), &msg)
+            && *prev_wid == *window_id
+            && *prev_bw == *buf_width
+            && *prev_bh == *buf_height
+            && *prev_dx == *damage_x
+            && *prev_dy == *damage_y
+            && *prev_dw == *damage_w
+            && *prev_dh == *damage_h
+            && *prev_stride == *stride
+            && prev_pixels.len() == pixels.len()
+        {
+            prev_pixels.copy_from_slice(pixels);
+            return Ok(false);
+        }
+
+        if msg_bytes > 0 {
+            while q.writer_active
+                && !q.msgs.is_empty()
+                && q.queued_frame_bytes.saturating_add(msg_bytes) > MAX_QUEUED_FRAME_BYTES
+                && !self.stop.load(Ordering::SeqCst)
+            {
+                q = self
+                    .tx_space_cv
+                    .wait(q)
+                    .map_err(|_| io::Error::other("poisoned host tx lock"))?;
+            }
+        }
+        if !q.writer_active {
+            return Err(io::Error::new(
+                ErrorKind::NotConnected,
+                "GUI host disconnected",
+            ));
+        }
+        q.queued_frame_bytes = q.queued_frame_bytes.saturating_add(msg_bytes);
+        q.msgs.push_back(msg);
+        self.tx_data_cv.notify_one();
+        Ok(true)
+    }
+}
+
+/// RAII wrapper around a Wayland client's `mmap`'d SHM pool.
+struct ShmPool {
+    fd: OwnedFd,
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl ShmPool {
+    fn new(fd: OwnedFd, size: usize) -> io::Result<Self> {
+        if size == 0 || size > MAX_SHM_POOL_SIZE {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "invalid wl_shm_pool size",
+            ));
+        }
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            fd,
+            ptr: ptr.cast::<u8>(),
+            len: size,
+        })
+    }
+
+    fn resize(&mut self, new_size: usize) -> io::Result<()> {
+        if new_size < self.len || new_size > MAX_SHM_POOL_SIZE {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "invalid wl_shm_pool resize",
+            ));
+        }
+        let new_ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                new_size,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                self.fd.as_raw_fd(),
+                0,
+            )
+        };
+        if new_ptr == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        unsafe {
+            libc::munmap(self.ptr.cast(), self.len);
+        }
+        self.ptr = new_ptr.cast::<u8>();
+        self.len = new_size;
+        Ok(())
+    }
+
+    fn slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl Drop for ShmPool {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                libc::munmap(self.ptr.cast(), self.len);
+            }
+        }
+    }
+}
+
+struct BufferInfo {
+    pool: Rc<RefCell<ShmPool>>,
+    offset: usize,
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: u32,
+}
+
+struct SurfaceFrame {
+    width: u32,
+    height: u32,
+    format: u32,
+    pixels: Vec<u8>,
+}
+
+#[derive(Default)]
+struct SurfaceState {
+    pending_buffer: Option<Option<u32>>,
+    last_frame: Option<SurfaceFrame>,
+    pending_damage: Vec<(i32, i32, i32, i32)>,
+    pending_frame_cbs: Vec<u32>,
+    xdg_surface_id: Option<u32>,
+}
+
+struct SubsurfaceState {
+    surface_id: u32,
+    parent_id: u32,
+    x: i32,
+    y: i32,
+    pending_x: i32,
+    pending_y: i32,
+}
+
+#[derive(Default, Clone, Copy)]
+struct XdgPositionerState {
+    width: i32,
+    height: i32,
+    anchor_x: i32,
+    anchor_y: i32,
+    anchor_w: i32,
+    anchor_h: i32,
+    anchor: u32,
+    gravity: u32,
+    constraint_adjustment: u32,
+    offset_x: i32,
+    offset_y: i32,
+}
+
+struct XdgPopupState {
+    xdg_surface_id: u32,
+    surface_id: u32,
+    parent_xdg_surface_id: u32,
+    x: i32,
+    y: i32,
+    grabbed: bool,
+}
+
+struct XdgSurfaceState {
+    surface_id: u32,
+    toplevel_id: Option<u32>,
+    popup_id: Option<u32>,
+    initial_configure_sent: bool,
+    window_geometry: Option<(i32, i32, u32, u32)>,
+}
+
+struct XdgToplevelState {
+    xdg_surface_id: u32,
+    surface_id: u32,
+    window_id: u32,
+    created_on_host: bool,
+    last_sent_size: (u32, u32),
+    last_crop: (i32, i32),
+    pending_frame_cbs: Vec<u32>,
+    pending_acks: u32,
+    awaiting_ack: Option<Instant>,
+    title: String,
+    app_id: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ObjKind {
+    Display,
+    Registry,
+    Compositor,
+    Shm,
+    ShmPool,
+    Buffer,
+    Surface,
+    Region,
+    XdgWmBase,
+    XdgSurface,
+    XdgToplevel,
+    XdgPositioner,
+    XdgPopup,
+    XdgDecorationMgr,
+    XdgToplevelDecoration,
+    Seat,
+    Pointer,
+    Keyboard,
+    Output,
+    Subcompositor,
+    Subsurface,
+    DataDeviceMgr,
+    DataSource,
+    DataDevice,
+    DataOffer,
+}
+
+/// Wayland wire-format message encoder/decoder helpers.
+struct WlMsgWriter {
+    buf: Vec<u8>,
+}
+
+impl WlMsgWriter {
+    fn new(object_id: u32, opcode: u16) -> Self {
+        let mut buf = Vec::with_capacity(32);
+        buf.extend_from_slice(&object_id.to_le_bytes());
+        buf.extend_from_slice(&u32::from(opcode).to_le_bytes());
+        Self { buf }
+    }
+
+    fn u32(&mut self, v: u32) -> &mut Self {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+
+    fn i32(&mut self, v: i32) -> &mut Self {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+
+    fn fixed(&mut self, v: f32) -> &mut Self {
+        let f = (v * 256.0).round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
+        self.i32(f)
+    }
+
+    fn string(&mut self, s: &str) -> &mut Self {
+        let bytes = s.as_bytes();
+        let len_with_nul = (bytes.len() + 1) as u32;
+        self.u32(len_with_nul);
+        self.buf.extend_from_slice(bytes);
+        self.buf.push(0);
+        while !self.buf.len().is_multiple_of(4) {
+            self.buf.push(0);
+        }
+        self
+    }
+
+    fn array(&mut self, data: &[u8]) -> &mut Self {
+        self.u32(data.len() as u32);
+        self.buf.extend_from_slice(data);
+        while !self.buf.len().is_multiple_of(4) {
+            self.buf.push(0);
+        }
+        self
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        let size = (self.buf.len() as u32) << 16;
+        let opcode =
+            u32::from_le_bytes([self.buf[4], self.buf[5], self.buf[6], self.buf[7]]) & 0xFFFF;
+        self.buf[4..8].copy_from_slice(&(size | opcode).to_le_bytes());
+        self.buf
+    }
+}
+
+struct WlArgReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> WlArgReader<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn u32(&mut self) -> io::Result<u32> {
+        if self.pos + 4 > self.buf.len() {
+            return Err(io::Error::new(ErrorKind::InvalidData, "truncated wl u32"));
+        }
+        let v = u32::from_le_bytes([
+            self.buf[self.pos],
+            self.buf[self.pos + 1],
+            self.buf[self.pos + 2],
+            self.buf[self.pos + 3],
+        ]);
+        self.pos += 4;
+        Ok(v)
+    }
+
+    fn i32(&mut self) -> io::Result<i32> {
+        Ok(self.u32()? as i32)
+    }
+
+    fn string(&mut self) -> io::Result<String> {
+        let len = self.u32()? as usize;
+        if len == 0 {
+            return Ok(String::new());
+        }
+        let padded = (len + 3) & !3;
+        if self.pos + padded > self.buf.len() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "truncated wl string",
+            ));
+        }
+        let raw = &self.buf[self.pos..self.pos + len];
+        self.pos += padded;
+        let trimmed = raw.strip_suffix(&[0]).unwrap_or(raw);
+        Ok(String::from_utf8_lossy(trimmed).into_owned())
+    }
+}
+
+fn send_with_opt_fd(sock_fd: RawFd, data: &[u8], fd: Option<RawFd>) -> io::Result<()> {
+    if fd.is_none() {
+        let mut written = 0;
+        while written < data.len() {
+            let n = unsafe {
+                libc::send(
+                    sock_fd,
+                    data[written..].as_ptr().cast(),
+                    data.len() - written,
+                    libc::MSG_NOSIGNAL,
+                )
+            };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if n == 0 {
+                return Err(io::Error::new(
+                    ErrorKind::WriteZero,
+                    "wayland client closed",
+                ));
+            }
+            written += n as usize;
+        }
+        return Ok(());
+    }
+
+    let raw_fd = fd.unwrap();
+    let mut iov = libc::iovec {
+        iov_base: data.as_ptr().cast_mut().cast(),
+        iov_len: data.len(),
+    };
+    let mut cmsg_buf = [0u8; 64];
+    let cmsg_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) as usize };
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &raw mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+    msg.msg_controllen = cmsg_space as _;
+
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
+        std::ptr::copy_nonoverlapping(
+            (&raw const raw_fd).cast::<u8>(),
+            libc::CMSG_DATA(cmsg),
+            std::mem::size_of::<RawFd>(),
+        );
+    }
+
+    loop {
+        let n = unsafe { libc::sendmsg(sock_fd, &raw const msg, libc::MSG_NOSIGNAL) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        let sent = n as usize;
+        if sent < data.len() {
+            return send_with_opt_fd(sock_fd, &data[sent..], None);
+        }
+        return Ok(());
+    }
+}
+
+fn recv_with_fds(
+    sock_fd: RawFd,
+    buf: &mut [u8],
+    fds_out: &mut VecDeque<OwnedFd>,
+) -> io::Result<usize> {
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast(),
+        iov_len: buf.len(),
+    };
+    let mut cmsg_buf = [0u8; 256];
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &raw mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+    msg.msg_controllen = cmsg_buf.len() as _;
+
+    let n = loop {
+        let r = unsafe { libc::recvmsg(sock_fd, &raw mut msg, libc::MSG_CMSG_CLOEXEC) };
+        if r < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        break r as usize;
+    };
+
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                let data_ptr = libc::CMSG_DATA(cmsg);
+                let data_len =
+                    ((*cmsg).cmsg_len as usize).saturating_sub(libc::CMSG_LEN(0) as usize);
+                let count = data_len / std::mem::size_of::<RawFd>();
+                for i in 0..count {
+                    let mut raw_fd: RawFd = 0;
+                    std::ptr::copy_nonoverlapping(
+                        data_ptr.add(i * std::mem::size_of::<RawFd>()),
+                        (&raw mut raw_fd).cast::<u8>(),
+                        std::mem::size_of::<RawFd>(),
+                    );
+                    let owned = OwnedFd::from_raw_fd(raw_fd);
+                    if fds_out.len() < MAX_PENDING_FDS {
+                        fds_out.push_back(owned);
+                    }
+                }
+            }
+            cmsg = libc::CMSG_NXTHDR(&raw const msg, cmsg);
+        }
+    }
+
+    Ok(n)
+}
+
+fn create_keymap_memfd(keymap_text: &str) -> io::Result<(OwnedFd, u32)> {
+    let bytes = keymap_text.as_bytes();
+    let total_len = bytes.len() + 1; // NUL-terminated per Wayland XKB spec
+    let mut raw_fd = unsafe {
+        libc::syscall(
+            libc::SYS_memfd_create,
+            c"rsl-keymap".as_ptr(),
+            libc::MFD_CLOEXEC | MFD_NOEXEC_SEAL,
+        ) as RawFd
+    };
+    if raw_fd < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
+        raw_fd = unsafe {
+            libc::syscall(
+                libc::SYS_memfd_create,
+                c"rsl-keymap".as_ptr(),
+                libc::MFD_CLOEXEC,
+            ) as RawFd
+        };
+    }
+    if raw_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let mut with_nul = Vec::with_capacity(total_len);
+    with_nul.extend_from_slice(bytes);
+    with_nul.push(0);
+    let mut written = 0;
+    while written < with_nul.len() {
+        let n = unsafe {
+            libc::write(
+                fd.as_raw_fd(),
+                with_nul[written..].as_ptr().cast(),
+                with_nul.len() - written,
+            )
+        };
+        if n <= 0 {
+            return Err(io::Error::last_os_error());
+        }
+        written += n as usize;
+    }
+    let _ = unsafe { libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_SET) };
+    Ok((fd, total_len as u32))
+}
+
+/// Per-client Wayland protocol state machine.
+struct WaylandClient {
+    stream: UnixStream,
+    bridge: Arc<SharedHostBridge>,
+    host_events: Arc<ClientEventQueue>,
+    start_time: Instant,
+    serial: u32,
+    objects: HashMap<u32, ObjKind>,
+    pools: HashMap<u32, Rc<RefCell<ShmPool>>>,
+    buffers: HashMap<u32, BufferInfo>,
+    surfaces: HashMap<u32, SurfaceState>,
+    subsurfaces: HashMap<u32, SubsurfaceState>,
+    surface_to_subsurface: HashMap<u32, u32>,
+    surface_children: HashMap<u32, Vec<u32>>,
+    positioners: HashMap<u32, XdgPositionerState>,
+    popups: HashMap<u32, XdgPopupState>,
+    popup_order: Vec<u32>,
+    xdg_surfaces: HashMap<u32, XdgSurfaceState>,
+    toplevels: HashMap<u32, XdgToplevelState>,
+    window_to_toplevel: HashMap<u32, u32>,
+    outputs: Vec<u32>,
+    pointers: Vec<u32>,
+    keyboards: Vec<u32>,
+    data_devices: Vec<u32>,
+    data_sources: HashMap<u32, Vec<String>>,
+    active_selection_source: Option<u32>,
+    data_offers: HashMap<u32, String>,
+    data_offer_order: VecDeque<u32>,
+    next_server_obj_id: u32,
+    last_offered_clipboard_gen: u64,
+    focused_kb_surface: Option<u32>,
+    focused_ptr_surface: Option<u32>,
+    last_ptr_pos: (f32, f32),
+}
+
+impl WaylandClient {
+    fn new(stream: UnixStream, bridge: Arc<SharedHostBridge>) -> io::Result<Self> {
+        let mut objects = HashMap::new();
+        objects.insert(1, ObjKind::Display);
+        let host_events = Arc::new(ClientEventQueue::new()?);
+        bridge.register_client(&host_events);
+        Ok(Self {
+            stream,
+            bridge,
+            host_events,
+            start_time: Instant::now(),
+            serial: 1,
+            objects,
+            pools: HashMap::new(),
+            buffers: HashMap::new(),
+            surfaces: HashMap::new(),
+            subsurfaces: HashMap::new(),
+            surface_to_subsurface: HashMap::new(),
+            surface_children: HashMap::new(),
+            positioners: HashMap::new(),
+            popups: HashMap::new(),
+            popup_order: Vec::new(),
+            xdg_surfaces: HashMap::new(),
+            toplevels: HashMap::new(),
+            window_to_toplevel: HashMap::new(),
+            outputs: Vec::new(),
+            pointers: Vec::new(),
+            keyboards: Vec::new(),
+            data_devices: Vec::new(),
+            data_sources: HashMap::new(),
+            active_selection_source: None,
+            data_offers: HashMap::new(),
+            data_offer_order: VecDeque::new(),
+            next_server_obj_id: WL_SERVER_ID_START,
+            last_offered_clipboard_gen: 0,
+            focused_kb_surface: None,
+            focused_ptr_surface: None,
+            last_ptr_pos: (0.0, 0.0),
+        })
+    }
+
+    fn alloc_server_obj_id(&mut self) -> u32 {
+        for _ in 0..=MAX_LIVE_DATA_OFFERS {
+            let id = self.next_server_obj_id;
+            self.next_server_obj_id = if id >= 0xFFFF_FFFE {
+                WL_SERVER_ID_START
+            } else {
+                id + 1
+            };
+            if !self.objects.contains_key(&id) {
+                return id;
+            }
+        }
+        self.next_server_obj_id
+    }
+
+    fn announce_clipboard_selection(&mut self, text: &str) -> io::Result<()> {
+        for &dd_id in &self.data_devices.clone() {
+            if text.is_empty() {
+                let mut sel = WlMsgWriter::new(dd_id, 5); // wl_data_device.selection(NULL)
+                sel.u32(0);
+                self.send_wl(sel.finish())?;
+                continue;
+            }
+            while self.data_offers.len() >= MAX_LIVE_DATA_OFFERS {
+                if let Some(old_id) = self.data_offer_order.pop_front() {
+                    self.data_offers.remove(&old_id);
+                    self.objects.remove(&old_id);
+                } else {
+                    break;
+                }
+            }
+            let offer_id = self.alloc_server_obj_id();
+            self.objects.insert(offer_id, ObjKind::DataOffer);
+            self.data_offers.insert(offer_id, text.to_owned());
+            self.data_offer_order.push_back(offer_id);
+
+            let mut doff = WlMsgWriter::new(dd_id, 0); // wl_data_device.data_offer(offer_id)
+            doff.u32(offer_id);
+            self.send_wl(doff.finish())?;
+
+            for mime in ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"] {
+                let mut offer = WlMsgWriter::new(offer_id, 0); // wl_data_offer.offer(mime)
+                offer.string(mime);
+                self.send_wl(offer.finish())?;
+            }
+
+            let mut sel = WlMsgWriter::new(dd_id, 5); // wl_data_device.selection(offer_id)
+            sel.u32(offer_id);
+            self.send_wl(sel.finish())?;
+        }
+        Ok(())
+    }
+
+    fn sync_clipboard_offer_if_needed(&mut self) -> io::Result<()> {
+        if self.data_devices.is_empty() || self.active_selection_source.is_some() {
+            return Ok(());
+        }
+        let (clip_gen, text) = self.bridge.current_clipboard();
+        if clip_gen != 0 && clip_gen != self.last_offered_clipboard_gen {
+            self.last_offered_clipboard_gen = clip_gen;
+            self.announce_clipboard_selection(&text)?;
+        }
+        Ok(())
+    }
+
+    fn next_serial(&mut self) -> u32 {
+        let s = self.serial;
+        self.serial = self.serial.wrapping_add(1).max(1);
+        s
+    }
+
+    fn timestamp_ms(&self) -> u32 {
+        self.start_time.elapsed().as_millis() as u32
+    }
+
+    fn send_wl(&self, msg: Vec<u8>) -> io::Result<()> {
+        send_with_opt_fd(self.stream.as_raw_fd(), &msg, None)
+    }
+
+    fn send_wl_with_fd(&self, msg: Vec<u8>, fd: RawFd) -> io::Result<()> {
+        send_with_opt_fd(self.stream.as_raw_fd(), &msg, Some(fd))
+    }
+
+    fn send_delete_id(&self, id: u32) -> io::Result<()> {
+        let mut w = WlMsgWriter::new(1, 1); // wl_display.delete_id
+        w.u32(id);
+        self.send_wl(w.finish())
+    }
+
+    fn insert_obj(&mut self, id: u32, kind: ObjKind) -> io::Result<()> {
+        if self.objects.len() >= MAX_WL_OBJECTS {
+            return Err(io::Error::other("wayland object table limit reached"));
+        }
+        self.objects.insert(id, kind);
+        Ok(())
+    }
+
+    fn run(mut self, stop: Arc<AtomicBool>) {
+        let mut rx_buf = Vec::with_capacity(8192);
+        let mut tmp = [0u8; 4096];
+        let mut fds: VecDeque<OwnedFd> = VecDeque::new();
+
+        while !stop.load(Ordering::SeqCst) {
+            let mut pfds = [
+                libc::pollfd {
+                    fd: self.stream.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: self.host_events.rx_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+
+            let poll_ms = if self.toplevels.values().any(|t| t.awaiting_ack.is_some()) {
+                16
+            } else {
+                100
+            };
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, poll_ms) };
+            if rc < 0 {
+                if io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if self.flush_timed_out_frame_cbs().is_err() {
+                self.cleanup_windows();
+                return;
+            }
+            if rc == 0 {
+                continue;
+            }
+
+            if (pfds[1].revents & libc::POLLIN) != 0 {
+                for ev in self.host_events.drain() {
+                    if self.handle_host_event(ev).is_err() {
+                        self.cleanup_windows();
+                        return;
+                    }
+                }
+            }
+
+            if (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                match recv_with_fds(self.stream.as_raw_fd(), &mut tmp, &mut fds) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        rx_buf.extend_from_slice(&tmp[..n]);
+                        if self.drain_wl_messages(&mut rx_buf, &mut fds).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                    Err(_) => break,
+                }
+            }
+        }
+
+        self.cleanup_windows();
+    }
+
+    fn fire_frame_callbacks(&self, cbs: Vec<u32>) -> io::Result<()> {
+        if cbs.is_empty() {
+            return Ok(());
+        }
+        let ts = self.timestamp_ms();
+        for cb_id in cbs {
+            let mut done = WlMsgWriter::new(cb_id, 0);
+            done.u32(ts);
+            self.send_wl(done.finish())?;
+            self.send_delete_id(cb_id)?;
+        }
+        Ok(())
+    }
+
+    fn flush_timed_out_frame_cbs(&mut self) -> io::Result<()> {
+        let now = Instant::now();
+        let mut to_fire = Vec::new();
+        for tl in self.toplevels.values_mut() {
+            if let Some(sent_at) = tl.awaiting_ack
+                && now.duration_since(sent_at) >= FRAME_ACK_TIMEOUT
+            {
+                tl.awaiting_ack = None;
+                tl.pending_acks = 0;
+                to_fire.append(&mut tl.pending_frame_cbs);
+            }
+        }
+        self.fire_frame_callbacks(to_fire)
+    }
+
+    fn cleanup_windows(&mut self) {
+        let wids: Vec<u32> = self.window_to_toplevel.keys().copied().collect();
+        for wid in wids {
+            self.bridge.unregister_window(wid);
+            let _ = self
+                .bridge
+                .send(GuiGuestMsg::WindowDestroy { window_id: wid });
+        }
+        self.window_to_toplevel.clear();
+        self.toplevels.clear();
+    }
+
+    fn drain_wl_messages(
+        &mut self,
+        rx_buf: &mut Vec<u8>,
+        fds: &mut VecDeque<OwnedFd>,
+    ) -> io::Result<()> {
+        let mut consumed = 0;
+        while rx_buf.len() - consumed >= 8 {
+            let hdr = &rx_buf[consumed..consumed + 8];
+            let obj_id = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+            let size_op = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+            let opcode = (size_op & 0xFFFF) as u16;
+            let size = (size_op >> 16) as usize;
+            if !(8..=MAX_WL_MSG_SIZE).contains(&size) || !size.is_multiple_of(4) {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("invalid wayland message size {size}"),
+                ));
+            }
+            if rx_buf.len() - consumed < size {
+                break;
+            }
+            let payload = rx_buf[consumed + 8..consumed + size].to_vec();
+            consumed += size;
+            self.dispatch_wl(obj_id, opcode, &payload, fds)?;
+        }
+        if consumed > 0 {
+            rx_buf.drain(..consumed);
+        }
+        Ok(())
+    }
+
+    fn dispatch_wl(
+        &mut self,
+        obj_id: u32,
+        opcode: u16,
+        payload: &[u8],
+        fds: &mut VecDeque<OwnedFd>,
+    ) -> io::Result<()> {
+        let Some(&kind) = self.objects.get(&obj_id) else {
+            return Ok(());
+        };
+        let mut r = WlArgReader::new(payload);
+
+        match (kind, opcode) {
+            // wl_display
+            (ObjKind::Display, 0) => {
+                // sync(callback: new_id)
+                let cb_id = r.u32()?;
+                let serial = self.next_serial();
+                let mut done = WlMsgWriter::new(cb_id, 0);
+                done.u32(serial);
+                self.send_wl(done.finish())?;
+                self.send_delete_id(cb_id)?;
+            }
+            (ObjKind::Display, 1) => {
+                // get_registry(registry: new_id)
+                let reg_id = r.u32()?;
+                self.insert_obj(reg_id, ObjKind::Registry)?;
+                let globals = [
+                    (GLOBAL_COMPOSITOR, "wl_compositor", 4u32),
+                    (GLOBAL_SHM, "wl_shm", 1),
+                    (GLOBAL_XDG_WM_BASE, "xdg_wm_base", 2),
+                    (GLOBAL_SEAT, "wl_seat", 5),
+                    (GLOBAL_OUTPUT, "wl_output", 2),
+                    (GLOBAL_SUBCOMPOSITOR, "wl_subcompositor", 1),
+                    (GLOBAL_DATA_DEVICE_MGR, "wl_data_device_manager", 3),
+                    (GLOBAL_XDG_DECORATION_MGR, "zxdg_decoration_manager_v1", 1),
+                ];
+                for (name, iface, ver) in globals {
+                    let mut g = WlMsgWriter::new(reg_id, 0);
+                    g.u32(name).string(iface).u32(ver);
+                    self.send_wl(g.finish())?;
+                }
+            }
+
+            // wl_registry.bind
+            (ObjKind::Registry, 0) => {
+                let name = r.u32()?;
+                let _iface = r.string()?;
+                let _version = r.u32()?;
+                let new_id = r.u32()?;
+                match name {
+                    GLOBAL_COMPOSITOR => self.insert_obj(new_id, ObjKind::Compositor)?,
+                    GLOBAL_SHM => {
+                        self.insert_obj(new_id, ObjKind::Shm)?;
+                        for fmt in [WL_SHM_FORMAT_ARGB8888, WL_SHM_FORMAT_XRGB8888] {
+                            let mut w = WlMsgWriter::new(new_id, 0);
+                            w.u32(fmt);
+                            self.send_wl(w.finish())?;
+                        }
+                    }
+                    GLOBAL_XDG_WM_BASE => self.insert_obj(new_id, ObjKind::XdgWmBase)?,
+                    GLOBAL_SEAT => {
+                        self.insert_obj(new_id, ObjKind::Seat)?;
+                        let mut cap = WlMsgWriter::new(new_id, 0);
+                        cap.u32(WL_SEAT_CAPABILITY_POINTER | WL_SEAT_CAPABILITY_KEYBOARD);
+                        self.send_wl(cap.finish())?;
+                        let mut nm = WlMsgWriter::new(new_id, 1);
+                        nm.string("haiku");
+                        self.send_wl(nm.finish())?;
+                    }
+                    GLOBAL_OUTPUT => {
+                        self.insert_obj(new_id, ObjKind::Output)?;
+                        self.outputs.push(new_id);
+                        // Connect lazily so we advertise the real Haiku screen resolution.
+                        let _ = self.bridge.ensure_connected();
+                        let (sw, sh) = self.bridge.screen_size();
+                        let mut geo = WlMsgWriter::new(new_id, 0);
+                        geo.i32(0)
+                            .i32(0)
+                            .i32(340)
+                            .i32(190)
+                            .i32(0)
+                            .string("Haiku")
+                            .string("RSL Display")
+                            .i32(0);
+                        self.send_wl(geo.finish())?;
+                        let mut mode = WlMsgWriter::new(new_id, 1);
+                        mode.u32(3).i32(sw as i32).i32(sh as i32).i32(60_000);
+                        self.send_wl(mode.finish())?;
+                        let mut scale = WlMsgWriter::new(new_id, 3);
+                        scale.i32(1);
+                        self.send_wl(scale.finish())?;
+                        let done = WlMsgWriter::new(new_id, 2);
+                        self.send_wl(done.finish())?;
+                    }
+                    GLOBAL_SUBCOMPOSITOR => self.insert_obj(new_id, ObjKind::Subcompositor)?,
+                    GLOBAL_DATA_DEVICE_MGR => self.insert_obj(new_id, ObjKind::DataDeviceMgr)?,
+                    GLOBAL_XDG_DECORATION_MGR => {
+                        self.insert_obj(new_id, ObjKind::XdgDecorationMgr)?;
+                    }
+                    _ => {}
+                }
+            }
+
+            // wl_compositor
+            (ObjKind::Compositor, 0) => {
+                let surf_id = r.u32()?;
+                self.insert_obj(surf_id, ObjKind::Surface)?;
+                self.surfaces.insert(surf_id, SurfaceState::default());
+            }
+            (ObjKind::Compositor, 1) => {
+                let reg_id = r.u32()?;
+                self.insert_obj(reg_id, ObjKind::Region)?;
+            }
+
+            // wl_region
+            (ObjKind::Region, 0) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+
+            // wl_shm.create_pool
+            (ObjKind::Shm, 0) => {
+                let pool_id = r.u32()?;
+                let size = r.i32()?;
+                let Some(fd) = fds.pop_front() else {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "wl_shm.create_pool missing fd",
+                    ));
+                };
+                if size <= 0 {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        "wl_shm.create_pool non-positive size",
+                    ));
+                }
+                let pool = Rc::new(RefCell::new(ShmPool::new(fd, size as usize)?));
+                self.insert_obj(pool_id, ObjKind::ShmPool)?;
+                self.pools.insert(pool_id, pool);
+            }
+
+            // wl_shm_pool
+            (ObjKind::ShmPool, 0) => {
+                // create_buffer(id, offset, width, height, stride, format)
+                let buf_id = r.u32()?;
+                let offset = r.i32()?;
+                let width = r.i32()?;
+                let height = r.i32()?;
+                let stride = r.i32()?;
+                let format = r.u32()?;
+                if offset < 0
+                    || width <= 0
+                    || height <= 0
+                    || stride < width.saturating_mul(4)
+                    || (width as u32) > MAX_GUI_DIM
+                    || (height as u32) > MAX_GUI_DIM
+                {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        "invalid wl_shm_pool.create_buffer dimensions",
+                    ));
+                }
+                if format != WL_SHM_FORMAT_ARGB8888 && format != WL_SHM_FORMAT_XRGB8888 {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        format!("unsupported wl_shm format {format}"),
+                    ));
+                }
+                let Some(pool_rc) = self.pools.get(&obj_id).cloned() else {
+                    return Err(io::Error::new(ErrorKind::InvalidData, "unknown shm pool"));
+                };
+                let byte_span =
+                    (stride as usize)
+                        .checked_mul(height as usize)
+                        .ok_or_else(|| {
+                            io::Error::new(ErrorKind::InvalidInput, "buffer size overflow")
+                        })?;
+                let needed = (offset as usize).checked_add(byte_span).ok_or_else(|| {
+                    io::Error::new(ErrorKind::InvalidInput, "buffer size overflow")
+                })?;
+                if needed > pool_rc.borrow().len {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        "wl_buffer exceeds wl_shm_pool size",
+                    ));
+                }
+                self.insert_obj(buf_id, ObjKind::Buffer)?;
+                self.buffers.insert(
+                    buf_id,
+                    BufferInfo {
+                        pool: pool_rc,
+                        offset: offset as usize,
+                        width: width as u32,
+                        height: height as u32,
+                        stride: stride as u32,
+                        format,
+                    },
+                );
+            }
+            (ObjKind::ShmPool, 1) => {
+                // destroy: remove protocol ID; existing wl_buffers retain their Rc<RefCell<ShmPool>>.
+                self.pools.remove(&obj_id);
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+            (ObjKind::ShmPool, 2) => {
+                // resize
+                let new_size = r.i32()?;
+                if new_size <= 0 {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        "invalid wl_shm_pool resize",
+                    ));
+                }
+                if let Some(pool_rc) = self.pools.get(&obj_id) {
+                    pool_rc.borrow_mut().resize(new_size as usize)?;
+                }
+            }
+
+            // wl_buffer.destroy
+            (ObjKind::Buffer, 0) => {
+                self.buffers.remove(&obj_id);
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+
+            // wl_surface
+            (ObjKind::Surface, 0) => {
+                self.surfaces.remove(&obj_id);
+                if let Some(sub_id) = self.surface_to_subsurface.remove(&obj_id)
+                    && let Some(sub) = self.subsurfaces.remove(&sub_id)
+                    && let Some(ch) = self.surface_children.get_mut(&sub.parent_id)
+                {
+                    ch.retain(|&id| id != sub_id);
+                }
+                self.surface_children.remove(&obj_id);
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+            (ObjKind::Surface, 1) => {
+                // attach(buffer, x, y)
+                let buf_id = r.u32()?;
+                if let Some(surf) = self.surfaces.get_mut(&obj_id) {
+                    surf.pending_buffer = Some(if buf_id == 0 { None } else { Some(buf_id) });
+                }
+            }
+            (ObjKind::Surface, 2) | (ObjKind::Surface, 9) => {
+                // damage(x,y,w,h) or damage_buffer(x,y,w,h)
+                let x = r.i32()?;
+                let y = r.i32()?;
+                let w = r.i32()?;
+                let h = r.i32()?;
+                if let Some(surf) = self.surfaces.get_mut(&obj_id) {
+                    surf.pending_damage.push((x, y, w, h));
+                }
+            }
+            (ObjKind::Surface, 3) => {
+                // frame(callback: new_id)
+                let cb_id = r.u32()?;
+                if let Some(surf) = self.surfaces.get_mut(&obj_id) {
+                    surf.pending_frame_cbs.push(cb_id);
+                }
+            }
+            (ObjKind::Surface, 6) => {
+                // commit
+                self.handle_surface_commit(obj_id)?;
+            }
+
+            // xdg_wm_base
+            (ObjKind::XdgWmBase, 0) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+            (ObjKind::XdgWmBase, 1) => {
+                let pos_id = r.u32()?;
+                self.insert_obj(pos_id, ObjKind::XdgPositioner)?;
+                self.positioners
+                    .insert(pos_id, XdgPositionerState::default());
+            }
+            (ObjKind::XdgWmBase, 2) => {
+                // get_xdg_surface(id, surface)
+                let xdg_id = r.u32()?;
+                let surf_id = r.u32()?;
+                self.insert_obj(xdg_id, ObjKind::XdgSurface)?;
+                self.xdg_surfaces.insert(
+                    xdg_id,
+                    XdgSurfaceState {
+                        surface_id: surf_id,
+                        toplevel_id: None,
+                        popup_id: None,
+                        initial_configure_sent: false,
+                        window_geometry: None,
+                    },
+                );
+                if let Some(surf) = self.surfaces.get_mut(&surf_id) {
+                    surf.xdg_surface_id = Some(xdg_id);
+                }
+            }
+
+            // xdg_positioner
+            (ObjKind::XdgPositioner, 0) => {
+                self.positioners.remove(&obj_id);
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+            (ObjKind::XdgPositioner, 1) => {
+                // set_size(width, height)
+                let w = r.i32()?;
+                let h = r.i32()?;
+                if let Some(pos) = self.positioners.get_mut(&obj_id) {
+                    pos.width = w;
+                    pos.height = h;
+                }
+            }
+            (ObjKind::XdgPositioner, 2) => {
+                // set_anchor_rect(x, y, w, h)
+                let x = r.i32()?;
+                let y = r.i32()?;
+                let w = r.i32()?;
+                let h = r.i32()?;
+                if let Some(pos) = self.positioners.get_mut(&obj_id) {
+                    pos.anchor_x = x;
+                    pos.anchor_y = y;
+                    pos.anchor_w = w;
+                    pos.anchor_h = h;
+                }
+            }
+            (ObjKind::XdgPositioner, 3) => {
+                // set_anchor(anchor: u32)
+                let anchor = r.u32()?;
+                if let Some(pos) = self.positioners.get_mut(&obj_id) {
+                    pos.anchor = anchor;
+                }
+            }
+            (ObjKind::XdgPositioner, 4) => {
+                // set_gravity(gravity: u32)
+                let gravity = r.u32()?;
+                if let Some(pos) = self.positioners.get_mut(&obj_id) {
+                    pos.gravity = gravity;
+                }
+            }
+            (ObjKind::XdgPositioner, 5) => {
+                // set_constraint_adjustment(constraint_adjustment: u32)
+                let adj = r.u32()?;
+                if let Some(pos) = self.positioners.get_mut(&obj_id) {
+                    pos.constraint_adjustment = adj;
+                }
+            }
+            (ObjKind::XdgPositioner, 6) => {
+                // set_offset(x: i32, y: i32)
+                let x = r.i32()?;
+                let y = r.i32()?;
+                if let Some(pos) = self.positioners.get_mut(&obj_id) {
+                    pos.offset_x = x;
+                    pos.offset_y = y;
+                }
+            }
+
+            // xdg_surface
+            (ObjKind::XdgSurface, 0) => {
+                self.xdg_surfaces.remove(&obj_id);
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+            (ObjKind::XdgSurface, 1) => {
+                // get_toplevel(id)
+                let tl_id = r.u32()?;
+                let surf_id = self
+                    .xdg_surfaces
+                    .get(&obj_id)
+                    .map(|x| x.surface_id)
+                    .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "missing xdg_surface"))?;
+                if let Some(xs) = self.xdg_surfaces.get_mut(&obj_id) {
+                    xs.toplevel_id = Some(tl_id);
+                }
+                let wid = self.bridge.alloc_window_id();
+                self.insert_obj(tl_id, ObjKind::XdgToplevel)?;
+                self.toplevels.insert(
+                    tl_id,
+                    XdgToplevelState {
+                        xdg_surface_id: obj_id,
+                        surface_id: surf_id,
+                        window_id: wid,
+                        created_on_host: false,
+                        last_sent_size: (0, 0),
+                        last_crop: (0, 0),
+                        pending_frame_cbs: Vec::new(),
+                        pending_acks: 0,
+                        awaiting_ack: None,
+                        title: String::from("Linux App"),
+                        app_id: String::new(),
+                    },
+                );
+                self.window_to_toplevel.insert(wid, tl_id);
+                self.bridge
+                    .register_window(wid, Arc::clone(&self.host_events));
+            }
+            (ObjKind::XdgSurface, 2) => {
+                // get_popup(id, parent, positioner)
+                let popup_id = r.u32()?;
+                let parent_xs = r.u32()?;
+                let pos_id = r.u32()?;
+                let surf_id = self
+                    .xdg_surfaces
+                    .get(&obj_id)
+                    .map(|x| x.surface_id)
+                    .unwrap_or(0);
+                if let Some(xs) = self.xdg_surfaces.get_mut(&obj_id) {
+                    xs.popup_id = Some(popup_id);
+                }
+                let pos = self.positioners.get(&pos_id).copied().unwrap_or_default();
+                let pw = if pos.width > 0 { pos.width } else { 200 };
+                let ph = if pos.height > 0 { pos.height } else { 150 };
+                let mut px = pos.anchor_x.saturating_add(pos.offset_x);
+                let mut py = pos
+                    .anchor_y
+                    .saturating_add(pos.anchor_h)
+                    .saturating_add(pos.offset_y);
+                // Keep constrained popups (e.g. right-click context menus) inside the toplevel window.
+                if pos.constraint_adjustment != 0
+                    && let Some(tl_id) = self.find_toplevel_for_xdg_surface(parent_xs)
+                    && let Some(tl) = self.toplevels.get(&tl_id)
+                    && tl.last_sent_size.0 > 0
+                    && tl.last_sent_size.1 > 0
+                {
+                    let (par_x, par_y) = self.xdg_surface_window_origin(parent_xs);
+                    let max_x = (tl.last_sent_size.0 as i32).saturating_sub(pw).max(0);
+                    let max_y = (tl.last_sent_size.1 as i32).saturating_sub(ph).max(0);
+                    let abs_x = par_x.saturating_add(px).clamp(0, max_x);
+                    let abs_y = par_y.saturating_add(py).clamp(0, max_y);
+                    px = abs_x.saturating_sub(par_x);
+                    py = abs_y.saturating_sub(par_y);
+                }
+                self.insert_obj(popup_id, ObjKind::XdgPopup)?;
+                self.popups.insert(
+                    popup_id,
+                    XdgPopupState {
+                        xdg_surface_id: obj_id,
+                        surface_id: surf_id,
+                        parent_xdg_surface_id: parent_xs,
+                        x: px,
+                        y: py,
+                        grabbed: false,
+                    },
+                );
+                self.popup_order.push(popup_id);
+                let serial = self.next_serial();
+                let mut pc = WlMsgWriter::new(popup_id, 0);
+                pc.i32(px).i32(py).i32(pw).i32(ph);
+                self.send_wl(pc.finish())?;
+                let mut xc = WlMsgWriter::new(obj_id, 0);
+                xc.u32(serial);
+                self.send_wl(xc.finish())?;
+            }
+            (ObjKind::XdgSurface, 3) => {
+                // set_window_geometry(x, y, width, height)
+                let gx = r.i32()?;
+                let gy = r.i32()?;
+                let gw = r.i32()?;
+                let gh = r.i32()?;
+                if let Some(xs) = self.xdg_surfaces.get_mut(&obj_id) {
+                    if gw > 0 && gh > 0 {
+                        xs.window_geometry = Some((gx, gy, gw as u32, gh as u32));
+                    } else {
+                        xs.window_geometry = None;
+                    }
+                }
+            }
+
+            // xdg_toplevel
+            (ObjKind::XdgToplevel, 0) => {
+                // destroy
+                if let Some(tl) = self.toplevels.remove(&obj_id) {
+                    self.window_to_toplevel.remove(&tl.window_id);
+                    self.bridge.unregister_window(tl.window_id);
+                    if tl.created_on_host {
+                        let _ = self.bridge.send(GuiGuestMsg::WindowDestroy {
+                            window_id: tl.window_id,
+                        });
+                    }
+                }
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+            (ObjKind::XdgToplevel, 2) => {
+                // set_title
+                let title = r.string()?;
+                let notify = if let Some(tl) = self.toplevels.get_mut(&obj_id) {
+                    tl.title.clone_from(&title);
+                    if tl.created_on_host {
+                        Some(tl.window_id)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(window_id) = notify {
+                    let _ = self
+                        .bridge
+                        .send(GuiGuestMsg::WindowTitle { window_id, title });
+                }
+            }
+            (ObjKind::XdgToplevel, 3) => {
+                // set_app_id
+                let app_id = r.string()?;
+                if let Some(tl) = self.toplevels.get_mut(&obj_id) {
+                    tl.app_id = app_id;
+                }
+            }
+
+            // xdg_popup destroy & grab
+            (ObjKind::XdgPopup, 0) => {
+                let dirty = self.popups.get(&obj_id).and_then(|p| {
+                    let f = self.surfaces.get(&p.surface_id)?.last_frame.as_ref()?;
+                    let (ox, oy) = self.popup_surface_window_origin(obj_id);
+                    Some((ox, oy, f.width as i32, f.height as i32))
+                });
+                let removed = self.popups.remove(&obj_id);
+                self.popup_order.retain(|&id| id != obj_id);
+                let parent_tl = removed
+                    .as_ref()
+                    .and_then(|p| self.find_toplevel_for_xdg_surface(p.parent_xdg_surface_id));
+                if let Some(p) = removed
+                    && self.focused_ptr_surface == Some(p.surface_id)
+                {
+                    self.focused_ptr_surface = None;
+                }
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+                if let Some(tl_id) = parent_tl {
+                    let dirty_slice = dirty.map(|r| [r]);
+                    let _ =
+                        self.present_toplevel(tl_id, dirty_slice.as_ref().map(|a| a.as_slice()));
+                }
+            }
+            (ObjKind::XdgPopup, 1) => {
+                // grab(seat: object, serial: u32)
+                let _seat = r.u32()?;
+                let _serial = r.u32()?;
+                if let Some(pop) = self.popups.get_mut(&obj_id) {
+                    pop.grabbed = true;
+                }
+            }
+
+            // zxdg_decoration_manager_v1
+            (ObjKind::XdgDecorationMgr, 0) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+            (ObjKind::XdgDecorationMgr, 1) => {
+                // get_toplevel_decoration(id, toplevel)
+                let dec_id = r.u32()?;
+                let _tl_id = r.u32()?;
+                self.insert_obj(dec_id, ObjKind::XdgToplevelDecoration)?;
+                let mut cfg = WlMsgWriter::new(dec_id, 0);
+                cfg.u32(ZXDG_DECORATION_MODE_SERVER_SIDE);
+                self.send_wl(cfg.finish())?;
+            }
+            (ObjKind::XdgToplevelDecoration, 0) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+            (ObjKind::XdgToplevelDecoration, 1 | 2) => {
+                // set_mode / unset_mode -> always enforce server-side (Haiku yellow titlebar)
+                let mut cfg = WlMsgWriter::new(obj_id, 0);
+                cfg.u32(ZXDG_DECORATION_MODE_SERVER_SIDE);
+                self.send_wl(cfg.finish())?;
+            }
+
+            // wl_seat
+            (ObjKind::Seat, 0) => {
+                // get_pointer
+                let ptr_id = r.u32()?;
+                self.insert_obj(ptr_id, ObjKind::Pointer)?;
+                self.pointers.push(ptr_id);
+            }
+            (ObjKind::Seat, 1) => {
+                // get_keyboard: eagerly connect to host GUI so its active keymap syncs promptly.
+                let kb_id = r.u32()?;
+                self.insert_obj(kb_id, ObjKind::Keyboard)?;
+                self.keyboards.push(kb_id);
+                let _ = self.bridge.ensure_connected();
+                let keymap_text = self.bridge.current_keymap();
+                if let Ok((keymap_fd, keymap_size)) = create_keymap_memfd(&keymap_text) {
+                    let mut km = WlMsgWriter::new(kb_id, 0);
+                    km.u32(WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1).u32(keymap_size);
+                    self.send_wl_with_fd(km.finish(), keymap_fd.as_raw_fd())?;
+                }
+                let mut rep = WlMsgWriter::new(kb_id, 5);
+                rep.i32(25).i32(400);
+                self.send_wl(rep.finish())?;
+            }
+            (ObjKind::Seat, 3) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+            (ObjKind::Pointer, 1) => {
+                self.pointers.retain(|&id| id != obj_id);
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+            (ObjKind::Keyboard, 0) => {
+                self.keyboards.retain(|&id| id != obj_id);
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+
+            // wl_subcompositor / wl_subsurface (full position & z-order compositing)
+            (ObjKind::Subcompositor, 0) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+            (ObjKind::Subcompositor, 1) => {
+                // get_subsurface(id, surface, parent)
+                let sub_id = r.u32()?;
+                let surf_id = r.u32()?;
+                let parent_id = r.u32()?;
+                self.insert_obj(sub_id, ObjKind::Subsurface)?;
+                self.subsurfaces.insert(
+                    sub_id,
+                    SubsurfaceState {
+                        surface_id: surf_id,
+                        parent_id,
+                        x: 0,
+                        y: 0,
+                        pending_x: 0,
+                        pending_y: 0,
+                    },
+                );
+                self.surface_to_subsurface.insert(surf_id, sub_id);
+                let children = self.surface_children.entry(parent_id).or_default();
+                if !children.contains(&sub_id) {
+                    children.push(sub_id);
+                }
+            }
+            (ObjKind::Subsurface, 0) => {
+                // destroy: compute old bounding rect before removing so the host cleanly erases it.
+                let parent_tl = self
+                    .subsurfaces
+                    .get(&obj_id)
+                    .and_then(|s| self.find_owning_toplevel(s.parent_id));
+                let dirty = parent_tl.and_then(|tl_id| {
+                    let sub = self.subsurfaces.get(&obj_id)?;
+                    let f = self.surfaces.get(&sub.surface_id)?.last_frame.as_ref()?;
+                    let rects = [(0, 0, f.width as i32, f.height as i32)];
+                    self.translate_surface_damage(tl_id, sub.surface_id, &rects)
+                });
+                if let Some(sub) = self.subsurfaces.remove(&obj_id) {
+                    self.surface_to_subsurface.remove(&sub.surface_id);
+                    if let Some(ch) = self.surface_children.get_mut(&sub.parent_id) {
+                        ch.retain(|&id| id != obj_id);
+                    }
+                }
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+                if let Some(tl_id) = parent_tl
+                    && let Some(rects) = dirty
+                {
+                    let _ = self.present_toplevel(tl_id, Some(&rects));
+                }
+            }
+            (ObjKind::Subsurface, 1) => {
+                // set_position(x, y)
+                let x = r.i32()?;
+                let y = r.i32()?;
+                if let Some(sub) = self.subsurfaces.get_mut(&obj_id) {
+                    sub.pending_x = x;
+                    sub.pending_y = y;
+                }
+            }
+            (ObjKind::Subsurface, 2) => {
+                // place_above(sibling_surface)
+                let sibling_surf = r.u32()?;
+                if let Some(parent_id) = self.subsurfaces.get(&obj_id).map(|s| s.parent_id)
+                    && let Some(ch) = self.surface_children.get_mut(&parent_id)
+                {
+                    ch.retain(|&id| id != obj_id);
+                    if let Some(&sib_sub) = self.surface_to_subsurface.get(&sibling_surf)
+                        && let Some(pos) = ch.iter().position(|&id| id == sib_sub)
+                    {
+                        ch.insert(pos + 1, obj_id);
+                    } else {
+                        ch.push(obj_id);
+                    }
+                }
+            }
+            (ObjKind::Subsurface, 3) => {
+                // place_below(sibling_surface)
+                let sibling_surf = r.u32()?;
+                if let Some(parent_id) = self.subsurfaces.get(&obj_id).map(|s| s.parent_id)
+                    && let Some(ch) = self.surface_children.get_mut(&parent_id)
+                {
+                    ch.retain(|&id| id != obj_id);
+                    if let Some(&sib_sub) = self.surface_to_subsurface.get(&sibling_surf)
+                        && let Some(pos) = ch.iter().position(|&id| id == sib_sub)
+                    {
+                        ch.insert(pos, obj_id);
+                    } else {
+                        ch.insert(0, obj_id);
+                    }
+                }
+            }
+            // wl_data_device_manager
+            (ObjKind::DataDeviceMgr, 0) => {
+                // create_data_source(id)
+                let ds_id = r.u32()?;
+                self.insert_obj(ds_id, ObjKind::DataSource)?;
+                self.data_sources.insert(ds_id, Vec::new());
+            }
+            (ObjKind::DataDeviceMgr, 1) => {
+                // get_data_device(id, seat)
+                let dd_id = r.u32()?;
+                let _seat_id = r.u32()?;
+                self.insert_obj(dd_id, ObjKind::DataDevice)?;
+                self.data_devices.push(dd_id);
+                let _ = self.bridge.ensure_connected();
+                let (clip_gen, text) = self.bridge.current_clipboard();
+                if clip_gen != 0 && !text.is_empty() && self.active_selection_source.is_none() {
+                    self.last_offered_clipboard_gen = clip_gen;
+                    self.announce_clipboard_selection(&text)?;
+                }
+            }
+            // wl_data_source
+            (ObjKind::DataSource, 0) => {
+                // offer(mime_type)
+                let mime = r.string()?;
+                if let Some(mimes) = self.data_sources.get_mut(&obj_id)
+                    && mimes.len() < MAX_DATA_SOURCE_MIMES
+                    && !mimes.iter().any(|m| m == &mime)
+                {
+                    mimes.push(mime);
+                }
+            }
+            (ObjKind::DataSource, 1) => {
+                // destroy
+                if self.active_selection_source == Some(obj_id) {
+                    self.active_selection_source = None;
+                }
+                self.data_sources.remove(&obj_id);
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+            // wl_data_device
+            (ObjKind::DataDevice, 1) => {
+                // set_selection(source, serial)
+                let source_id = r.u32()?;
+                let _serial = r.u32()?;
+                if let Some(old_src) = self.active_selection_source
+                    && old_src != source_id
+                {
+                    let cancel = WlMsgWriter::new(old_src, 2); // wl_data_source.cancelled
+                    self.send_wl(cancel.finish())?;
+                }
+                if source_id == 0 {
+                    self.active_selection_source = None;
+                } else if let Some(mimes) = self.data_sources.get(&source_id) {
+                    self.active_selection_source = Some(source_id);
+                    if let Some(mime) = choose_text_mime(mimes).map(str::to_owned) {
+                        let mut pipe_fds = [-1i32; 2];
+                        let rc = unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) };
+                        if rc == 0 {
+                            let epoch = self.bridge.next_clipboard_epoch();
+                            let read_fd = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
+                            let write_fd = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
+                            let mut send_ev = WlMsgWriter::new(source_id, 1); // wl_data_source.send(mime, fd)
+                            send_ev.string(&mime);
+                            self.send_wl_with_fd(send_ev.finish(), write_fd.as_raw_fd())?;
+                            drop(write_fd);
+                            spawn_clipboard_pipe_reader(
+                                read_fd,
+                                Arc::clone(&self.bridge),
+                                Arc::clone(&self.host_events),
+                                epoch,
+                            );
+                        }
+                    }
+                }
+            }
+            (ObjKind::DataDevice, 2) => {
+                // release
+                self.data_devices.retain(|&id| id != obj_id);
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+            // wl_data_offer
+            (ObjKind::DataOffer, 1) => {
+                // receive(mime_type, fd)
+                let _mime = r.string()?;
+                if let Some(fd) = fds.pop_front()
+                    && let Some(text) = self.data_offers.get(&obj_id)
+                {
+                    write_bytes_to_fd_async(fd, text.as_bytes().to_vec());
+                }
+            }
+            (ObjKind::DataOffer, 2) => {
+                // destroy (server-allocated ID >= 0xFF00_0000: must NOT emit wl_display.delete_id!)
+                self.data_offers.remove(&obj_id);
+                self.data_offer_order.retain(|&id| id != obj_id);
+                self.objects.remove(&obj_id);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Copy only the damaged sub-rectangle from `buf_id` into `surf_id`'s cached frame when
+    /// dimensions match (avoiding multi-megabyte allocations/copies on small typing updates).
+    fn update_surface_frame(&mut self, surf_id: u32, buf_id: u32, damage: &[(i32, i32, i32, i32)]) {
+        let Some(info) = self.buffers.get(&buf_id) else {
+            return;
+        };
+        let (bw, bh, stride, offset, format) = (
+            info.width,
+            info.height,
+            info.stride as usize,
+            info.offset,
+            info.format,
+        );
+        let pool_rc = Rc::clone(&info.pool);
+        let pool = pool_rc.borrow();
+        let src = pool.slice();
+        let Some(dst_stride) = (bw as usize).checked_mul(4) else {
+            return;
+        };
+        let Some(total_bytes) = dst_stride.checked_mul(bh as usize) else {
+            return;
+        };
+
+        let Some(surf) = self.surfaces.get_mut(&surf_id) else {
+            return;
+        };
+
+        let can_reuse = surf
+            .last_frame
+            .as_ref()
+            .is_some_and(|f| f.width == bw && f.height == bh && f.pixels.len() == total_bytes);
+
+        let (dx, dy, dw, dh) = if can_reuse && !damage.is_empty() {
+            compute_clipped_damage(bw, bh, damage)
+        } else {
+            (0, 0, bw, bh)
+        };
+        if dw == 0 || dh == 0 {
+            return;
+        }
+
+        let frame = if can_reuse {
+            let f = surf.last_frame.as_mut().unwrap();
+            f.format = format;
+            f
+        } else {
+            surf.last_frame = Some(SurfaceFrame {
+                width: bw,
+                height: bh,
+                format,
+                pixels: vec![0u8; total_bytes],
+            });
+            surf.last_frame.as_mut().unwrap()
+        };
+
+        let copy_bytes = (dw as usize) * 4;
+        for row in 0..(dh as usize) {
+            let y = (dy as usize) + row;
+            let src_off = offset + y * stride + (dx as usize) * 4;
+            let dst_off = y * dst_stride + (dx as usize) * 4;
+            if src_off + copy_bytes <= src.len() && dst_off + copy_bytes <= frame.pixels.len() {
+                frame.pixels[dst_off..dst_off + copy_bytes]
+                    .copy_from_slice(&src[src_off..src_off + copy_bytes]);
+                if format == WL_SHM_FORMAT_XRGB8888 {
+                    for px in frame.pixels[dst_off..dst_off + copy_bytes]
+                        .as_chunks_mut::<4>()
+                        .0
+                    {
+                        px[3] = 0xFF;
+                    }
+                }
+            }
+        }
+    }
+
+    fn find_toplevel_for_xdg_surface(&self, mut xs_id: u32) -> Option<u32> {
+        for _ in 0..16 {
+            let xs = self.xdg_surfaces.get(&xs_id)?;
+            if let Some(tl) = xs.toplevel_id {
+                return Some(tl);
+            }
+            let pop_id = xs.popup_id?;
+            xs_id = self.popups.get(&pop_id)?.parent_xdg_surface_id;
+        }
+        None
+    }
+
+    fn find_owning_toplevel(&self, mut surf_id: u32) -> Option<u32> {
+        for _ in 0..16 {
+            if let Some(xs_id) = self.surfaces.get(&surf_id).and_then(|s| s.xdg_surface_id)
+                && let Some(tl) = self.find_toplevel_for_xdg_surface(xs_id)
+            {
+                return Some(tl);
+            }
+            let &sub_id = self.surface_to_subsurface.get(&surf_id)?;
+            surf_id = self.subsurfaces.get(&sub_id)?.parent_id;
+        }
+        None
+    }
+
+    fn collect_subsurface_layers(
+        &self,
+        parent_surf_id: u32,
+        ox: i32,
+        oy: i32,
+        depth: u8,
+        out: &mut Vec<(u32, i32, i32)>,
+    ) {
+        if depth >= 16 {
+            return;
+        }
+        let Some(children) = self.surface_children.get(&parent_surf_id) else {
+            return;
+        };
+        for &sub_id in children {
+            if let Some(sub) = self.subsurfaces.get(&sub_id) {
+                let nx = ox.saturating_add(sub.x);
+                let ny = oy.saturating_add(sub.y);
+                out.push((sub.surface_id, nx, ny));
+                self.collect_subsurface_layers(sub.surface_id, nx, ny, depth + 1, out);
+            }
+        }
+    }
+
+    /// Origin of an `xdg_surface`'s window geometry in its owning toplevel's window coords.
+    fn xdg_surface_window_origin(&self, mut xs_id: u32) -> (i32, i32) {
+        let mut x = 0i32;
+        let mut y = 0i32;
+        for _ in 0..16 {
+            let Some(xs) = self.xdg_surfaces.get(&xs_id) else {
+                break;
+            };
+            if xs.toplevel_id.is_some() {
+                break;
+            }
+            let Some(pop_id) = xs.popup_id else {
+                break;
+            };
+            let Some(pop) = self.popups.get(&pop_id) else {
+                break;
+            };
+            x = x.saturating_add(pop.x);
+            y = y.saturating_add(pop.y);
+            xs_id = pop.parent_xdg_surface_id;
+        }
+        (x, y)
+    }
+
+    /// Top-left of a popup's `wl_surface` buffer in its owning toplevel's window coords
+    /// (subtracting the popup's own CSD `window_geometry` inset if set).
+    fn popup_surface_window_origin(&self, popup_id: u32) -> (i32, i32) {
+        let Some(pop) = self.popups.get(&popup_id) else {
+            return (0, 0);
+        };
+        let (gx, gy) = match self
+            .xdg_surfaces
+            .get(&pop.xdg_surface_id)
+            .and_then(|xs| xs.window_geometry)
+        {
+            Some((x, y, _, _)) if x >= 0 && y >= 0 => (x, y),
+            _ => (0, 0),
+        };
+        let (win_x, win_y) = self.xdg_surface_window_origin(pop.xdg_surface_id);
+        (win_x.saturating_sub(gx), win_y.saturating_sub(gy))
+    }
+
+    fn collect_popup_layers(&self, root_xs_id: u32, out: &mut Vec<(u32, i32, i32)>) {
+        self.collect_popup_layers_depth(root_xs_id, 0, out);
+    }
+
+    fn collect_popup_layers_depth(
+        &self,
+        parent_xs_id: u32,
+        depth: u8,
+        out: &mut Vec<(u32, i32, i32)>,
+    ) {
+        if depth >= 8 {
+            return;
+        }
+        for &pop_id in &self.popup_order {
+            if let Some(pop) = self.popups.get(&pop_id)
+                && pop.parent_xdg_surface_id == parent_xs_id
+            {
+                let (ox, oy) = self.popup_surface_window_origin(pop_id);
+                out.push((pop.surface_id, ox, oy));
+                self.collect_subsurface_layers(pop.surface_id, ox, oy, 1, out);
+                self.collect_popup_layers_depth(pop.xdg_surface_id, depth + 1, out);
+            }
+        }
+    }
+
+    fn send_frame_strips(
+        &self,
+        wid: u32,
+        buf_size: (u32, u32),
+        damage: (u32, u32, u32, u32),
+        src_origin: (u32, u32),
+        src_pixels: &[u8],
+        src_stride: usize,
+    ) -> u32 {
+        let (buf_w, buf_h) = buf_size;
+        let (dx, dy, dw, dh) = damage;
+        let (src_x, src_y) = src_origin;
+        if dw == 0 || dh == 0 {
+            return 0;
+        }
+        if let Some(strips) = self
+            .bridge
+            .try_send_frame_shm(wid, buf_size, damage, src_origin, src_pixels, src_stride)
+        {
+            return strips;
+        }
+        let row_bytes = (dw as usize) * 4;
+        let max_rows_per_strip = (MAX_FRAME_STRIP_BYTES / row_bytes).max(1) as u32;
+        let mut y_off = 0u32;
+        let mut sent_strips = 0u32;
+        while y_off < dh {
+            let strip_h = (dh - y_off).min(max_rows_per_strip);
+            let mut pixels = vec![0u8; row_bytes * (strip_h as usize)];
+            for row in 0..(strip_h as usize) {
+                let src_off = ((src_y + y_off) as usize + row) * src_stride + (src_x as usize) * 4;
+                let dst_off = row * row_bytes;
+                if src_off + row_bytes <= src_pixels.len() {
+                    pixels[dst_off..dst_off + row_bytes]
+                        .copy_from_slice(&src_pixels[src_off..src_off + row_bytes]);
+                }
+            }
+            if let Ok(true) = self.bridge.send_tracked(GuiGuestMsg::WindowFrame {
+                window_id: wid,
+                buf_width: buf_w,
+                buf_height: buf_h,
+                damage_x: dx,
+                damage_y: dy + y_off,
+                damage_w: dw,
+                damage_h: strip_h,
+                stride: row_bytes as u32,
+                pixels,
+            }) {
+                sent_strips += 1;
+            }
+            y_off += strip_h;
+        }
+        sent_strips
+    }
+
+    fn present_toplevel(
+        &mut self,
+        tl_id: u32,
+        window_damage: Option<&[(i32, i32, i32, i32)]>,
+    ) -> io::Result<u32> {
+        let Some((root_surf_id, root_xs_id, wid, created, last_size, last_crop)) =
+            self.toplevels.get(&tl_id).map(|t| {
+                (
+                    t.surface_id,
+                    t.xdg_surface_id,
+                    t.window_id,
+                    t.created_on_host,
+                    t.last_sent_size,
+                    t.last_crop,
+                )
+            })
+        else {
+            return Ok(0);
+        };
+
+        let mut sub_layers: Vec<(u32, i32, i32)> = Vec::new();
+        self.collect_subsurface_layers(root_surf_id, 0, 0, 0, &mut sub_layers);
+        let mut popup_layers: Vec<(u32, i32, i32)> = Vec::new();
+        self.collect_popup_layers(root_xs_id, &mut popup_layers);
+
+        // Compute base toplevel dimensions strictly from root + non-popup subsurfaces.
+        // Never trigger WindowCreate from an early xdg_popup before the main window renders!
+        let (mut base_w, mut base_h) = self
+            .surfaces
+            .get(&root_surf_id)
+            .and_then(|s| s.last_frame.as_ref())
+            .filter(|f| f.width > 1 || f.height > 1)
+            .map(|f| (f.width, f.height))
+            .unwrap_or((0, 0));
+
+        let mut has_sub_frames = false;
+        for &(sid, ox, oy) in &sub_layers {
+            if let Some(f) = self.surfaces.get(&sid).and_then(|s| s.last_frame.as_ref()) {
+                has_sub_frames = true;
+                let right = ox.saturating_add(f.width as i32).max(0) as u32;
+                let bottom = oy.saturating_add(f.height as i32).max(0) as u32;
+                base_w = base_w.max(right);
+                base_h = base_h.max(bottom);
+            }
+        }
+        base_w = base_w.min(MAX_GUI_DIM);
+        base_h = base_h.min(MAX_GUI_DIM);
+        if base_w <= 1 || base_h <= 1 {
+            return Ok(0);
+        }
+
+        let has_popup_frames = popup_layers.iter().any(|(sid, _, _)| {
+            self.surfaces
+                .get(sid)
+                .is_some_and(|s| s.last_frame.is_some())
+        });
+
+        // Apply xdg_surface.set_window_geometry(gx, gy, gw, gh) to strip CSD drop-shadow insets
+        // so the app sits flush inside the native Haiku BWindow with zero black border.
+        let (crop_x, crop_y, out_w, out_h) = match self
+            .xdg_surfaces
+            .get(&root_xs_id)
+            .and_then(|xs| xs.window_geometry)
+        {
+            Some((gx, gy, gw, gh)) if gx >= 0 && gy >= 0 && gw >= 2 && gh >= 2 => {
+                let avail_w = base_w.saturating_sub(gx as u32);
+                let avail_h = base_h.saturating_sub(gy as u32);
+                if avail_w >= 2 && avail_h >= 2 {
+                    (gx, gy, gw.min(avail_w), gh.min(avail_h))
+                } else {
+                    (0, 0, base_w, base_h)
+                }
+            }
+            _ => (0, 0, base_w, base_h),
+        };
+
+        let force_full = !created || last_size != (out_w, out_h) || last_crop != (crop_x, crop_y);
+        let (dx, dy, dw, dh) = if force_full {
+            (0, 0, out_w, out_h)
+        } else if let Some(rects) = window_damage {
+            compute_clipped_damage(out_w, out_h, rects)
+        } else {
+            (0, 0, out_w, out_h)
+        };
+        if dw == 0 || dh == 0 {
+            return Ok(0);
+        }
+
+        self.ensure_host_window_created(tl_id, out_w, out_h);
+        if let Some(tl) = self.toplevels.get_mut(&tl_id) {
+            tl.last_sent_size = (out_w, out_h);
+            tl.last_crop = (crop_x, crop_y);
+        }
+
+        // Fast zero-allocation partial-damage path: single root surface (even with CSD crop!).
+        if !has_sub_frames && !has_popup_frames {
+            if let Some(frame) = self
+                .surfaces
+                .get(&root_surf_id)
+                .and_then(|s| s.last_frame.as_ref())
+            {
+                let src_x = (crop_x as u32).saturating_add(dx);
+                let src_y = (crop_y as u32).saturating_add(dy);
+                let strips = self.send_frame_strips(
+                    wid,
+                    (out_w, out_h),
+                    (dx, dy, dw, dh),
+                    (src_x, src_y),
+                    &frame.pixels,
+                    (frame.width as usize) * 4,
+                );
+                return Ok(strips);
+            }
+            return Ok(0);
+        }
+
+        // Composite ONLY the dirty rectangle `(dx, dy, dw, dh)` into a minimal region buffer.
+        let region_stride = (dw as usize) * 4;
+        let mut region = vec![0u8; region_stride * (dh as usize)];
+        for px in region.as_chunks_mut::<4>().0 {
+            *px = [0xFF, 0xFF, 0xFF, 0xFF];
+        }
+
+        let dx_i = dx as i32;
+        let dy_i = dy as i32;
+        if let Some(root_f) = self
+            .surfaces
+            .get(&root_surf_id)
+            .and_then(|s| s.last_frame.as_ref())
+            && (root_f.width > 1 || root_f.height > 1)
+        {
+            blit_frame_into_canvas(
+                &mut region,
+                dw,
+                dh,
+                root_f,
+                -crop_x - dx_i,
+                -crop_y - dy_i,
+                false,
+            );
+        }
+        for &(sid, ox, oy) in &sub_layers {
+            if let Some(f) = self.surfaces.get(&sid).and_then(|s| s.last_frame.as_ref()) {
+                let blend = f.format == WL_SHM_FORMAT_ARGB8888;
+                blit_frame_into_canvas(
+                    &mut region,
+                    dw,
+                    dh,
+                    f,
+                    ox.saturating_sub(crop_x).saturating_sub(dx_i),
+                    oy.saturating_sub(crop_y).saturating_sub(dy_i),
+                    blend,
+                );
+            }
+        }
+        // Per xdg-shell spec, xdg_popup coordinates are already relative to parent window_geometry.
+        for &(sid, ox, oy) in &popup_layers {
+            if let Some(f) = self.surfaces.get(&sid).and_then(|s| s.last_frame.as_ref()) {
+                let blend = f.format == WL_SHM_FORMAT_ARGB8888;
+                blit_frame_into_canvas(
+                    &mut region,
+                    dw,
+                    dh,
+                    f,
+                    ox.saturating_sub(dx_i),
+                    oy.saturating_sub(dy_i),
+                    blend,
+                );
+            }
+        }
+
+        let strips = self.send_frame_strips(
+            wid,
+            (out_w, out_h),
+            (dx, dy, dw, dh),
+            (0, 0),
+            &region,
+            region_stride,
+        );
+        Ok(strips)
+    }
+
+    fn window_geometry_offset(&self, window_id: u32) -> (f32, f32) {
+        let Some(&tl_id) = self.window_to_toplevel.get(&window_id) else {
+            return (0.0, 0.0);
+        };
+        let Some(xs_id) = self.toplevels.get(&tl_id).map(|t| t.xdg_surface_id) else {
+            return (0.0, 0.0);
+        };
+        match self
+            .xdg_surfaces
+            .get(&xs_id)
+            .and_then(|xs| xs.window_geometry)
+        {
+            Some((gx, gy, gw, gh)) if gx >= 0 && gy >= 0 && gw >= 2 && gh >= 2 => {
+                (gx as f32, gy as f32)
+            }
+            _ => (0.0, 0.0),
+        }
+    }
+
+    fn ensure_host_window_created(&mut self, tl_id: u32, width: u32, height: u32) {
+        let create_msg = if let Some(tl) = self.toplevels.get_mut(&tl_id) {
+            if !tl.created_on_host {
+                tl.created_on_host = true;
+                Some(GuiGuestMsg::WindowCreate {
+                    window_id: tl.window_id,
+                    width,
+                    height,
+                    title: tl.title.clone(),
+                    app_id: tl.app_id.clone(),
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(msg) = create_msg {
+            let _ = self.bridge.send(msg);
+        }
+    }
+
+    /// Translate `damage_rects` from `surf_id` local coordinates into the cropped
+    /// toplevel window coordinate space (`None` means full-window repaint).
+    fn translate_surface_damage(
+        &self,
+        tl_id: u32,
+        surf_id: u32,
+        damage_rects: &[(i32, i32, i32, i32)],
+    ) -> Option<Vec<(i32, i32, i32, i32)>> {
+        let tl = self.toplevels.get(&tl_id)?;
+        let (crop_x, crop_y) = match self
+            .xdg_surfaces
+            .get(&tl.xdg_surface_id)
+            .and_then(|xs| xs.window_geometry)
+        {
+            Some((gx, gy, gw, gh)) if gx >= 0 && gy >= 0 && gw >= 2 && gh >= 2 => (gx, gy),
+            _ => (0, 0),
+        };
+
+        let (off_x, off_y) = if surf_id == tl.surface_id {
+            (-crop_x, -crop_y)
+        } else if let Some((&pop_id, _)) = self.popups.iter().find(|(_, p)| p.surface_id == surf_id)
+        {
+            self.popup_surface_window_origin(pop_id)
+        } else {
+            let mut cur = surf_id;
+            let mut ox = 0i32;
+            let mut oy = 0i32;
+            for _ in 0..16 {
+                let Some(&sub_id) = self.surface_to_subsurface.get(&cur) else {
+                    break;
+                };
+                let Some(sub) = self.subsurfaces.get(&sub_id) else {
+                    break;
+                };
+                ox = ox.saturating_add(sub.x);
+                oy = oy.saturating_add(sub.y);
+                cur = sub.parent_id;
+                if cur == tl.surface_id {
+                    break;
+                }
+            }
+            if cur == tl.surface_id {
+                (ox.saturating_sub(crop_x), oy.saturating_sub(crop_y))
+            } else {
+                let (&pop_id, _) = self.popups.iter().find(|(_, p)| p.surface_id == cur)?;
+                let (px, py) = self.popup_surface_window_origin(pop_id);
+                (ox.saturating_add(px), oy.saturating_add(py))
+            }
+        };
+
+        if damage_rects.is_empty() {
+            if surf_id != tl.surface_id
+                && let Some(f) = self
+                    .surfaces
+                    .get(&surf_id)
+                    .and_then(|s| s.last_frame.as_ref())
+            {
+                return Some(vec![(off_x, off_y, f.width as i32, f.height as i32)]);
+            }
+            return None;
+        }
+
+        Some(
+            damage_rects
+                .iter()
+                .map(|&(x, y, w, h)| (x.saturating_add(off_x), y.saturating_add(off_y), w, h))
+                .collect(),
+        )
+    }
+
+    fn handle_surface_commit(&mut self, surf_id: u32) -> io::Result<()> {
+        let (pending_buf, damage_rects, frame_cbs, xdg_surface_id) = {
+            let Some(surf) = self.surfaces.get_mut(&surf_id) else {
+                return Ok(());
+            };
+            let pb = surf.pending_buffer.take();
+            let dmg = std::mem::take(&mut surf.pending_damage);
+            let cbs = std::mem::take(&mut surf.pending_frame_cbs);
+            (pb, dmg, cbs, surf.xdg_surface_id)
+        };
+
+        // Commit pending positions for any direct child subsurfaces (per Wayland spec),
+        // tracking whether any subsurface moved so its previous location is also repainted.
+        let mut subsurface_moved = false;
+        if let Some(children) = self.surface_children.get(&surf_id).cloned() {
+            for sub_id in children {
+                if let Some(sub) = self.subsurfaces.get_mut(&sub_id)
+                    && (sub.x != sub.pending_x || sub.y != sub.pending_y)
+                {
+                    sub.x = sub.pending_x;
+                    sub.y = sub.pending_y;
+                    subsurface_moved = true;
+                }
+            }
+        }
+
+        // Snapshot committed buffer (partial copy when dimensions match!) and immediately release.
+        // Record previous frame dimensions so shrinking/unmapping a popup or subsurface also
+        // repaints the newly exposed pixels underneath it.
+        let old_dims = self
+            .surfaces
+            .get(&surf_id)
+            .and_then(|s| s.last_frame.as_ref())
+            .map(|f| (f.width, f.height));
+        let mut committed_new_frame = false;
+        if let Some(opt_buf) = pending_buf {
+            match opt_buf {
+                Some(buf_id) => {
+                    self.update_surface_frame(surf_id, buf_id, &damage_rects);
+                    committed_new_frame = true;
+                    let rel = WlMsgWriter::new(buf_id, 0);
+                    self.send_wl(rel.finish())?;
+                }
+                None => {
+                    if let Some(surf) = self.surfaces.get_mut(&surf_id) {
+                        surf.last_frame = None;
+                    }
+                    committed_new_frame = true;
+                }
+            }
+        }
+        let new_dims = self
+            .surfaces
+            .get(&surf_id)
+            .and_then(|s| s.last_frame.as_ref())
+            .map(|f| (f.width, f.height));
+
+        // Send initial xdg_toplevel.configure + wl_surface.enter(output) on first commit.
+        if let Some(xs_id) = xdg_surface_id {
+            let need_init = self
+                .xdg_surfaces
+                .get(&xs_id)
+                .is_some_and(|xs| !xs.initial_configure_sent && xs.toplevel_id.is_some());
+            if need_init {
+                let tl_id = self.xdg_surfaces[&xs_id].toplevel_id.unwrap();
+                if let Some(xs) = self.xdg_surfaces.get_mut(&xs_id) {
+                    xs.initial_configure_sent = true;
+                }
+                for &out_id in &self.outputs.clone() {
+                    let mut ent = WlMsgWriter::new(surf_id, 0); // wl_surface.enter
+                    ent.u32(out_id);
+                    self.send_wl(ent.finish())?;
+                }
+                let serial = self.next_serial();
+                let mut states = Vec::with_capacity(4);
+                states.extend_from_slice(&XDG_TOPLEVEL_STATE_ACTIVATED.to_le_bytes());
+                let mut tc = WlMsgWriter::new(tl_id, 0);
+                tc.i32(0).i32(0).array(&states);
+                self.send_wl(tc.finish())?;
+                let mut xc = WlMsgWriter::new(xs_id, 0);
+                xc.u32(serial);
+                self.send_wl(xc.finish())?;
+            }
+        }
+
+        // Present owning toplevel using ONLY the translated dirty rectangle for sub-ms updates!
+        let mut presented_tl: Option<(u32, u32)> = None;
+        if (committed_new_frame || !damage_rects.is_empty() || subsurface_moved)
+            && let Some(tl_id) = self.find_owning_toplevel(surf_id)
+        {
+            let translated_damage = if subsurface_moved {
+                None
+            } else if old_dims != new_dims {
+                let mut combined = damage_rects;
+                if let Some((ow, oh)) = old_dims {
+                    combined.push((0, 0, ow as i32, oh as i32));
+                }
+                if let Some((nw, nh)) = new_dims {
+                    combined.push((0, 0, nw as i32, nh as i32));
+                }
+                self.translate_surface_damage(tl_id, surf_id, &combined)
+            } else {
+                self.translate_surface_damage(tl_id, surf_id, &damage_rects)
+            };
+            let strips = self.present_toplevel(tl_id, translated_damage.as_deref())?;
+            if strips > 0 {
+                presented_tl = Some((tl_id, strips));
+            }
+        }
+
+        // Pace wl_surface.frame callbacks to host FrameAck when supported so video players
+        // (e.g. YouTube) render at display cadence instead of queueing redundant frames.
+        if !frame_cbs.is_empty() {
+            if self.bridge.host_supports_ack()
+                && let Some((tl_id, strips)) = presented_tl
+                && let Some(tl) = self.toplevels.get_mut(&tl_id)
+            {
+                tl.pending_frame_cbs.extend(frame_cbs);
+                tl.pending_acks = tl.pending_acks.saturating_add(strips);
+                tl.awaiting_ack = Some(Instant::now());
+            } else {
+                self.fire_frame_callbacks(frame_cbs)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Hit-test a pointer position `(wx, wy)` in window coordinates against topmost open
+    /// popups first, falling back to the toplevel root surface.
+    /// Returns `(target_surface_id, surface_local_x, surface_local_y, hit_popup_id)`.
+    fn hit_test_pointer(
+        &self,
+        window_id: u32,
+        wx: f32,
+        wy: f32,
+    ) -> Option<(u32, f32, f32, Option<u32>)> {
+        let &tl_id = self.window_to_toplevel.get(&window_id)?;
+        let tl = self.toplevels.get(&tl_id)?;
+
+        for &pop_id in self.popup_order.iter().rev() {
+            let Some(pop) = self.popups.get(&pop_id) else {
+                continue;
+            };
+            if self.find_toplevel_for_xdg_surface(pop.xdg_surface_id) != Some(tl_id) {
+                continue;
+            }
+            let Some(frame) = self
+                .surfaces
+                .get(&pop.surface_id)
+                .and_then(|s| s.last_frame.as_ref())
+            else {
+                continue;
+            };
+            let (win_x, win_y) = self.xdg_surface_window_origin(pop.xdg_surface_id);
+            let (vis_w, vis_h) = match self
+                .xdg_surfaces
+                .get(&pop.xdg_surface_id)
+                .and_then(|xs| xs.window_geometry)
+            {
+                Some((_, _, gw, gh)) if gw > 0 && gh > 0 => (gw as i32, gh as i32),
+                _ => (frame.width as i32, frame.height as i32),
+            };
+            if wx >= win_x as f32
+                && wx < (win_x + vis_w) as f32
+                && wy >= win_y as f32
+                && wy < (win_y + vis_h) as f32
+            {
+                let (surf_ox, surf_oy) = self.popup_surface_window_origin(pop_id);
+                return Some((
+                    pop.surface_id,
+                    wx - surf_ox as f32,
+                    wy - surf_oy as f32,
+                    Some(pop_id),
+                ));
+            }
+        }
+
+        let (ox, oy) = self.window_geometry_offset(window_id);
+        Some((tl.surface_id, wx + ox, wy + oy, None))
+    }
+
+    fn set_pointer_focus(&mut self, surf_id: u32, sx: f32, sy: f32) -> io::Result<()> {
+        if self.focused_ptr_surface == Some(surf_id) {
+            return Ok(());
+        }
+        if let Some(prev) = self.focused_ptr_surface.take() {
+            let s_lv = self.next_serial();
+            for &ptr in &self.pointers.clone() {
+                let mut lv = WlMsgWriter::new(ptr, 1);
+                lv.u32(s_lv).u32(prev);
+                self.send_wl(lv.finish())?;
+            }
+        }
+        let s_ent = self.next_serial();
+        for &ptr in &self.pointers.clone() {
+            let mut ent = WlMsgWriter::new(ptr, 0);
+            ent.u32(s_ent).u32(surf_id).fixed(sx).fixed(sy);
+            self.send_wl(ent.finish())?;
+        }
+        self.focused_ptr_surface = Some(surf_id);
+        Ok(())
+    }
+
+    fn handle_host_event(&mut self, ev: GuiHostMsg) -> io::Result<()> {
+        let ts = self.timestamp_ms();
+        match ev {
+            GuiHostMsg::WindowConfigure {
+                window_id,
+                width,
+                height,
+                active,
+            } => {
+                let Some(&tl_id) = self.window_to_toplevel.get(&window_id) else {
+                    return Ok(());
+                };
+                let Some(tl) = self.toplevels.get(&tl_id) else {
+                    return Ok(());
+                };
+                let xs_id = tl.xdg_surface_id;
+                let surf_id = tl.surface_id;
+
+                let mut states = Vec::new();
+                if active {
+                    states.extend_from_slice(&XDG_TOPLEVEL_STATE_ACTIVATED.to_le_bytes());
+                }
+                let serial = self.next_serial();
+                let mut tc = WlMsgWriter::new(tl_id, 0);
+                tc.i32(width as i32).i32(height as i32).array(&states);
+                self.send_wl(tc.finish())?;
+                let mut xc = WlMsgWriter::new(xs_id, 0);
+                xc.u32(serial);
+                self.send_wl(xc.finish())?;
+
+                // Sync wl_keyboard focus with Haiku window activation.
+                if active && self.focused_kb_surface != Some(surf_id) {
+                    if let Some(prev) = self.focused_kb_surface.take() {
+                        let s = self.next_serial();
+                        for &kb in &self.keyboards.clone() {
+                            let mut lv = WlMsgWriter::new(kb, 2);
+                            lv.u32(s).u32(prev);
+                            self.send_wl(lv.finish())?;
+                        }
+                    }
+                    // Per Wayland spec, announce selection offer immediately before keyboard enter.
+                    self.sync_clipboard_offer_if_needed()?;
+                    let s = self.next_serial();
+                    for &kb in &self.keyboards.clone() {
+                        let mut ent = WlMsgWriter::new(kb, 1);
+                        ent.u32(s).u32(surf_id).array(&[]);
+                        self.send_wl(ent.finish())?;
+                    }
+                    self.focused_kb_surface = Some(surf_id);
+                } else if !active && self.focused_kb_surface == Some(surf_id) {
+                    let s = self.next_serial();
+                    for &kb in &self.keyboards.clone() {
+                        let mut lv = WlMsgWriter::new(kb, 2);
+                        lv.u32(s).u32(surf_id);
+                        self.send_wl(lv.finish())?;
+                    }
+                    self.focused_kb_surface = None;
+                }
+            }
+            GuiHostMsg::WindowClose { window_id } => {
+                if let Some(&tl_id) = self.window_to_toplevel.get(&window_id) {
+                    let close = WlMsgWriter::new(tl_id, 1);
+                    self.send_wl(close.finish())?;
+                }
+            }
+            GuiHostMsg::PointerEnter { window_id, x, y } => {
+                self.last_ptr_pos = (x, y);
+                let Some((surf_id, sx, sy, _)) = self.hit_test_pointer(window_id, x, y) else {
+                    return Ok(());
+                };
+                self.set_pointer_focus(surf_id, sx, sy)?;
+                for &ptr in &self.pointers.clone() {
+                    self.send_wl(WlMsgWriter::new(ptr, 5).finish())?;
+                }
+            }
+            GuiHostMsg::PointerLeave { window_id: _ } => {
+                if let Some(surf_id) = self.focused_ptr_surface.take() {
+                    let serial = self.next_serial();
+                    for &ptr in &self.pointers.clone() {
+                        let mut lv = WlMsgWriter::new(ptr, 1);
+                        lv.u32(serial).u32(surf_id);
+                        self.send_wl(lv.finish())?;
+                        self.send_wl(WlMsgWriter::new(ptr, 5).finish())?;
+                    }
+                }
+            }
+            GuiHostMsg::PointerMotion { window_id, x, y } => {
+                self.last_ptr_pos = (x, y);
+                let Some((surf_id, sx, sy, _)) = self.hit_test_pointer(window_id, x, y) else {
+                    return Ok(());
+                };
+                self.set_pointer_focus(surf_id, sx, sy)?;
+                for &ptr in &self.pointers.clone() {
+                    let mut m = WlMsgWriter::new(ptr, 2);
+                    m.u32(ts).fixed(sx).fixed(sy);
+                    self.send_wl(m.finish())?;
+                    self.send_wl(WlMsgWriter::new(ptr, 5).finish())?;
+                }
+            }
+            GuiHostMsg::PointerButton {
+                window_id,
+                button,
+                pressed,
+            } => {
+                let (wx, wy) = self.last_ptr_pos;
+                let hit = self.hit_test_pointer(window_id, wx, wy);
+                // If clicking outside an active grabbed popup, dismiss it via xdg_popup.popup_done.
+                if pressed
+                    && let Some(&tl_id) = self.window_to_toplevel.get(&window_id)
+                    && hit.is_none_or(|(_, _, _, pop)| pop.is_none())
+                {
+                    let to_dismiss: Vec<u32> = self
+                        .popup_order
+                        .iter()
+                        .rev()
+                        .copied()
+                        .filter(|pid| {
+                            self.popups.get(pid).is_some_and(|p| {
+                                p.grabbed
+                                    && self.find_toplevel_for_xdg_surface(p.xdg_surface_id)
+                                        == Some(tl_id)
+                            })
+                        })
+                        .collect();
+                    for pid in to_dismiss {
+                        self.send_wl(WlMsgWriter::new(pid, 1).finish())?;
+                    }
+                }
+                if let Some((surf_id, sx, sy, _)) = hit {
+                    self.set_pointer_focus(surf_id, sx, sy)?;
+                }
+                let serial = self.next_serial();
+                for &ptr in &self.pointers.clone() {
+                    let mut b = WlMsgWriter::new(ptr, 3);
+                    b.u32(serial).u32(ts).u32(button).u32(u32::from(pressed));
+                    self.send_wl(b.finish())?;
+                    self.send_wl(WlMsgWriter::new(ptr, 5).finish())?;
+                }
+            }
+            GuiHostMsg::PointerWheel {
+                window_id: _,
+                dx,
+                dy,
+            } => {
+                for &ptr in &self.pointers.clone() {
+                    if dy.abs() > f32::EPSILON {
+                        let mut ax = WlMsgWriter::new(ptr, 4);
+                        ax.u32(ts).u32(0).fixed(dy);
+                        self.send_wl(ax.finish())?;
+                    }
+                    if dx.abs() > f32::EPSILON {
+                        let mut ax = WlMsgWriter::new(ptr, 4);
+                        ax.u32(ts).u32(1).fixed(dx);
+                        self.send_wl(ax.finish())?;
+                    }
+                    self.send_wl(WlMsgWriter::new(ptr, 5).finish())?;
+                }
+            }
+            GuiHostMsg::KeyEvent {
+                window_id,
+                keycode,
+                pressed,
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+            } => {
+                if let Some(surf_id) = self
+                    .window_to_toplevel
+                    .get(&window_id)
+                    .and_then(|tl| self.toplevels.get(tl))
+                    .map(|t| t.surface_id)
+                    && self.focused_kb_surface != Some(surf_id)
+                {
+                    self.sync_clipboard_offer_if_needed()?;
+                    let s = self.next_serial();
+                    for &kb in &self.keyboards.clone() {
+                        let mut ent = WlMsgWriter::new(kb, 1);
+                        ent.u32(s).u32(surf_id).array(&[]);
+                        self.send_wl(ent.finish())?;
+                    }
+                    self.focused_kb_surface = Some(surf_id);
+                }
+                let s_mod = self.next_serial();
+                let s_key = self.next_serial();
+                for &kb in &self.keyboards.clone() {
+                    let mut md = WlMsgWriter::new(kb, 4);
+                    md.u32(s_mod)
+                        .u32(mods_depressed)
+                        .u32(mods_latched)
+                        .u32(mods_locked)
+                        .u32(0);
+                    self.send_wl(md.finish())?;
+                    let mut k = WlMsgWriter::new(kb, 3);
+                    k.u32(s_key).u32(ts).u32(keycode).u32(u32::from(pressed));
+                    self.send_wl(k.finish())?;
+                }
+            }
+            GuiHostMsg::Keymap { xkb_keymap } => {
+                if !self.keyboards.is_empty()
+                    && let Ok((keymap_fd, keymap_size)) = create_keymap_memfd(&xkb_keymap)
+                {
+                    for &kb in &self.keyboards.clone() {
+                        let mut km = WlMsgWriter::new(kb, 0);
+                        km.u32(WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1).u32(keymap_size);
+                        self.send_wl_with_fd(km.finish(), keymap_fd.as_raw_fd())?;
+                    }
+                }
+            }
+            GuiHostMsg::FrameAck { window_id, .. } => {
+                if let Some(&tl_id) = self.window_to_toplevel.get(&window_id)
+                    && let Some(tl) = self.toplevels.get_mut(&tl_id)
+                {
+                    tl.pending_acks = tl.pending_acks.saturating_sub(1);
+                    if tl.pending_acks == 0 {
+                        tl.awaiting_ack = None;
+                        let cbs = std::mem::take(&mut tl.pending_frame_cbs);
+                        self.fire_frame_callbacks(cbs)?;
+                    }
+                }
+            }
+            GuiHostMsg::ClipboardUpdate { text } => {
+                if let Some(src_id) = self.active_selection_source.take() {
+                    let cancel = WlMsgWriter::new(src_id, 2); // wl_data_source.cancelled
+                    self.send_wl(cancel.finish())?;
+                }
+                let (clip_gen, _) = self.bridge.current_clipboard();
+                self.last_offered_clipboard_gen = clip_gen;
+                self.announce_clipboard_selection(&text)?;
+            }
+            GuiHostMsg::HelloAck { .. } => {}
+        }
+        Ok(())
+    }
+}
+
+/// Convert raw clipboard bytes to valid UTF-8 strictly bounded to `max_bytes` on a UTF-8
+/// character boundary so lossy U+FFFD expansion can never exceed `MAX_GUI_CLIPBOARD_LEN`.
+fn clamp_utf8_clipboard(raw: &[u8], max_bytes: usize) -> String {
+    let mut text = String::from_utf8_lossy(raw).into_owned();
+    if text.len() > max_bytes {
+        let mut end = max_bytes;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    text
+}
+
+/// Choose the best UTF-8 text MIME type offered by a Wayland `wl_data_source`.
+fn choose_text_mime(mimes: &[String]) -> Option<&str> {
+    const PREFERRED: &[&str] = &[
+        "text/plain;charset=utf-8",
+        "UTF8_STRING",
+        "text/plain",
+        "STRING",
+    ];
+    for &want in PREFERRED {
+        if let Some(found) = mimes.iter().find(|m| m.eq_ignore_ascii_case(want)) {
+            return Some(found.as_str());
+        }
+    }
+    None
+}
+
+/// Write clipboard bytes to a client-supplied paste pipe without risking compositor deadlock.
+/// Small pastes (<= 64 KiB) complete inline with `O_NONBLOCK` and zero thread overhead;
+/// larger pastes continue on a short-lived bounded writer thread (`CLIPBOARD_IO_TIMEOUT`).
+fn write_bytes_to_fd_async(fd: OwnedFd, data: Vec<u8>) {
+    if data.is_empty() {
+        return;
+    }
+    unsafe {
+        let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+        if flags >= 0 {
+            let _ = libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+    let mut written = 0usize;
+    while written < data.len() {
+        let n = unsafe {
+            libc::write(
+                fd.as_raw_fd(),
+                data[written..].as_ptr().cast(),
+                data.len() - written,
+            )
+        };
+        if n > 0 {
+            written += n as usize;
+        } else if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() == ErrorKind::WouldBlock {
+                let Some(io_guard) = ClipboardIoGuard::try_acquire() else {
+                    return;
+                };
+                let _ = thread::Builder::new().name("rsl-clip-tx".into()).spawn(move || {
+                    let _guard = io_guard;
+                    let deadline = Instant::now() + CLIPBOARD_IO_TIMEOUT;
+                    let mut pos = written;
+                    while pos < data.len() {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        let mut pfd = libc::pollfd {
+                            fd: fd.as_raw_fd(),
+                            events: libc::POLLOUT,
+                            revents: 0,
+                        };
+                        let prc = unsafe { libc::poll(&mut pfd, 1, rem.as_millis().min(200) as i32) };
+                        if prc < 0 {
+                            if io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                                continue;
+                            }
+                            break;
+                        }
+                        if prc == 0 {
+                            continue;
+                        }
+                        if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                            break;
+                        }
+                        let w = unsafe {
+                            libc::write(
+                                fd.as_raw_fd(),
+                                data[pos..].as_ptr().cast(),
+                                data.len() - pos,
+                            )
+                        };
+                        if w > 0 {
+                            pos += w as usize;
+                        } else if w < 0 {
+                            let e = io::Error::last_os_error();
+                            if e.kind() == ErrorKind::Interrupted || e.kind() == ErrorKind::WouldBlock {
+                                continue;
+                            }
+                            break;
+                        } else {
+                            break;
+                        }
+                    }
+                });
+                return;
+            }
+            break;
+        } else {
+            break;
+        }
+    }
+}
+
+/// Read copied UTF-8 text from a client's `wl_data_source.send` pipe on a bounded background
+/// thread so slow or stalled clients can never block the Wayland event loop.
+fn spawn_clipboard_pipe_reader(
+    read_fd: OwnedFd,
+    bridge: Arc<SharedHostBridge>,
+    origin: Arc<ClientEventQueue>,
+    expected_epoch: u64,
+) {
+    let Some(io_guard) = ClipboardIoGuard::try_acquire() else {
+        return;
+    };
+    let _ = thread::Builder::new()
+        .name("rsl-clip-rx".into())
+        .spawn(move || {
+            let _guard = io_guard;
+            unsafe {
+                let flags = libc::fcntl(read_fd.as_raw_fd(), libc::F_GETFL);
+                if flags >= 0 {
+                    let _ =
+                        libc::fcntl(read_fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
+            }
+            let deadline = Instant::now() + CLIPBOARD_IO_TIMEOUT;
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            while buf.len() < MAX_GUI_CLIPBOARD_LEN {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let mut pfd = libc::pollfd {
+                    fd: read_fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let prc = unsafe { libc::poll(&mut pfd, 1, rem.as_millis().min(200) as i32) };
+                if prc < 0 {
+                    if io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                if prc == 0 {
+                    continue;
+                }
+                let max_read = chunk.len().min(MAX_GUI_CLIPBOARD_LEN - buf.len());
+                let n = unsafe { libc::read(read_fd.as_raw_fd(), chunk.as_mut_ptr().cast(), max_read) };
+                if n > 0 {
+                    buf.extend_from_slice(&chunk[..n as usize]);
+                } else if n == 0 {
+                    break;
+                } else {
+                    let e = io::Error::last_os_error();
+                    if e.kind() == ErrorKind::Interrupted || e.kind() == ErrorKind::WouldBlock {
+                        continue;
+                    }
+                    break;
+                }
+            }
+            if !buf.is_empty() {
+                bridge.set_clipboard_from_client(&origin, &buf, expected_epoch);
+            }
+        });
+}
+
+/// Blit a BGRA32 surface frame onto a destination canvas at `(ox, oy)` with optional
+/// premultiplied Porter-Duff `SRC_OVER` alpha blending (standard Wayland `ARGB8888`).
+fn blit_frame_into_canvas(
+    canvas: &mut [u8],
+    cw: u32,
+    ch: u32,
+    frame: &SurfaceFrame,
+    ox: i32,
+    oy: i32,
+    blend_alpha: bool,
+) {
+    let cw_i = cw as i32;
+    let ch_i = ch as i32;
+    let dst_x0 = ox.max(0);
+    let dst_y0 = oy.max(0);
+    let dst_x1 = ox.saturating_add(frame.width as i32).min(cw_i);
+    let dst_y1 = oy.saturating_add(frame.height as i32).min(ch_i);
+    if dst_x0 >= dst_x1 || dst_y0 >= dst_y1 {
+        return;
+    }
+    let src_x0 = (dst_x0 - ox) as usize;
+    let src_y0 = (dst_y0 - oy) as usize;
+    let copy_w = (dst_x1 - dst_x0) as usize;
+    let copy_h = (dst_y1 - dst_y0) as usize;
+    let src_stride = (frame.width as usize) * 4;
+    let dst_stride = (cw as usize) * 4;
+
+    for row in 0..copy_h {
+        let s_off = (src_y0 + row) * src_stride + src_x0 * 4;
+        let d_off = ((dst_y0 as usize) + row) * dst_stride + (dst_x0 as usize) * 4;
+        let s_slice = &frame.pixels[s_off..s_off + copy_w * 4];
+        let d_slice = &mut canvas[d_off..d_off + copy_w * 4];
+        if !blend_alpha {
+            d_slice.copy_from_slice(s_slice);
+        } else {
+            for (sp, dp) in s_slice
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(d_slice.as_chunks_mut::<4>().0.iter_mut())
+            {
+                let a = u16::from(sp[3]);
+                if a == 255 {
+                    *dp = *sp;
+                } else if a > 0 {
+                    // Wayland ARGB8888 is premultiplied: out = src + dst * (1 - a).
+                    let inv = 255 - a;
+                    dp[0] = sp[0].saturating_add(((u16::from(dp[0]) * inv) / 255) as u8);
+                    dp[1] = sp[1].saturating_add(((u16::from(dp[1]) * inv) / 255) as u8);
+                    dp[2] = sp[2].saturating_add(((u16::from(dp[2]) * inv) / 255) as u8);
+                    dp[3] = 0xFF;
+                }
+            }
+        }
+    }
+}
+
+/// Compute the clipped bounding box of Wayland damage rectangles within `(0, 0, buf_w, buf_h)`.
+/// If no damage rects were supplied, returns the full buffer rectangle.
+fn compute_clipped_damage(
+    buf_w: u32,
+    buf_h: u32,
+    rects: &[(i32, i32, i32, i32)],
+) -> (u32, u32, u32, u32) {
+    if buf_w == 0 || buf_h == 0 {
+        return (0, 0, 0, 0);
+    }
+    if rects.is_empty() {
+        return (0, 0, buf_w, buf_h);
+    }
+    let bw = i64::from(buf_w);
+    let bh = i64::from(buf_h);
+    let mut min_x = bw;
+    let mut min_y = bh;
+    let mut max_x = 0i64;
+    let mut max_y = 0i64;
+    for &(rx, ry, rw, rh) in rects {
+        if rw <= 0 || rh <= 0 {
+            continue;
+        }
+        let x0 = i64::from(rx).clamp(0, bw);
+        let y0 = i64::from(ry).clamp(0, bh);
+        let x1 = (i64::from(rx) + i64::from(rw)).clamp(0, bw);
+        let y1 = (i64::from(ry) + i64::from(rh)).clamp(0, bh);
+        if x1 > x0 && y1 > y0 {
+            min_x = min_x.min(x0);
+            min_y = min_y.min(y0);
+            max_x = max_x.max(x1);
+            max_y = max_y.max(y1);
+        }
+    }
+    if max_x <= min_x || max_y <= min_y {
+        return (0, 0, 0, 0);
+    }
+    (
+        min_x as u32,
+        min_y as u32,
+        (max_x - min_x) as u32,
+        (max_y - min_y) as u32,
+    )
+}
+
+/// Background Wayland compositor server listening on a Unix socket (e.g. `/run/user/0/wayland-0`).
+pub struct WaylandBridge {
+    socket_path: PathBuf,
+    stop: Arc<AtomicBool>,
+    bridge: Arc<SharedHostBridge>,
+    accept_thread: Option<JoinHandle<()>>,
+}
+
+impl WaylandBridge {
+    /// Start the Wayland compositor on `socket_path`, bridging GUI traffic to `host_endpoint`.
+    pub fn start(socket_path: PathBuf, host_endpoint: GuiHostEndpoint) -> io::Result<Self> {
+        Self::start_with_ivshmem(socket_path, host_endpoint, IvshmemRing::open_pci())
+    }
+
+    fn start_with_ivshmem(
+        socket_path: PathBuf,
+        host_endpoint: GuiHostEndpoint,
+        ivshmem: Option<IvshmemRing>,
+    ) -> io::Result<Self> {
+        if let Some(parent) = socket_path.parent() {
+            fs::create_dir_all(parent)?;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+        if socket_path.exists() {
+            let _ = fs::remove_file(&socket_path);
+        }
+        let listener = UnixListener::bind(&socket_path)?;
+        let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600));
+        listener.set_nonblocking(true)?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let bridge = SharedHostBridge::new_with_ivshmem(host_endpoint, Arc::clone(&stop), ivshmem);
+        let bridge_bg = Arc::clone(&bridge);
+        let stop_bg = Arc::clone(&stop);
+
+        let accept_thread = thread::Builder::new()
+            .name("rsl-wayland".into())
+            .spawn(move || {
+                while !stop_bg.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let _ = stream.set_nonblocking(true);
+                            let b = Arc::clone(&bridge_bg);
+                            let s = Arc::clone(&stop_bg);
+                            let _ = thread::Builder::new().name("rsl-wl-client".into()).spawn(
+                                move || {
+                                    if let Ok(client) = WaylandClient::new(stream, b) {
+                                        client.run(s);
+                                    }
+                                },
+                            );
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+            .map_err(io::Error::other)?;
+
+        Ok(Self {
+            socket_path,
+            stop,
+            bridge,
+            accept_thread: Some(accept_thread),
+        })
+    }
+
+    #[must_use]
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+}
+
+impl Drop for WaylandBridge {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.bridge.notify_stop();
+        if let Some(h) = self.accept_thread.take() {
+            let _ = h.join();
+        }
+        let _ = fs::remove_file(&self.socket_path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsl_proto::gui::{BTN_LEFT, read_gui_guest_msg, write_gui_host_msg};
+
+    fn wl_recv_one(fd: RawFd) -> (u32, u16, Vec<u8>, Vec<OwnedFd>) {
+        let mut hdr = [0u8; 8];
+        let mut fds = VecDeque::new();
+        let mut got = 0;
+        while got < 8 {
+            let n = recv_with_fds(fd, &mut hdr[got..], &mut fds).expect("recv wl hdr");
+            assert!(n > 0, "unexpected EOF");
+            got += n;
+        }
+        let obj_id = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let size_op = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        let opcode = (size_op & 0xFFFF) as u16;
+        let size = (size_op >> 16) as usize;
+        let mut payload = vec![0u8; size - 8];
+        let mut pgot = 0;
+        while pgot < payload.len() {
+            let n = recv_with_fds(fd, &mut payload[pgot..], &mut fds).expect("recv wl body");
+            assert!(n > 0);
+            pgot += n;
+        }
+        (obj_id, opcode, payload, fds.into_iter().collect())
+    }
+
+    #[test]
+    fn test_compute_clipped_damage_clips_and_unions() {
+        assert_eq!(compute_clipped_damage(100, 50, &[]), (0, 0, 100, 50));
+        assert_eq!(
+            compute_clipped_damage(100, 50, &[(-10, 5, 30, 10), (40, 20, 90, 40)]),
+            (0, 5, 100, 45)
+        );
+        assert_eq!(
+            compute_clipped_damage(100, 50, &[(200, 200, 10, 10)]),
+            (0, 0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn test_wayland_bridge_end_to_end_window_frame_and_input_events() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rsl-wl-test-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let host_sock = tmp_dir.join("host-gui.sock");
+        let wl_sock = tmp_dir.join("wayland-0");
+
+        let host_listener = UnixListener::bind(&host_sock).unwrap();
+        let bridge =
+            WaylandBridge::start(wl_sock.clone(), GuiHostEndpoint::Unix(host_sock.clone()))
+                .expect("start WaylandBridge");
+
+        // Mock Haiku rsl-gui host thread
+        let host_thread = thread::spawn(move || {
+            let (mut conn, _) = host_listener.accept().unwrap();
+            let hello = read_gui_guest_msg(&mut conn).unwrap();
+            assert_eq!(
+                hello,
+                GuiGuestMsg::Hello {
+                    version: GUI_PROTOCOL_VERSION
+                }
+            );
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::HelloAck {
+                    version: GUI_PROTOCOL_VERSION,
+                    ok: true,
+                    screen_width: 1440,
+                    screen_height: 900,
+                },
+            )
+            .unwrap();
+
+            let create = read_gui_guest_msg(&mut conn).unwrap();
+            let wid = match create {
+                GuiGuestMsg::WindowCreate {
+                    window_id,
+                    width,
+                    height,
+                    title,
+                    app_id,
+                } => {
+                    assert_eq!(width, 4);
+                    assert_eq!(height, 4);
+                    assert_eq!(title, "Hello Haiku");
+                    assert_eq!(app_id, "demo.app");
+                    window_id
+                }
+                other => panic!("expected WindowCreate, got {other:?}"),
+            };
+
+            // First commit populates the entire freshly created host bitmap (4x4).
+            let frame1 = read_gui_guest_msg(&mut conn).unwrap();
+            match frame1 {
+                GuiGuestMsg::WindowFrame {
+                    window_id,
+                    buf_width,
+                    buf_height,
+                    damage_x,
+                    damage_y,
+                    damage_w,
+                    damage_h,
+                    stride,
+                    pixels,
+                } => {
+                    assert_eq!(window_id, wid);
+                    assert_eq!((buf_width, buf_height), (4, 4));
+                    assert_eq!((damage_x, damage_y, damage_w, damage_h), (0, 0, 4, 4));
+                    assert_eq!(stride, 16);
+                    // XRGB8888 input had alpha=0x00; bridge must force alpha=0xFF.
+                    assert_eq!(pixels, [0xAA, 0xBB, 0xCC, 0xFF].repeat(16));
+                }
+                other => panic!("expected initial full WindowFrame, got {other:?}"),
+            }
+
+            // Second commit with damage_buffer(1, 1, 2, 2) must ship ONLY the 2x2 patch.
+            let frame2 = read_gui_guest_msg(&mut conn).unwrap();
+            match frame2 {
+                GuiGuestMsg::WindowFrame {
+                    window_id,
+                    buf_width,
+                    buf_height,
+                    damage_x,
+                    damage_y,
+                    damage_w,
+                    damage_h,
+                    stride,
+                    pixels,
+                } => {
+                    assert_eq!(window_id, wid);
+                    assert_eq!((buf_width, buf_height), (4, 4));
+                    assert_eq!((damage_x, damage_y, damage_w, damage_h), (1, 1, 2, 2));
+                    assert_eq!(stride, 8);
+                    assert_eq!(pixels, [0xAA, 0xBB, 0xCC, 0xFF].repeat(4));
+                }
+                other => panic!("expected partial WindowFrame, got {other:?}"),
+            }
+
+            // Send host resize, click, key press, and close back to the Linux Wayland client.
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::WindowConfigure {
+                    window_id: wid,
+                    width: 640,
+                    height: 480,
+                    active: true,
+                },
+            )
+            .unwrap();
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::PointerButton {
+                    window_id: wid,
+                    button: BTN_LEFT,
+                    pressed: true,
+                },
+            )
+            .unwrap();
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::KeyEvent {
+                    window_id: wid,
+                    keycode: 30,
+                    pressed: true,
+                    mods_depressed: 1,
+                    mods_latched: 0,
+                    mods_locked: 0,
+                },
+            )
+            .unwrap();
+            write_gui_host_msg(&mut conn, &GuiHostMsg::WindowClose { window_id: wid }).unwrap();
+
+            let destroy = read_gui_guest_msg(&mut conn).unwrap();
+            assert_eq!(destroy, GuiGuestMsg::WindowDestroy { window_id: wid });
+        });
+
+        // Synthetic Linux Wayland client connecting to wayland-0
+        let client = UnixStream::connect(&wl_sock).unwrap();
+        let cfd = client.as_raw_fd();
+
+        // 1. wl_display.get_registry(2) + sync(3)
+        let mut w = WlMsgWriter::new(1, 1);
+        w.u32(2);
+        send_with_opt_fd(cfd, &w.finish(), None).unwrap();
+        let mut w = WlMsgWriter::new(1, 0);
+        w.u32(3);
+        send_with_opt_fd(cfd, &w.finish(), None).unwrap();
+
+        // Drain registry globals until wl_callback(3).done
+        let mut saw_compositor = false;
+        let mut saw_xdg = false;
+        let mut saw_deco = false;
+        loop {
+            let (oid, op, payload, _) = wl_recv_one(cfd);
+            if oid == 2 && op == 0 {
+                let mut r = WlArgReader::new(&payload);
+                let _name = r.u32().unwrap();
+                let iface = r.string().unwrap();
+                if iface == "wl_compositor" {
+                    saw_compositor = true;
+                } else if iface == "xdg_wm_base" {
+                    saw_xdg = true;
+                } else if iface == "zxdg_decoration_manager_v1" {
+                    saw_deco = true;
+                }
+            }
+            if oid == 3 && op == 0 {
+                break;
+            }
+        }
+        assert!(saw_compositor && saw_xdg && saw_deco);
+
+        // 2. Bind compositor(10), shm(11), xdg_wm_base(12), seat(13), deco_mgr(14)
+        for (name, iface, ver, id) in [
+            (GLOBAL_COMPOSITOR, "wl_compositor", 4u32, 10u32),
+            (GLOBAL_SHM, "wl_shm", 1, 11),
+            (GLOBAL_XDG_WM_BASE, "xdg_wm_base", 2, 12),
+            (GLOBAL_SEAT, "wl_seat", 5, 13),
+            (
+                GLOBAL_XDG_DECORATION_MGR,
+                "zxdg_decoration_manager_v1",
+                1,
+                14,
+            ),
+        ] {
+            let mut b = WlMsgWriter::new(2, 0);
+            b.u32(name).string(iface).u32(ver).u32(id);
+            send_with_opt_fd(cfd, &b.finish(), None).unwrap();
+        }
+
+        // Get pointer(15) + keyboard(16)
+        let mut gp = WlMsgWriter::new(13, 0);
+        gp.u32(15);
+        send_with_opt_fd(cfd, &gp.finish(), None).unwrap();
+        let mut gk = WlMsgWriter::new(13, 1);
+        gk.u32(16);
+        send_with_opt_fd(cfd, &gk.finish(), None).unwrap();
+
+        // Create surface(20) -> xdg_surface(21) -> xdg_toplevel(22) + decoration(23)
+        let mut cs = WlMsgWriter::new(10, 0);
+        cs.u32(20);
+        send_with_opt_fd(cfd, &cs.finish(), None).unwrap();
+        let mut xs = WlMsgWriter::new(12, 2);
+        xs.u32(21).u32(20);
+        send_with_opt_fd(cfd, &xs.finish(), None).unwrap();
+        let mut tl = WlMsgWriter::new(21, 1);
+        tl.u32(22);
+        send_with_opt_fd(cfd, &tl.finish(), None).unwrap();
+        let mut dc = WlMsgWriter::new(14, 1);
+        dc.u32(23).u32(22);
+        send_with_opt_fd(cfd, &dc.finish(), None).unwrap();
+
+        // Set title + app_id + initial commit
+        let mut st = WlMsgWriter::new(22, 2);
+        st.string("Hello Haiku");
+        send_with_opt_fd(cfd, &st.finish(), None).unwrap();
+        let mut sa = WlMsgWriter::new(22, 3);
+        sa.string("demo.app");
+        send_with_opt_fd(cfd, &sa.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(20, 6).finish(), None).unwrap();
+
+        // Expect keymap fd + server-side decoration + initial xdg_surface.configure
+        let mut saw_keymap_fd = false;
+        let mut saw_ssd = false;
+        loop {
+            let (oid, op, payload, fds) = wl_recv_one(cfd);
+            if oid == 16 && op == 0 && !fds.is_empty() {
+                saw_keymap_fd = true;
+            }
+            if oid == 23 && op == 0 {
+                let mut r = WlArgReader::new(&payload);
+                assert_eq!(r.u32().unwrap(), ZXDG_DECORATION_MODE_SERVER_SIDE);
+                saw_ssd = true;
+            }
+            if oid == 21 && op == 0 {
+                break;
+            }
+        }
+        assert!(saw_keymap_fd && saw_ssd);
+
+        // 3. Create 4x4 XRGB8888 memfd buffer filled with [0xAA, 0xBB, 0xCC, 0x00]
+        let memfd_raw = unsafe {
+            libc::syscall(
+                libc::SYS_memfd_create,
+                c"wl-test-buf".as_ptr(),
+                libc::MFD_CLOEXEC,
+            ) as RawFd
+        };
+        assert!(memfd_raw >= 0);
+        let memfd = unsafe { OwnedFd::from_raw_fd(memfd_raw) };
+        let img = [0xAAu8, 0xBB, 0xCC, 0x00].repeat(16);
+        let written = unsafe { libc::write(memfd.as_raw_fd(), img.as_ptr().cast(), img.len()) };
+        assert_eq!(written as usize, img.len());
+
+        let mut cp = WlMsgWriter::new(11, 0);
+        cp.u32(30).i32(img.len() as i32);
+        send_with_opt_fd(cfd, &cp.finish(), Some(memfd.as_raw_fd())).unwrap();
+        let mut cb = WlMsgWriter::new(30, 0);
+        cb.u32(31)
+            .i32(0)
+            .i32(4)
+            .i32(4)
+            .i32(16)
+            .u32(WL_SHM_FORMAT_XRGB8888);
+        send_with_opt_fd(cfd, &cb.finish(), None).unwrap();
+
+        // First commit: attach(31, 0, 0) + frame(32) + commit (full initial frame).
+        let mut att = WlMsgWriter::new(20, 1);
+        att.u32(31).i32(0).i32(0);
+        send_with_opt_fd(cfd, &att.finish(), None).unwrap();
+        let mut frm = WlMsgWriter::new(20, 3);
+        frm.u32(32);
+        send_with_opt_fd(cfd, &frm.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(20, 6).finish(), None).unwrap();
+
+        // Second commit: attach(31, 0, 0) + damage_buffer(1, 1, 2, 2) + commit (partial 2x2 patch).
+        let mut att2 = WlMsgWriter::new(20, 1);
+        att2.u32(31).i32(0).i32(0);
+        send_with_opt_fd(cfd, &att2.finish(), None).unwrap();
+        let mut dmg = WlMsgWriter::new(20, 9);
+        dmg.i32(1).i32(1).i32(2).i32(2);
+        send_with_opt_fd(cfd, &dmg.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(20, 6).finish(), None).unwrap();
+
+        // 4. Verify client receives buffer.release, frame.done, configure(640x480), pointer click, key 30, close
+        let mut saw_release = false;
+        let mut saw_frame_done = false;
+        let mut saw_resize = false;
+        let mut saw_click = false;
+        let mut saw_key = false;
+        let mut saw_close = false;
+        while !saw_close {
+            let (oid, op, payload, _) = wl_recv_one(cfd);
+            match (oid, op) {
+                (31, 0) => saw_release = true,
+                (32, 0) => saw_frame_done = true,
+                (22, 0) => {
+                    let mut r = WlArgReader::new(&payload);
+                    if r.i32().unwrap() == 640 && r.i32().unwrap() == 480 {
+                        saw_resize = true;
+                    }
+                }
+                (15, 3) => {
+                    let mut r = WlArgReader::new(&payload);
+                    let _serial = r.u32().unwrap();
+                    let _time = r.u32().unwrap();
+                    if r.u32().unwrap() == BTN_LEFT && r.u32().unwrap() == 1 {
+                        saw_click = true;
+                    }
+                }
+                (16, 3) => {
+                    let mut r = WlArgReader::new(&payload);
+                    let _serial = r.u32().unwrap();
+                    let _time = r.u32().unwrap();
+                    if r.u32().unwrap() == 30 && r.u32().unwrap() == 1 {
+                        saw_key = true;
+                    }
+                }
+                (22, 1) => saw_close = true,
+                _ => {}
+            }
+        }
+        assert!(saw_release && saw_frame_done && saw_resize && saw_click && saw_key && saw_close);
+
+        drop(client);
+        host_thread.join().unwrap();
+        drop(bridge);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_wayland_subsurface_compositing_and_buffer_release() {
+        // Simulates Chromium's Ozone Wayland architecture:
+        // root xdg_toplevel surface gets a 1x1 dummy buffer while its child wl_subsurface
+        // at (0, 0) carries the real 8x8 window content.
+        let tmp_dir =
+            std::env::temp_dir().join(format!("rsl-wayland-sub-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let host_sock = tmp_dir.join("host.sock");
+        let wl_sock = tmp_dir.join("wayland-0");
+
+        let host_listener = UnixListener::bind(&host_sock).unwrap();
+        let host_thread = thread::spawn(move || {
+            let (mut s, _) = host_listener.accept().unwrap();
+            let _ = read_gui_guest_msg(&mut s).unwrap();
+            write_gui_host_msg(
+                &mut s,
+                &GuiHostMsg::HelloAck {
+                    version: GUI_PROTOCOL_VERSION,
+                    ok: true,
+                    screen_width: 1440,
+                    screen_height: 900,
+                },
+            )
+            .unwrap();
+            let create = read_gui_guest_msg(&mut s).unwrap();
+            match create {
+                GuiGuestMsg::WindowCreate { width, height, .. } => {
+                    assert_eq!((width, height), (8, 8));
+                }
+                other => panic!("expected WindowCreate(8,8), got {other:?}"),
+            }
+            let frame = read_gui_guest_msg(&mut s).unwrap();
+            match frame {
+                GuiGuestMsg::WindowFrame {
+                    buf_width,
+                    buf_height,
+                    pixels,
+                    ..
+                } => {
+                    assert_eq!((buf_width, buf_height), (8, 8));
+                    assert_eq!(&pixels[0..4], &[0x11, 0x22, 0x33, 0xFF]);
+                }
+                other => panic!("expected WindowFrame, got {other:?}"),
+            }
+        });
+
+        let bridge =
+            WaylandBridge::start(wl_sock.clone(), GuiHostEndpoint::Unix(host_sock)).unwrap();
+        let client = UnixStream::connect(&wl_sock).unwrap();
+        let cfd = client.as_raw_fd();
+
+        // Bind compositor(10), shm(11), xdg_wm_base(12), subcompositor(13), output(14)
+        let mut reg = WlMsgWriter::new(1, 1);
+        reg.u32(2);
+        send_with_opt_fd(cfd, &reg.finish(), None).unwrap();
+        for _ in 0..8 {
+            let _ = wl_recv_one(cfd);
+        }
+        for (g, iface, ver, id) in [
+            (GLOBAL_COMPOSITOR, "wl_compositor", 4, 10),
+            (GLOBAL_SHM, "wl_shm", 1, 11),
+            (GLOBAL_XDG_WM_BASE, "xdg_wm_base", 2, 12),
+            (GLOBAL_SUBCOMPOSITOR, "wl_subcompositor", 1, 13),
+            (GLOBAL_OUTPUT, "wl_output", 2, 14),
+        ] {
+            let mut b = WlMsgWriter::new(2, 0);
+            b.u32(g).string(iface).u32(ver).u32(id);
+            send_with_opt_fd(cfd, &b.finish(), None).unwrap();
+        }
+        // Drain shm formats (2) + output events (4)
+        for _ in 0..6 {
+            let _ = wl_recv_one(cfd);
+        }
+
+        // Create root surface(20) -> xdg_surface(21) -> xdg_toplevel(22), initial commit
+        let mut cs = WlMsgWriter::new(10, 0);
+        cs.u32(20);
+        send_with_opt_fd(cfd, &cs.finish(), None).unwrap();
+        let mut gx = WlMsgWriter::new(12, 2);
+        gx.u32(21).u32(20);
+        send_with_opt_fd(cfd, &gx.finish(), None).unwrap();
+        let mut gt = WlMsgWriter::new(21, 1);
+        gt.u32(22);
+        send_with_opt_fd(cfd, &gt.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(20, 6).finish(), None).unwrap();
+
+        // Wait for wl_surface.enter(14) + xdg_toplevel.configure + xdg_surface.configure
+        let mut saw_enter = false;
+        loop {
+            let (oid, op, _, _) = wl_recv_one(cfd);
+            if oid == 20 && op == 0 {
+                saw_enter = true;
+            }
+            if oid == 21 && op == 0 {
+                break;
+            }
+        }
+        assert!(saw_enter, "root surface must receive wl_surface.enter");
+
+        // Create child surface(23) + subsurface(24, surf=23, parent=20)
+        let mut cs2 = WlMsgWriter::new(10, 0);
+        cs2.u32(23);
+        send_with_opt_fd(cfd, &cs2.finish(), None).unwrap();
+        let mut gsub = WlMsgWriter::new(13, 1);
+        gsub.u32(24).u32(23).u32(20);
+        send_with_opt_fd(cfd, &gsub.finish(), None).unwrap();
+
+        // Create SHM pool(30) with 1x1 dummy (buf 31) and 8x8 content (buf 32)
+        let memfd_raw = unsafe {
+            libc::syscall(
+                libc::SYS_memfd_create,
+                c"wl-sub-test".as_ptr(),
+                libc::MFD_CLOEXEC,
+            ) as RawFd
+        };
+        let memfd = unsafe { OwnedFd::from_raw_fd(memfd_raw) };
+        let mut pool_bytes = vec![0u8; 4 + 8 * 8 * 4];
+        for px in pool_bytes[4..].as_chunks_mut::<4>().0 {
+            *px = [0x11, 0x22, 0x33, 0xFF];
+        }
+        let _ = unsafe {
+            libc::write(
+                memfd.as_raw_fd(),
+                pool_bytes.as_ptr().cast(),
+                pool_bytes.len(),
+            )
+        };
+
+        let mut cp = WlMsgWriter::new(11, 0);
+        cp.u32(30).i32(pool_bytes.len() as i32);
+        send_with_opt_fd(cfd, &cp.finish(), Some(memfd.as_raw_fd())).unwrap();
+        let mut b1 = WlMsgWriter::new(30, 0);
+        b1.u32(31)
+            .i32(0)
+            .i32(1)
+            .i32(1)
+            .i32(4)
+            .u32(WL_SHM_FORMAT_ARGB8888);
+        send_with_opt_fd(cfd, &b1.finish(), None).unwrap();
+        let mut b2 = WlMsgWriter::new(30, 0);
+        b2.u32(32)
+            .i32(4)
+            .i32(8)
+            .i32(8)
+            .i32(32)
+            .u32(WL_SHM_FORMAT_XRGB8888);
+        send_with_opt_fd(cfd, &b2.finish(), None).unwrap();
+
+        // Destroy wl_shm_pool#30 BEFORE committing wl_buffers (Chromium's exact Wayland idiom!):
+        // outstanding wl_buffers must keep the mmap alive until wl_buffer.destroy.
+        send_with_opt_fd(cfd, &WlMsgWriter::new(30, 1).finish(), None).unwrap();
+        let (del_oid, del_op, _, _) = wl_recv_one(cfd);
+        assert_eq!(
+            (del_oid, del_op),
+            (1, 1),
+            "expected delete_id for destroyed pool"
+        );
+
+        // Attach 1x1 dummy to root(20) and commit (must release buf 31 without creating 1x1 window)
+        let mut a1 = WlMsgWriter::new(20, 1);
+        a1.u32(31).i32(0).i32(0);
+        send_with_opt_fd(cfd, &a1.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(20, 6).finish(), None).unwrap();
+        let (oid, op, _, _) = wl_recv_one(cfd);
+        assert_eq!((oid, op), (31, 0), "root 1x1 dummy buffer must be released");
+
+        // Attach 8x8 content to child subsurface(23) and commit -> triggers WindowCreate(8,8) + Frame + release(32)!
+        let mut a2 = WlMsgWriter::new(23, 1);
+        a2.u32(32).i32(0).i32(0);
+        send_with_opt_fd(cfd, &a2.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(23, 6).finish(), None).unwrap();
+        let (oid, op, _, _) = wl_recv_one(cfd);
+        assert_eq!((oid, op), (32, 0), "subsurface buffer must be released");
+
+        drop(client);
+        host_thread.join().unwrap();
+        drop(bridge);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_wayland_window_geometry_cropping_and_popup_gating() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("rsl-wayland-geom-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let host_sock = tmp_dir.join("host.sock");
+        let wl_sock = tmp_dir.join("wayland-0");
+
+        let host_listener = UnixListener::bind(&host_sock).unwrap();
+        let host_thread = thread::spawn(move || {
+            let (mut s, _) = host_listener.accept().unwrap();
+            let _ = read_gui_guest_msg(&mut s).unwrap();
+            write_gui_host_msg(
+                &mut s,
+                &GuiHostMsg::HelloAck {
+                    version: GUI_PROTOCOL_VERSION,
+                    ok: true,
+                    screen_width: 1440,
+                    screen_height: 900,
+                },
+            )
+            .unwrap();
+            let create = read_gui_guest_msg(&mut s).unwrap();
+            match create {
+                GuiGuestMsg::WindowCreate {
+                    window_id,
+                    width,
+                    height,
+                    ..
+                } => {
+                    assert_eq!((width, height), (10, 8));
+                    let frame = read_gui_guest_msg(&mut s).unwrap();
+                    match frame {
+                        GuiGuestMsg::WindowFrame {
+                            buf_width,
+                            buf_height,
+                            pixels,
+                            ..
+                        } => {
+                            assert_eq!((buf_width, buf_height), (10, 8));
+                            assert_eq!(&pixels[0..4], &[0x44, 0x55, 0x66, 0xFF]);
+                        }
+                        other => panic!("expected WindowFrame, got {other:?}"),
+                    }
+                    write_gui_host_msg(
+                        &mut s,
+                        &GuiHostMsg::PointerMotion {
+                            window_id,
+                            x: 5.0,
+                            y: 7.0,
+                        },
+                    )
+                    .unwrap();
+                    // Second commit carries a small 3x2 damage rect at raw (6, 4) -> cropped (4, 3)!
+                    let partial = read_gui_guest_msg(&mut s).unwrap();
+                    match partial {
+                        GuiGuestMsg::WindowFrame {
+                            buf_width,
+                            buf_height,
+                            damage_x,
+                            damage_y,
+                            damage_w,
+                            damage_h,
+                            pixels,
+                            ..
+                        } => {
+                            assert_eq!((buf_width, buf_height), (10, 8));
+                            assert_eq!((damage_x, damage_y, damage_w, damage_h), (4, 3, 3, 2));
+                            assert_eq!(pixels.len(), 3 * 2 * 4);
+                        }
+                        other => panic!("expected partial WindowFrame, got {other:?}"),
+                    }
+                }
+                other => panic!("expected WindowCreate(10,8), got {other:?}"),
+            }
+            let _ = read_gui_guest_msg(&mut s);
+        });
+
+        let bridge =
+            WaylandBridge::start(wl_sock.clone(), GuiHostEndpoint::Unix(host_sock)).unwrap();
+        let client = UnixStream::connect(&wl_sock).unwrap();
+        let cfd = client.as_raw_fd();
+
+        let mut reg = WlMsgWriter::new(1, 1);
+        reg.u32(2);
+        send_with_opt_fd(cfd, &reg.finish(), None).unwrap();
+        for _ in 0..8 {
+            let _ = wl_recv_one(cfd);
+        }
+        for (g, iface, ver, id) in [
+            (GLOBAL_COMPOSITOR, "wl_compositor", 4, 10),
+            (GLOBAL_SHM, "wl_shm", 1, 11),
+            (GLOBAL_XDG_WM_BASE, "xdg_wm_base", 2, 12),
+            (GLOBAL_SEAT, "wl_seat", 5, 13),
+        ] {
+            let mut b = WlMsgWriter::new(2, 0);
+            b.u32(g).string(iface).u32(ver).u32(id);
+            send_with_opt_fd(cfd, &b.finish(), None).unwrap();
+        }
+        for _ in 0..4 {
+            let _ = wl_recv_one(cfd);
+        }
+        let mut gp = WlMsgWriter::new(13, 0);
+        gp.u32(14);
+        send_with_opt_fd(cfd, &gp.finish(), None).unwrap();
+
+        let mut cs = WlMsgWriter::new(10, 0);
+        cs.u32(20);
+        send_with_opt_fd(cfd, &cs.finish(), None).unwrap();
+        let mut gx = WlMsgWriter::new(12, 2);
+        gx.u32(21).u32(20);
+        send_with_opt_fd(cfd, &gx.finish(), None).unwrap();
+        let mut gt = WlMsgWriter::new(21, 1);
+        gt.u32(22);
+        send_with_opt_fd(cfd, &gt.finish(), None).unwrap();
+        let mut wg = WlMsgWriter::new(21, 3);
+        wg.i32(2).i32(1).i32(10).i32(8);
+        send_with_opt_fd(cfd, &wg.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(20, 6).finish(), None).unwrap();
+        let _ = wl_recv_one(cfd);
+        let _ = wl_recv_one(cfd);
+
+        let mut cs_p = WlMsgWriter::new(10, 0);
+        cs_p.u32(23);
+        send_with_opt_fd(cfd, &cs_p.finish(), None).unwrap();
+        let mut gx_p = WlMsgWriter::new(12, 2);
+        gx_p.u32(24).u32(23);
+        send_with_opt_fd(cfd, &gx_p.finish(), None).unwrap();
+        let mut pos = WlMsgWriter::new(12, 1);
+        pos.u32(25);
+        send_with_opt_fd(cfd, &pos.finish(), None).unwrap();
+        let mut pop = WlMsgWriter::new(24, 2);
+        pop.u32(26).u32(21).u32(25);
+        send_with_opt_fd(cfd, &pop.finish(), None).unwrap();
+        let _ = wl_recv_one(cfd);
+        let _ = wl_recv_one(cfd);
+
+        let memfd_raw = unsafe {
+            libc::syscall(
+                libc::SYS_memfd_create,
+                c"wl-geom-test".as_ptr(),
+                libc::MFD_CLOEXEC,
+            ) as RawFd
+        };
+        let memfd = unsafe { OwnedFd::from_raw_fd(memfd_raw) };
+        let pop_bytes = 4 * 4 * 4;
+        let root_w = 14usize;
+        let root_h = 11usize;
+        let mut pool_bytes = vec![0u8; pop_bytes + root_w * root_h * 4];
+        for y in 1..9 {
+            for x in 2..12 {
+                let off = pop_bytes + (y * root_w + x) * 4;
+                pool_bytes[off..off + 4].copy_from_slice(&[0x44, 0x55, 0x66, 0xFF]);
+            }
+        }
+        let _ = unsafe {
+            libc::write(
+                memfd.as_raw_fd(),
+                pool_bytes.as_ptr().cast(),
+                pool_bytes.len(),
+            )
+        };
+        let mut cp = WlMsgWriter::new(11, 0);
+        cp.u32(30).i32(pool_bytes.len() as i32);
+        send_with_opt_fd(cfd, &cp.finish(), Some(memfd.as_raw_fd())).unwrap();
+        let mut bp = WlMsgWriter::new(30, 0);
+        bp.u32(31)
+            .i32(0)
+            .i32(4)
+            .i32(4)
+            .i32(16)
+            .u32(WL_SHM_FORMAT_ARGB8888);
+        send_with_opt_fd(cfd, &bp.finish(), None).unwrap();
+        let mut br = WlMsgWriter::new(30, 0);
+        br.u32(32)
+            .i32(pop_bytes as i32)
+            .i32(root_w as i32)
+            .i32(root_h as i32)
+            .i32((root_w * 4) as i32)
+            .u32(WL_SHM_FORMAT_ARGB8888);
+        send_with_opt_fd(cfd, &br.finish(), None).unwrap();
+
+        let mut ap = WlMsgWriter::new(23, 1);
+        ap.u32(31).i32(0).i32(0);
+        send_with_opt_fd(cfd, &ap.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(23, 6).finish(), None).unwrap();
+        assert_eq!(wl_recv_one(cfd).0, 31);
+
+        send_with_opt_fd(cfd, &WlMsgWriter::new(26, 0).finish(), None).unwrap();
+        let _ = wl_recv_one(cfd);
+        let mut ar = WlMsgWriter::new(20, 1);
+        ar.u32(32).i32(0).i32(0);
+        send_with_opt_fd(cfd, &ar.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(20, 6).finish(), None).unwrap();
+
+        let mut saw_shifted_motion = false;
+        for _ in 0..8 {
+            let (oid, op, payload, _) = wl_recv_one(cfd);
+            if oid == 14 && op == 2 {
+                let mut r = WlArgReader::new(&payload);
+                let _ts = r.u32().unwrap();
+                let fx = r.i32().unwrap();
+                let fy = r.i32().unwrap();
+                assert_eq!((fx, fy), (7 * 256, 8 * 256));
+                saw_shifted_motion = true;
+                break;
+            }
+        }
+        assert!(saw_shifted_motion);
+
+        // Second commit with small damage_buffer(6, 4, 3, 2) -> must ship ONLY a 3x2 patch at (4, 3)!
+        let mut ar2 = WlMsgWriter::new(20, 1);
+        ar2.u32(32).i32(0).i32(0);
+        send_with_opt_fd(cfd, &ar2.finish(), None).unwrap();
+        let mut dmg2 = WlMsgWriter::new(20, 9);
+        dmg2.i32(6).i32(4).i32(3).i32(2);
+        send_with_opt_fd(cfd, &dmg2.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(20, 6).finish(), None).unwrap();
+        let mut saw_release2 = false;
+        for _ in 0..8 {
+            let (oid, op, _, _) = wl_recv_one(cfd);
+            if oid == 32 && op == 0 {
+                saw_release2 = true;
+                break;
+            }
+        }
+        assert!(saw_release2);
+
+        drop(client);
+        host_thread.join().unwrap();
+        drop(bridge);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_wayland_popup_shrink_and_destroy_partial_damage() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rsl-wl-popshrink-test-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let host_sock = tmp_dir.join("host-gui.sock");
+        let wl_sock = tmp_dir.join("wayland-0");
+
+        let (f2_seen_tx, f2_seen_rx) = std::sync::mpsc::channel::<()>();
+        let host_listener = UnixListener::bind(&host_sock).unwrap();
+        let bridge =
+            WaylandBridge::start(wl_sock.clone(), GuiHostEndpoint::Unix(host_sock.clone()))
+                .expect("start WaylandBridge");
+
+        let host_thread = thread::spawn(move || {
+            let (mut conn, _) = host_listener.accept().unwrap();
+            let _ = read_gui_guest_msg(&mut conn).unwrap();
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::HelloAck {
+                    version: GUI_PROTOCOL_VERSION,
+                    ok: true,
+                    screen_width: 1920,
+                    screen_height: 1080,
+                },
+            )
+            .unwrap();
+
+            // 1. WindowCreate 20x16 + initial full root frame (blue: B=0xFF, G=0, R=0, A=0xFF).
+            let _ = read_gui_guest_msg(&mut conn).unwrap();
+            let f1 = read_gui_guest_msg(&mut conn).unwrap();
+            match f1 {
+                GuiGuestMsg::WindowFrame {
+                    damage_x,
+                    damage_y,
+                    damage_w,
+                    damage_h,
+                    ..
+                } => assert_eq!((damage_x, damage_y, damage_w, damage_h), (0, 0, 20, 16)),
+                other => panic!("expected initial root WindowFrame, got {other:?}"),
+            }
+
+            // 2. Popup opens at (4, 3) with size 6x6 (green) -> ONLY (4, 3, 6, 6) shipped!
+            let f2 = read_gui_guest_msg(&mut conn).unwrap();
+            match f2 {
+                GuiGuestMsg::WindowFrame {
+                    damage_x,
+                    damage_y,
+                    damage_w,
+                    damage_h,
+                    pixels,
+                    ..
+                } => {
+                    assert_eq!((damage_x, damage_y, damage_w, damage_h), (4, 3, 6, 6));
+                    assert_eq!(&pixels[0..4], &[0x00, 0xFF, 0x00, 0xFF]);
+                }
+                other => panic!("expected popup open partial WindowFrame, got {other:?}"),
+            }
+            let _ = f2_seen_tx.send(());
+
+            // 3. Popup shrinks to 6x2 (red) -> dirty rect MUST cover old 6x6 at (4, 3) so rows 2..6
+            //    revert to blue root pixels while rows 0..2 are red!
+            let f3 = read_gui_guest_msg(&mut conn).unwrap();
+            match f3 {
+                GuiGuestMsg::WindowFrame {
+                    damage_x,
+                    damage_y,
+                    damage_w,
+                    damage_h,
+                    pixels,
+                    ..
+                } => {
+                    assert_eq!((damage_x, damage_y, damage_w, damage_h), (4, 3, 6, 6));
+                    // Row 0 of patch (popup red)
+                    assert_eq!(&pixels[0..4], &[0x00, 0x00, 0xFF, 0xFF]);
+                    // Row 3 of patch (exposed root blue)
+                    let row3 = 3 * 6 * 4;
+                    assert_eq!(&pixels[row3..row3 + 4], &[0xFF, 0x00, 0x00, 0xFF]);
+                }
+                other => panic!("expected popup shrink partial WindowFrame, got {other:?}"),
+            }
+
+            // 4. Popup destroyed -> dirty rect MUST cover ONLY (4, 3, 6, 2) restored to blue!
+            let f4 = read_gui_guest_msg(&mut conn).unwrap();
+            match f4 {
+                GuiGuestMsg::WindowFrame {
+                    damage_x,
+                    damage_y,
+                    damage_w,
+                    damage_h,
+                    pixels,
+                    ..
+                } => {
+                    assert_eq!((damage_x, damage_y, damage_w, damage_h), (4, 3, 6, 2));
+                    assert_eq!(pixels, [0xFF, 0x00, 0x00, 0xFF].repeat(12));
+                }
+                other => panic!("expected popup destroy partial WindowFrame, got {other:?}"),
+            }
+
+            let _ = read_gui_guest_msg(&mut conn);
+        });
+
+        let client = UnixStream::connect(&wl_sock).unwrap();
+        let cfd = client.as_raw_fd();
+
+        // Bind compositor(10), shm(11), xdg_wm_base(12)
+        for (name, iface, ver, id) in [
+            (1u32, "wl_compositor", 4u32, 10u32),
+            (2, "wl_shm", 1, 11),
+            (3, "xdg_wm_base", 2, 12),
+        ] {
+            let mut b = WlMsgWriter::new(2, 0);
+            b.u32(name).string(iface).u32(ver).u32(id);
+            if name == 1 {
+                let mut gr = WlMsgWriter::new(1, 1);
+                gr.u32(2);
+                send_with_opt_fd(cfd, &gr.finish(), None).unwrap();
+            }
+            send_with_opt_fd(cfd, &b.finish(), None).unwrap();
+        }
+        let mut sync = WlMsgWriter::new(1, 0);
+        sync.u32(3);
+        send_with_opt_fd(cfd, &sync.finish(), None).unwrap();
+        loop {
+            let (oid, _, _, _) = wl_recv_one(cfd);
+            if oid == 3 {
+                break;
+            }
+        }
+
+        // Root toplevel surface 20 (20x16)
+        let mut cs = WlMsgWriter::new(10, 0);
+        cs.u32(20);
+        send_with_opt_fd(cfd, &cs.finish(), None).unwrap();
+        let mut gxs = WlMsgWriter::new(12, 2);
+        gxs.u32(21).u32(20);
+        send_with_opt_fd(cfd, &gxs.finish(), None).unwrap();
+        let mut gtl = WlMsgWriter::new(21, 1);
+        gtl.u32(22);
+        send_with_opt_fd(cfd, &gtl.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(20, 6).finish(), None).unwrap();
+        let init_serial = loop {
+            let (oid, op, payload, _) = wl_recv_one(cfd);
+            if oid == 21 && op == 0 {
+                break WlArgReader::new(&payload).u32().unwrap();
+            }
+        };
+        let mut ack = WlMsgWriter::new(21, 4);
+        ack.u32(init_serial);
+        send_with_opt_fd(cfd, &ack.finish(), None).unwrap();
+
+        // Pool with root (20x16 blue), pop_big (6x6 green), pop_small (6x2 red)
+        let root_bytes = 20 * 16 * 4;
+        let big_bytes = 6 * 6 * 4;
+        let small_bytes = 6 * 2 * 4;
+        let mut pool_data: Vec<u8> = Vec::with_capacity(root_bytes + big_bytes + small_bytes);
+        pool_data.extend_from_slice(&[0xFF, 0x00, 0x00, 0xFF].repeat(20 * 16));
+        pool_data.extend_from_slice(&[0x00, 0xFF, 0x00, 0xFF].repeat(6 * 6));
+        pool_data.extend_from_slice(&[0x00, 0x00, 0xFF, 0xFF].repeat(6 * 2));
+        let memfd_raw = unsafe {
+            libc::syscall(
+                libc::SYS_memfd_create,
+                c"wl-popshrink-buf".as_ptr(),
+                libc::MFD_CLOEXEC,
+            ) as RawFd
+        };
+        let memfd = unsafe { OwnedFd::from_raw_fd(memfd_raw) };
+        unsafe {
+            libc::write(
+                memfd.as_raw_fd(),
+                pool_data.as_ptr().cast(),
+                pool_data.len(),
+            )
+        };
+
+        let mut cp = WlMsgWriter::new(11, 0);
+        cp.u32(30).i32(pool_data.len() as i32);
+        send_with_opt_fd(cfd, &cp.finish(), Some(memfd.as_raw_fd())).unwrap();
+        for (bid, off, w, h) in [
+            (31u32, 0usize, 20i32, 16i32),
+            (32, root_bytes, 6, 6),
+            (33, root_bytes + big_bytes, 6, 2),
+        ] {
+            let mut b = WlMsgWriter::new(30, 0);
+            b.u32(bid)
+                .i32(off as i32)
+                .i32(w)
+                .i32(h)
+                .i32(w * 4)
+                .u32(WL_SHM_FORMAT_ARGB8888);
+            send_with_opt_fd(cfd, &b.finish(), None).unwrap();
+        }
+
+        // Commit root surface
+        let mut ar = WlMsgWriter::new(20, 1);
+        ar.u32(31).i32(0).i32(0);
+        send_with_opt_fd(cfd, &ar.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(20, 6).finish(), None).unwrap();
+        assert_eq!(wl_recv_one(cfd).0, 31);
+
+        // Create popup at (4, 3)
+        let mut pcs = WlMsgWriter::new(10, 0);
+        pcs.u32(23);
+        send_with_opt_fd(cfd, &pcs.finish(), None).unwrap();
+        let mut pxs = WlMsgWriter::new(12, 2);
+        pxs.u32(24).u32(23);
+        send_with_opt_fd(cfd, &pxs.finish(), None).unwrap();
+        let mut gpos = WlMsgWriter::new(12, 1);
+        gpos.u32(25);
+        send_with_opt_fd(cfd, &gpos.finish(), None).unwrap();
+        let mut ps = WlMsgWriter::new(25, 1);
+        ps.i32(6).i32(6);
+        send_with_opt_fd(cfd, &ps.finish(), None).unwrap();
+        let mut pa = WlMsgWriter::new(25, 2);
+        pa.i32(4).i32(3).i32(0).i32(0);
+        send_with_opt_fd(cfd, &pa.finish(), None).unwrap();
+        let mut gp = WlMsgWriter::new(24, 2);
+        gp.u32(26).u32(21).u32(25);
+        send_with_opt_fd(cfd, &gp.finish(), None).unwrap();
+        let _ = wl_recv_one(cfd); // popup configure
+        let _ = wl_recv_one(cfd); // xdg_surface configure
+
+        // Commit 6x6 popup and wait for host to receive f2 before shrinking (same rect would coalesce).
+        let mut ap1 = WlMsgWriter::new(23, 1);
+        ap1.u32(32).i32(0).i32(0);
+        send_with_opt_fd(cfd, &ap1.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(23, 6).finish(), None).unwrap();
+        assert_eq!(wl_recv_one(cfd).0, 32);
+        f2_seen_rx.recv().unwrap();
+
+        // Shrink popup to 6x2 with damage only on the new 6x2 area
+        let mut ap2 = WlMsgWriter::new(23, 1);
+        ap2.u32(33).i32(0).i32(0);
+        send_with_opt_fd(cfd, &ap2.finish(), None).unwrap();
+        let mut pdmg = WlMsgWriter::new(23, 9);
+        pdmg.i32(0).i32(0).i32(6).i32(2);
+        send_with_opt_fd(cfd, &pdmg.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(23, 6).finish(), None).unwrap();
+        assert_eq!(wl_recv_one(cfd).0, 33);
+
+        // Destroy popup
+        send_with_opt_fd(cfd, &WlMsgWriter::new(26, 0).finish(), None).unwrap();
+        let _ = wl_recv_one(cfd); // delete_id(26)
+
+        drop(client);
+        host_thread.join().unwrap();
+        drop(bridge);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_shared_host_bridge_coalesces_identical_rect_frames() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let bridge = SharedHostBridge::new(
+            GuiHostEndpoint::Unix(PathBuf::from("/nonexistent")),
+            Arc::clone(&stop),
+        );
+        // Simulate an active writer whose socket is momentarily busy so messages queue up.
+        {
+            let mut q = bridge.tx.lock().unwrap();
+            q.writer_active = true;
+        }
+        bridge
+            .send(GuiGuestMsg::WindowFrame {
+                window_id: 1,
+                buf_width: 100,
+                buf_height: 100,
+                damage_x: 10,
+                damage_y: 20,
+                damage_w: 2,
+                damage_h: 2,
+                stride: 8,
+                pixels: vec![0x11; 16],
+            })
+            .unwrap();
+        // Same rect: must coalesce in-place with latest pixel bytes.
+        bridge
+            .send(GuiGuestMsg::WindowFrame {
+                window_id: 1,
+                buf_width: 100,
+                buf_height: 100,
+                damage_x: 10,
+                damage_y: 20,
+                damage_w: 2,
+                damage_h: 2,
+                stride: 8,
+                pixels: vec![0x22; 16],
+            })
+            .unwrap();
+        // Different rect: must NOT coalesce.
+        bridge
+            .send(GuiGuestMsg::WindowFrame {
+                window_id: 1,
+                buf_width: 100,
+                buf_height: 100,
+                damage_x: 30,
+                damage_y: 40,
+                damage_w: 2,
+                damage_h: 2,
+                stride: 8,
+                pixels: vec![0x33; 16],
+            })
+            .unwrap();
+
+        let q = bridge.tx.lock().unwrap();
+        assert_eq!(q.msgs.len(), 2);
+        assert_eq!(q.queued_frame_bytes, 32);
+        match &q.msgs[0] {
+            GuiGuestMsg::WindowFrame { pixels, .. } => assert_eq!(pixels, &vec![0x22; 16]),
+            other => panic!("expected coalesced frame, got {other:?}"),
+        }
+        match &q.msgs[1] {
+            GuiGuestMsg::WindowFrame {
+                damage_x, pixels, ..
+            } => {
+                assert_eq!(*damage_x, 30);
+                assert_eq!(pixels, &vec![0x33; 16]);
+            }
+            other => panic!("expected second frame, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_wayland_bridge_propagates_live_host_keymap() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rsl-wl-keymap-test-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let host_sock = tmp_dir.join("host-gui.sock");
+        let wl_sock = tmp_dir.join("wayland-0");
+
+        let custom_km = "xkb_keymap { xkb_keycodes \"renku-fr\" { <K016> = 24; }; };";
+        let custom_km_host = custom_km.to_owned();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+
+        let host_listener = UnixListener::bind(&host_sock).unwrap();
+        let bridge =
+            WaylandBridge::start(wl_sock.clone(), GuiHostEndpoint::Unix(host_sock.clone()))
+                .expect("start WaylandBridge");
+
+        let host_thread = thread::spawn(move || {
+            let (mut conn, _) = host_listener.accept().unwrap();
+            let _ = read_gui_guest_msg(&mut conn).unwrap();
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::HelloAck {
+                    version: GUI_PROTOCOL_VERSION,
+                    ok: true,
+                    screen_width: 1920,
+                    screen_height: 1080,
+                },
+            )
+            .unwrap();
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::Keymap {
+                    xkb_keymap: custom_km_host,
+                },
+            )
+            .unwrap();
+            let _ = done_rx.recv();
+        });
+
+        let client = UnixStream::connect(&wl_sock).unwrap();
+        let cfd = client.as_raw_fd();
+
+        // Get registry and bind wl_seat (global 4 -> id 13), then get_keyboard(15).
+        let mut gr = WlMsgWriter::new(1, 1);
+        gr.u32(2);
+        send_with_opt_fd(cfd, &gr.finish(), None).unwrap();
+        let mut bs = WlMsgWriter::new(2, 0);
+        bs.u32(GLOBAL_SEAT).string("wl_seat").u32(5).u32(13);
+        send_with_opt_fd(cfd, &bs.finish(), None).unwrap();
+        let mut gk = WlMsgWriter::new(13, 1);
+        gk.u32(15);
+        send_with_opt_fd(cfd, &gk.finish(), None).unwrap();
+
+        let mut saw_custom_keymap = false;
+        for _ in 0..32 {
+            let (oid, op, payload, fds) = wl_recv_one(cfd);
+            if oid == 15 && op == 0 {
+                let mut r = WlArgReader::new(&payload);
+                let fmt = r.u32().unwrap();
+                let sz = r.u32().unwrap() as usize;
+                assert_eq!(fmt, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1);
+                let fd = fds.into_iter().next().expect("keymap fd");
+                let mut buf = vec![0u8; sz];
+                unsafe {
+                    libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_SET);
+                    let n = libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), sz);
+                    assert_eq!(n as usize, sz);
+                }
+                if buf.strip_suffix(&[0]) == Some(custom_km.as_bytes()) {
+                    saw_custom_keymap = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_custom_keymap,
+            "expected live host XKB keymap on wl_keyboard"
+        );
+
+        let _ = done_tx.send(());
+        drop(client);
+        host_thread.join().unwrap();
+        drop(bridge);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_wayland_xdg_positioner_constraint_adjustment_and_popup_interaction() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rsl-wl-rclick-test-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let host_sock = tmp_dir.join("host-gui.sock");
+        let wl_sock = tmp_dir.join("wayland-0");
+
+        let host_listener = UnixListener::bind(&host_sock).unwrap();
+        let bridge =
+            WaylandBridge::start(wl_sock.clone(), GuiHostEndpoint::Unix(host_sock.clone()))
+                .expect("start WaylandBridge");
+
+        let host_thread = thread::spawn(move || {
+            let (mut conn, _) = host_listener.accept().unwrap();
+            let _ = read_gui_guest_msg(&mut conn).unwrap();
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::HelloAck {
+                    version: GUI_PROTOCOL_VERSION,
+                    ok: true,
+                    screen_width: 1920,
+                    screen_height: 1080,
+                },
+            )
+            .unwrap();
+
+            // WindowCreate(20x16) + initial root frame
+            let wid = match read_gui_guest_msg(&mut conn).unwrap() {
+                GuiGuestMsg::WindowCreate { window_id, .. } => window_id,
+                other => panic!("expected WindowCreate, got {other:?}"),
+            };
+            let _ = read_gui_guest_msg(&mut conn).unwrap(); // root frame
+            let _ = read_gui_guest_msg(&mut conn).unwrap(); // popup frame
+
+            // Hover inside the clamped popup at (12, 8) -> should enter popup surface 23
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::PointerMotion {
+                    window_id: wid,
+                    x: 12.0,
+                    y: 8.0,
+                },
+            )
+            .unwrap();
+            // Click outside the popup at (1, 1) -> should emit xdg_popup.popup_done
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::PointerMotion {
+                    window_id: wid,
+                    x: 1.0,
+                    y: 1.0,
+                },
+            )
+            .unwrap();
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::PointerButton {
+                    window_id: wid,
+                    button: BTN_LEFT,
+                    pressed: true,
+                },
+            )
+            .unwrap();
+
+            let _ = read_gui_guest_msg(&mut conn);
+        });
+
+        let client = UnixStream::connect(&wl_sock).unwrap();
+        let cfd = client.as_raw_fd();
+
+        let mut gr = WlMsgWriter::new(1, 1);
+        gr.u32(2);
+        send_with_opt_fd(cfd, &gr.finish(), None).unwrap();
+        for (g, iface, ver, id) in [
+            (GLOBAL_COMPOSITOR, "wl_compositor", 4u32, 10u32),
+            (GLOBAL_SHM, "wl_shm", 1, 11),
+            (GLOBAL_XDG_WM_BASE, "xdg_wm_base", 2, 12),
+            (GLOBAL_SEAT, "wl_seat", 5, 13),
+        ] {
+            let mut b = WlMsgWriter::new(2, 0);
+            b.u32(g).string(iface).u32(ver).u32(id);
+            send_with_opt_fd(cfd, &b.finish(), None).unwrap();
+        }
+        let mut gp_ptr = WlMsgWriter::new(13, 0);
+        gp_ptr.u32(14);
+        send_with_opt_fd(cfd, &gp_ptr.finish(), None).unwrap();
+        let mut sync = WlMsgWriter::new(1, 0);
+        sync.u32(3);
+        send_with_opt_fd(cfd, &sync.finish(), None).unwrap();
+        loop {
+            if wl_recv_one(cfd).0 == 3 {
+                break;
+            }
+        }
+
+        // Root 20x16 toplevel surface 20
+        let mut cs = WlMsgWriter::new(10, 0);
+        cs.u32(20);
+        send_with_opt_fd(cfd, &cs.finish(), None).unwrap();
+        let mut gxs = WlMsgWriter::new(12, 2);
+        gxs.u32(21).u32(20);
+        send_with_opt_fd(cfd, &gxs.finish(), None).unwrap();
+        let mut gtl = WlMsgWriter::new(21, 1);
+        gtl.u32(22);
+        send_with_opt_fd(cfd, &gtl.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(20, 6).finish(), None).unwrap();
+        loop {
+            let (oid, op, _, _) = wl_recv_one(cfd);
+            if oid == 21 && op == 0 {
+                break;
+            }
+        }
+
+        // Pool with root (20x16) and popup (14x12 with window_geometry(2,1,10,10))
+        let root_bytes = 20 * 16 * 4;
+        let pop_bytes = 14 * 12 * 4;
+        let pool_data = vec![0xFFu8; root_bytes + pop_bytes];
+        let memfd_raw = unsafe {
+            libc::syscall(
+                libc::SYS_memfd_create,
+                c"wl-rclick-buf".as_ptr(),
+                libc::MFD_CLOEXEC,
+            ) as RawFd
+        };
+        let memfd = unsafe { OwnedFd::from_raw_fd(memfd_raw) };
+        unsafe {
+            libc::write(
+                memfd.as_raw_fd(),
+                pool_data.as_ptr().cast(),
+                pool_data.len(),
+            )
+        };
+        let mut cp = WlMsgWriter::new(11, 0);
+        cp.u32(30).i32(pool_data.len() as i32);
+        send_with_opt_fd(cfd, &cp.finish(), Some(memfd.as_raw_fd())).unwrap();
+        for (bid, off, w, h) in [(31u32, 0usize, 20i32, 16i32), (32, root_bytes, 14, 12)] {
+            let mut b = WlMsgWriter::new(30, 0);
+            b.u32(bid)
+                .i32(off as i32)
+                .i32(w)
+                .i32(h)
+                .i32(w * 4)
+                .u32(WL_SHM_FORMAT_ARGB8888);
+            send_with_opt_fd(cfd, &b.finish(), None).unwrap();
+        }
+        let mut ar = WlMsgWriter::new(20, 1);
+        ar.u32(31).i32(0).i32(0);
+        send_with_opt_fd(cfd, &ar.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(20, 6).finish(), None).unwrap();
+        assert_eq!(wl_recv_one(cfd).0, 31);
+
+        // Right-click popup using exact Chrome xdg_positioner opcodes (including opcode 5 = 1 u32!)
+        let mut pcs = WlMsgWriter::new(10, 0);
+        pcs.u32(23);
+        send_with_opt_fd(cfd, &pcs.finish(), None).unwrap();
+        let mut pxs = WlMsgWriter::new(12, 2);
+        pxs.u32(24).u32(23);
+        send_with_opt_fd(cfd, &pxs.finish(), None).unwrap();
+        let mut gpos = WlMsgWriter::new(12, 1);
+        gpos.u32(25);
+        send_with_opt_fd(cfd, &gpos.finish(), None).unwrap();
+        let mut pa = WlMsgWriter::new(25, 2);
+        pa.i32(14).i32(10).i32(1).i32(1);
+        send_with_opt_fd(cfd, &pa.finish(), None).unwrap();
+        let mut ps = WlMsgWriter::new(25, 1);
+        ps.i32(10).i32(10);
+        send_with_opt_fd(cfd, &ps.finish(), None).unwrap();
+        let mut pan = WlMsgWriter::new(25, 3); // set_anchor
+        pan.u32(6);
+        send_with_opt_fd(cfd, &pan.finish(), None).unwrap();
+        let mut pgr = WlMsgWriter::new(25, 4); // set_gravity
+        pgr.u32(8);
+        send_with_opt_fd(cfd, &pgr.finish(), None).unwrap();
+        let mut pcadj = WlMsgWriter::new(25, 5); // set_constraint_adjustment (4 bytes!)
+        pcadj.u32(41);
+        send_with_opt_fd(cfd, &pcadj.finish(), None).unwrap();
+        let mut poff = WlMsgWriter::new(25, 6); // set_offset (8 bytes!)
+        poff.i32(0).i32(0);
+        send_with_opt_fd(cfd, &poff.finish(), None).unwrap();
+
+        let mut gp = WlMsgWriter::new(24, 2);
+        gp.u32(26).u32(21).u32(25);
+        send_with_opt_fd(cfd, &gp.finish(), None).unwrap();
+        let mut grab = WlMsgWriter::new(26, 1);
+        grab.u32(13).u32(1);
+        send_with_opt_fd(cfd, &grab.finish(), None).unwrap();
+        let mut pgeom = WlMsgWriter::new(24, 3);
+        pgeom.i32(2).i32(1).i32(10).i32(10);
+        send_with_opt_fd(cfd, &pgeom.finish(), None).unwrap();
+
+        // Verify popup configure clamped (14, 11) of size (10, 10) inside (20, 16) -> (10, 6)!
+        let (oid, op, payload, _) = wl_recv_one(cfd);
+        assert_eq!((oid, op), (26, 0));
+        let mut r = WlArgReader::new(&payload);
+        assert_eq!(
+            (
+                r.i32().unwrap(),
+                r.i32().unwrap(),
+                r.i32().unwrap(),
+                r.i32().unwrap()
+            ),
+            (10, 6, 10, 10)
+        );
+        let _ = wl_recv_one(cfd); // xdg_surface.configure
+
+        // Commit popup frame
+        let mut ap = WlMsgWriter::new(23, 1);
+        ap.u32(32).i32(0).i32(0);
+        send_with_opt_fd(cfd, &ap.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(23, 6).finish(), None).unwrap();
+        assert_eq!(wl_recv_one(cfd).0, 32);
+
+        // Verify pointer enters popup surface 23 with local coords (12 - (10-2), 8 - (6-1)) = (4, 3)
+        // AND subsequent click outside sends xdg_popup#26.popup_done (op 1).
+        let mut saw_popup_enter = false;
+        let mut saw_popup_done = false;
+        for _ in 0..24 {
+            let (oid, op, payload, _) = wl_recv_one(cfd);
+            if oid == 14 && op == 0 {
+                let mut r = WlArgReader::new(&payload);
+                let _serial = r.u32().unwrap();
+                let surf = r.u32().unwrap();
+                let fx = r.i32().unwrap();
+                let fy = r.i32().unwrap();
+                if surf == 23 {
+                    assert_eq!((fx, fy), (4 * 256, 3 * 256));
+                    saw_popup_enter = true;
+                }
+            }
+            if oid == 26 && op == 1 {
+                saw_popup_done = true;
+                break;
+            }
+        }
+        assert!(
+            saw_popup_enter,
+            "expected wl_pointer.enter on popup surface 23"
+        );
+        assert!(
+            saw_popup_done,
+            "expected xdg_popup.popup_done on outside click"
+        );
+
+        drop(client);
+        host_thread.join().unwrap();
+        drop(bridge);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_wayland_ivshmem_zero_copy_and_frame_ack_pacing() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rsl-wl-ivshmem-test-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let host_sock = tmp_dir.join("host-gui.sock");
+        let wl_sock = tmp_dir.join("wayland-0");
+        let shm_file_path = tmp_dir.join("ivshmem.bin");
+        let shm_size = 64 * 1024usize;
+        fs::write(&shm_file_path, vec![0u8; shm_size]).unwrap();
+        let ring = IvshmemRing::from_path(&shm_file_path, 16 * 1024).unwrap();
+
+        let host_listener = UnixListener::bind(&host_sock).unwrap();
+        let bridge = WaylandBridge::start_with_ivshmem(
+            wl_sock.clone(),
+            GuiHostEndpoint::Unix(host_sock.clone()),
+            Some(ring),
+        )
+        .expect("start WaylandBridge with IVSHMEM");
+
+        let shm_host_path = shm_file_path.clone();
+        let host_thread = thread::spawn(move || {
+            let (mut conn, _) = host_listener.accept().unwrap();
+            let _ = read_gui_guest_msg(&mut conn).unwrap();
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::HelloAck {
+                    version: GUI_PROTOCOL_VERSION,
+                    ok: true,
+                    screen_width: 1920,
+                    screen_height: 1080,
+                },
+            )
+            .unwrap();
+            // Advertise FrameAck pacing + cloned IVSHMEM size (64 KiB)
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::FrameAck {
+                    window_id: 0,
+                    seq: shm_size as u32,
+                },
+            )
+            .unwrap();
+
+            let wid = match read_gui_guest_msg(&mut conn).unwrap() {
+                GuiGuestMsg::WindowCreate { window_id, .. } => window_id,
+                other => panic!("expected WindowCreate, got {other:?}"),
+            };
+
+            // Must receive zero-copy 45-byte WindowFrameShm (NOT WindowFrame!)
+            let (shm_off, seq) = match read_gui_guest_msg(&mut conn).unwrap() {
+                GuiGuestMsg::WindowFrameShm {
+                    window_id,
+                    buf_width,
+                    buf_height,
+                    damage_x,
+                    damage_y,
+                    damage_w,
+                    damage_h,
+                    stride,
+                    shm_offset,
+                    seq,
+                } => {
+                    assert_eq!(window_id, wid);
+                    assert_eq!((buf_width, buf_height), (4, 4));
+                    assert_eq!((damage_x, damage_y, damage_w, damage_h), (0, 0, 4, 4));
+                    assert_eq!(stride, 16);
+                    (shm_offset as usize, seq)
+                }
+                other => panic!("expected WindowFrameShm, got {other:?}"),
+            };
+
+            // Verify pixels landed directly in the shared IVSHMEM file!
+            let shm_bytes = fs::read(&shm_host_path).unwrap();
+            assert_eq!(
+                &shm_bytes[shm_off..shm_off + 64],
+                &[0x12u8, 0x34, 0x56, 0xFF].repeat(16)[..]
+            );
+
+            // Send FrameAck to release wl_callback.done!
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::FrameAck {
+                    window_id: wid,
+                    seq,
+                },
+            )
+            .unwrap();
+
+            let _ = read_gui_guest_msg(&mut conn);
+        });
+
+        let client = UnixStream::connect(&wl_sock).unwrap();
+        let cfd = client.as_raw_fd();
+
+        // Bind compositor(10), shm(11), xdg_wm_base(12), seat(13) -> get_keyboard(15) connects host eagerly.
+        let mut gr = WlMsgWriter::new(1, 1);
+        gr.u32(2);
+        send_with_opt_fd(cfd, &gr.finish(), None).unwrap();
+        for (g, iface, ver, id) in [
+            (GLOBAL_COMPOSITOR, "wl_compositor", 4u32, 10u32),
+            (GLOBAL_SHM, "wl_shm", 1, 11),
+            (GLOBAL_XDG_WM_BASE, "xdg_wm_base", 2, 12),
+            (GLOBAL_SEAT, "wl_seat", 5, 13),
+        ] {
+            let mut b = WlMsgWriter::new(2, 0);
+            b.u32(g).string(iface).u32(ver).u32(id);
+            send_with_opt_fd(cfd, &b.finish(), None).unwrap();
+        }
+        let mut gk = WlMsgWriter::new(13, 1);
+        gk.u32(15);
+        send_with_opt_fd(cfd, &gk.finish(), None).unwrap();
+        let mut sync = WlMsgWriter::new(1, 0);
+        sync.u32(3);
+        send_with_opt_fd(cfd, &sync.finish(), None).unwrap();
+        loop {
+            if wl_recv_one(cfd).0 == 3 {
+                break;
+            }
+        }
+        // Brief pause so host_reader_loop processes FrameAck(0, 64 KiB) capability before commit.
+        thread::sleep(Duration::from_millis(20));
+
+        let mut cs = WlMsgWriter::new(10, 0);
+        cs.u32(20);
+        send_with_opt_fd(cfd, &cs.finish(), None).unwrap();
+        let mut gxs = WlMsgWriter::new(12, 2);
+        gxs.u32(21).u32(20);
+        send_with_opt_fd(cfd, &gxs.finish(), None).unwrap();
+        let mut gtl = WlMsgWriter::new(21, 1);
+        gtl.u32(22);
+        send_with_opt_fd(cfd, &gtl.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(20, 6).finish(), None).unwrap();
+        loop {
+            let (oid, op, _, _) = wl_recv_one(cfd);
+            if oid == 21 && op == 0 {
+                break;
+            }
+        }
+
+        let img = [0x12u8, 0x34, 0x56, 0x00].repeat(16);
+        let memfd_raw = unsafe {
+            libc::syscall(
+                libc::SYS_memfd_create,
+                c"wl-ivshmem-buf".as_ptr(),
+                libc::MFD_CLOEXEC,
+            ) as RawFd
+        };
+        let memfd = unsafe { OwnedFd::from_raw_fd(memfd_raw) };
+        unsafe { libc::write(memfd.as_raw_fd(), img.as_ptr().cast(), img.len()) };
+        let mut cp = WlMsgWriter::new(11, 0);
+        cp.u32(30).i32(img.len() as i32);
+        send_with_opt_fd(cfd, &cp.finish(), Some(memfd.as_raw_fd())).unwrap();
+        let mut cb = WlMsgWriter::new(30, 0);
+        cb.u32(31)
+            .i32(0)
+            .i32(4)
+            .i32(4)
+            .i32(16)
+            .u32(WL_SHM_FORMAT_XRGB8888);
+        send_with_opt_fd(cfd, &cb.finish(), None).unwrap();
+
+        let mut att = WlMsgWriter::new(20, 1);
+        att.u32(31).i32(0).i32(0);
+        send_with_opt_fd(cfd, &att.finish(), None).unwrap();
+        let mut frm = WlMsgWriter::new(20, 3);
+        frm.u32(32);
+        send_with_opt_fd(cfd, &frm.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(20, 6).finish(), None).unwrap();
+
+        // Must receive both wl_buffer#31.release and paced wl_callback#32.done!
+        let mut saw_rel = false;
+        let mut saw_done = false;
+        while !(saw_rel && saw_done) {
+            let (oid, op, _, _) = wl_recv_one(cfd);
+            if oid == 31 && op == 0 {
+                saw_rel = true;
+            }
+            if oid == 32 && op == 0 {
+                saw_done = true;
+            }
+        }
+
+        drop(client);
+        host_thread.join().unwrap();
+        drop(bridge);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_ivshmem_multistrip_ack_and_ring_saturation_fallback() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rsl-wl-ivshmem-sat-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let host_sock = tmp_dir.join("host-gui.sock");
+        let shm_file_path = tmp_dir.join("ivshmem.bin");
+        // 2 slots x 4096 B = 8192 B
+        fs::write(&shm_file_path, vec![0u8; 8192]).unwrap();
+        let ring = IvshmemRing::from_path(&shm_file_path, 4096).unwrap();
+
+        let host_listener = UnixListener::bind(&host_sock).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let bridge = SharedHostBridge::new_with_ivshmem(
+            GuiHostEndpoint::Unix(host_sock.clone()),
+            Arc::clone(&stop),
+            Some(ring),
+        );
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let host_thread = thread::spawn(move || {
+            let (mut conn, _) = host_listener.accept().unwrap();
+            let _ = read_gui_guest_msg(&mut conn).unwrap();
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::HelloAck {
+                    version: GUI_PROTOCOL_VERSION,
+                    ok: true,
+                    screen_width: 1280,
+                    screen_height: 720,
+                },
+            )
+            .unwrap();
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::FrameAck {
+                    window_id: 0,
+                    seq: 8192,
+                },
+            )
+            .unwrap();
+            ready_tx.send(()).unwrap();
+
+            // Expect 2 WindowFrameShm strips filling both ring slots
+            let m1 = read_gui_guest_msg(&mut conn).unwrap();
+            let m2 = read_gui_guest_msg(&mut conn).unwrap();
+            let seq1 = match m1 {
+                GuiGuestMsg::WindowFrameShm { seq, .. } => seq,
+                other => panic!("expected WindowFrameShm #1, got {other:?}"),
+            };
+            let seq2 = match m2 {
+                GuiGuestMsg::WindowFrameShm { seq, .. } => seq,
+                other => panic!("expected WindowFrameShm #2, got {other:?}"),
+            };
+
+            // Ack both strips to release both IVSHMEM slots
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::FrameAck {
+                    window_id: 1,
+                    seq: seq1,
+                },
+            )
+            .unwrap();
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::FrameAck {
+                    window_id: 1,
+                    seq: seq2,
+                },
+            )
+            .unwrap();
+
+            // Expect 3rd frame to resume using IVSHMEM after slots freed
+            let m3 = read_gui_guest_msg(&mut conn).unwrap();
+            assert!(matches!(m3, GuiGuestMsg::WindowFrameShm { .. }));
+            let _ = done_rx.recv();
+        });
+
+        bridge.ensure_connected().unwrap();
+        ready_rx.recv().unwrap();
+        // Wait briefly for host_reader_loop to apply FrameAck(0, 8192).
+        for _ in 0..50 {
+            if bridge.host_shm_size.load(Ordering::Acquire) == 8192 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        // Frame 1: 64x32 = 8192 B -> splits into 2 x 4096 B strips -> saturates 2-slot ring!
+        let pixels = vec![0xAAu8; 64 * 32 * 4];
+        assert_eq!(
+            bridge.try_send_frame_shm(1, (64, 32), (0, 0, 64, 32), (0, 0), &pixels, 64 * 4),
+            Some(2)
+        );
+        // Ring is now saturated (2/2 in-flight): must refuse overwrite and return None (vsock fallback)!
+        assert_eq!(
+            bridge.try_send_frame_shm(1, (64, 32), (0, 0, 32, 16), (0, 0), &pixels, 64 * 4),
+            None
+        );
+
+        // Wait for host acks to release both in-flight slots
+        for _ in 0..100 {
+            if bridge.in_flight_shm.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(bridge.in_flight_shm.load(Ordering::Acquire), 0);
+
+        // Now IVSHMEM must succeed again!
+        assert_eq!(
+            bridge.try_send_frame_shm(1, (64, 32), (0, 0, 32, 16), (0, 0), &pixels, 64 * 4),
+            Some(1)
+        );
+
+        done_tx.send(()).unwrap();
+        stop.store(true, Ordering::SeqCst);
+        bridge.notify_stop();
+        host_thread.join().unwrap();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_wayland_clipboard_bidirectional_and_cross_client() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rsl-wl-clip-test-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let host_sock = tmp_dir.join("host-gui.sock");
+        let wl_sock = tmp_dir.join("wayland-0");
+
+        let host_listener = UnixListener::bind(&host_sock).unwrap();
+        let bridge =
+            WaylandBridge::start(wl_sock.clone(), GuiHostEndpoint::Unix(host_sock.clone()))
+                .expect("start WaylandBridge");
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let host_thread = thread::spawn(move || {
+            let (mut conn, _) = host_listener.accept().unwrap();
+            let _ = read_gui_guest_msg(&mut conn).unwrap();
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::HelloAck {
+                    version: GUI_PROTOCOL_VERSION,
+                    ok: true,
+                    screen_width: 1280,
+                    screen_height: 720,
+                },
+            )
+            .unwrap();
+            // 1) Host pushes initial clipboard text ("Hello from RenkuOS 🚀")
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::ClipboardUpdate {
+                    text: "Hello from RenkuOS 🚀".into(),
+                },
+            )
+            .unwrap();
+
+            // 2) Wait for guest Linux client to copy text back to host!
+            let copied = read_gui_guest_msg(&mut conn).unwrap();
+            assert_eq!(
+                copied,
+                GuiGuestMsg::ClipboardSet {
+                    text: "Copied from Linux Chrome!".into(),
+                }
+            );
+
+            // 3) Host overwrites clipboard -> must cancel guest's active wl_data_source
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::ClipboardUpdate {
+                    text: "Back from Haiku".into(),
+                },
+            )
+            .unwrap();
+
+            let _ = done_rx.recv();
+        });
+
+        let bind_data_device = |cfd: RawFd| {
+            let mut gr = WlMsgWriter::new(1, 1);
+            gr.u32(2);
+            send_with_opt_fd(cfd, &gr.finish(), None).unwrap();
+            for (g, iface, ver, id) in [
+                (GLOBAL_SEAT, "wl_seat", 5u32, 13u32),
+                (GLOBAL_DATA_DEVICE_MGR, "wl_data_device_manager", 3, 14),
+            ] {
+                let mut b = WlMsgWriter::new(2, 0);
+                b.u32(g).string(iface).u32(ver).u32(id);
+                send_with_opt_fd(cfd, &b.finish(), None).unwrap();
+            }
+            let mut gdd = WlMsgWriter::new(14, 1); // get_data_device(15, seat=13)
+            gdd.u32(15).u32(13);
+            send_with_opt_fd(cfd, &gdd.finish(), None).unwrap();
+            let mut sync = WlMsgWriter::new(1, 0);
+            sync.u32(3);
+            send_with_opt_fd(cfd, &sync.finish(), None).unwrap();
+        };
+
+        let recv_selection_offer = |cfd: RawFd| -> (u32, Vec<String>) {
+            let mut offer_id = 0u32;
+            let mut mimes = Vec::new();
+            loop {
+                let (oid, op, pl, _) = wl_recv_one(cfd);
+                if oid == 15 && op == 0 {
+                    offer_id = u32::from_le_bytes(pl[0..4].try_into().unwrap());
+                    assert!(offer_id >= WL_SERVER_ID_START);
+                } else if oid == offer_id && offer_id != 0 && op == 0 {
+                    let mut r = WlArgReader::new(&pl);
+                    mimes.push(r.string().unwrap());
+                } else if oid == 15 && op == 5 {
+                    let sel = u32::from_le_bytes(pl[0..4].try_into().unwrap());
+                    assert_eq!(sel, offer_id);
+                    return (offer_id, mimes);
+                }
+            }
+        };
+
+        let paste_from_offer = |cfd: RawFd, offer_id: u32| -> String {
+            let mut fds = [-1i32; 2];
+            assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+            let mut rfile = unsafe { fs::File::from_raw_fd(fds[0]) };
+            let wfd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+            let mut rec = WlMsgWriter::new(offer_id, 1); // wl_data_offer.receive
+            rec.string("text/plain;charset=utf-8");
+            send_with_opt_fd(cfd, &rec.finish(), Some(wfd.as_raw_fd())).unwrap();
+            drop(wfd);
+            let mut out = String::new();
+            rfile.read_to_string(&mut out).unwrap();
+            // Destroy server-allocated offer (must NOT trigger delete_id)
+            send_with_opt_fd(cfd, &WlMsgWriter::new(offer_id, 2).finish(), None).unwrap();
+            out
+        };
+
+        // Client A connects & pastes initial RenkuOS clipboard!
+        let client_a = UnixStream::connect(&wl_sock).unwrap();
+        let fd_a = client_a.as_raw_fd();
+        bind_data_device(fd_a);
+        let (offer_a, mimes_a) = recv_selection_offer(fd_a);
+        assert!(mimes_a.iter().any(|m| m == "text/plain;charset=utf-8"));
+        assert_eq!(paste_from_offer(fd_a, offer_a), "Hello from RenkuOS 🚀");
+
+        // Connect Client B before Client A copies so Client B receives cross-client selection!
+        let client_b = UnixStream::connect(&wl_sock).unwrap();
+        let fd_b = client_b.as_raw_fd();
+        bind_data_device(fd_b);
+        let (offer_b0, _) = recv_selection_offer(fd_b);
+        assert_eq!(paste_from_offer(fd_b, offer_b0), "Hello from RenkuOS 🚀");
+
+        // Client A creates wl_data_source(20), offers UTF-8 text, and calls set_selection(20, 1)
+        let mut cds = WlMsgWriter::new(14, 0);
+        cds.u32(20);
+        send_with_opt_fd(fd_a, &cds.finish(), None).unwrap();
+        let mut off = WlMsgWriter::new(20, 0);
+        off.string("text/plain;charset=utf-8");
+        send_with_opt_fd(fd_a, &off.finish(), None).unwrap();
+        let mut ss = WlMsgWriter::new(15, 1);
+        ss.u32(20).u32(1);
+        send_with_opt_fd(fd_a, &ss.finish(), None).unwrap();
+
+        // Client A receives wl_data_source#20.send("text/plain;charset=utf-8", fd)
+        loop {
+            let (oid, op, pl, recv_fds) = wl_recv_one(fd_a);
+            if oid == 20 && op == 1 {
+                let mut r = WlArgReader::new(&pl);
+                assert_eq!(r.string().unwrap(), "text/plain;charset=utf-8");
+                let mut wfile = fs::File::from(recv_fds.into_iter().next().unwrap());
+                wfile.write_all(b"Copied from Linux Chrome!").unwrap();
+                drop(wfile);
+                break;
+            }
+        }
+
+        // Client B receives Client A's copied text!
+        let (offer_b1, _) = recv_selection_offer(fd_b);
+        assert_eq!(paste_from_offer(fd_b, offer_b1), "Copied from Linux Chrome!");
+
+        // Client A must receive wl_data_source#20.cancelled AND new host selection ("Back from Haiku")!
+        let mut saw_cancelled = false;
+        let mut new_offer = 0u32;
+        loop {
+            let (oid, op, pl, _) = wl_recv_one(fd_a);
+            if oid == 20 && op == 2 {
+                saw_cancelled = true;
+            } else if oid == 15 && op == 0 {
+                new_offer = u32::from_le_bytes(pl[0..4].try_into().unwrap());
+            } else if oid == 15 && op == 5 && saw_cancelled && new_offer != 0 {
+                break;
+            }
+        }
+        assert_eq!(paste_from_offer(fd_a, new_offer), "Back from Haiku");
+
+        done_tx.send(()).unwrap();
+        drop(client_a);
+        drop(client_b);
+        host_thread.join().unwrap();
+        drop(bridge);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_clipboard_utf8_clamp_and_stale_epoch_rejection() {
+        // Invalid single bytes (0xFF) expand 1B -> 3B (U+FFFD) under lossy conversion;
+        // clamp_utf8_clipboard must strictly enforce max_bytes on a char boundary.
+        let bad_bytes = vec![0xFFu8; 20];
+        let clamped = clamp_utf8_clipboard(&bad_bytes, 10);
+        assert!(clamped.len() <= 10);
+        assert_eq!(clamped.len(), 9); // 3 x 3-byte U+FFFD
+        let full_limit = vec![0xFFu8; MAX_GUI_CLIPBOARD_LEN];
+        let clamped_max = clamp_utf8_clipboard(&full_limit, MAX_GUI_CLIPBOARD_LEN);
+        assert!(clamped_max.len() <= MAX_GUI_CLIPBOARD_LEN);
+        assert!(
+            rsl_proto::gui::encode_guest_msg(&GuiGuestMsg::ClipboardSet { text: clamped_max })
+                .is_ok()
+        );
+
+        // Stale async clipboard epoch must not overwrite a newer host selection.
+        let stop = Arc::new(AtomicBool::new(false));
+        let bridge = SharedHostBridge::new(
+            GuiHostEndpoint::Unix(PathBuf::from("/nonexistent-clip-epoch.sock")),
+            stop,
+        );
+        let origin = Arc::new(ClientEventQueue::new().unwrap());
+        let stale_epoch = bridge.next_clipboard_epoch();
+        bridge.set_clipboard_from_host("Newer Haiku Copy".into());
+        assert!(!bridge.set_clipboard_from_client(&origin, b"Stale Linux Copy", stale_epoch));
+        assert_eq!(bridge.current_clipboard().1, "Newer Haiku Copy");
+    }
+}
