@@ -155,11 +155,18 @@ rsl --export ubuntu ./ubuntu-backup.tar.gz
 rsl --unregister alpine
 
 rsl --status
+rsl --routes
 rsl --start
 rsl --pause
 rsl --resume
 rsl --restart
 rsl --shutdown
+
+# Instant QCOW2 disk snapshots & rollback
+rsl --snapshot before-upgrade
+rsl --snapshots
+rsl --restore before-upgrade
+rsl --delete-snapshot before-upgrade
 ```
 
 ### 4. Networking, Docker & `*.rsl.local` Domains
@@ -168,8 +175,11 @@ Services running directly inside the Linux VM or inside Docker containers are re
 ```sh
 # Start Docker inside Ubuntu and launch multiple nginx containers with NO -p flag
 rsl -- sudo /etc/init.d/docker start
-rsl -- sudo docker run -d --name web1 nginx
-rsl -- sudo docker run -d --name web2 nginx
+rsl -- docker run -d --name web1 nginx
+rsl -- docker run -d --name web2 nginx
+
+# List all active *.rsl.local VM and container endpoints
+rsl --routes
 
 # Reach each container directly from RenkuOS (WebPositive, Chrome, curl, psql, etc.)
 curl -I http://web1.rsl.local
