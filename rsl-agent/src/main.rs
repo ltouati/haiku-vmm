@@ -155,8 +155,11 @@ fn bootstrap_guest_init() -> Option<GuestUser> {
 
     run_best_effort("mount", &["-t", "proc", "proc", "/proc"]);
     run_best_effort("mount", &["-t", "sysfs", "sysfs", "/sys"]);
+    let _ = fs::create_dir_all("/sys/fs/cgroup");
+    run_best_effort("mount", &["-t", "cgroup2", "cgroup2", "/sys/fs/cgroup"]);
     run_best_effort("mount", &["-t", "devpts", "devpts", "/dev/pts"]);
     run_best_effort("mount", &["-t", "tmpfs", "tmpfs", "/dev/shm"]);
+    let _ = fs::write("/proc/sys/net/ipv4/ip_forward", "1\n");
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
