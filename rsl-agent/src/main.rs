@@ -272,6 +272,7 @@ fn run_pid1_reaper_if_needed() -> bool {
 #[cfg(target_os = "linux")]
 fn maybe_autostart_docker() {
     use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixStream;
     let init_script = Path::new("/etc/init.d/docker");
     let Ok(meta) = fs::metadata(init_script) else {
         return;
@@ -279,14 +280,21 @@ fn maybe_autostart_docker() {
     if !meta.is_file() || (meta.permissions().mode() & 0o111) == 0 {
         return;
     }
-    if Path::new("/var/run/docker.sock").exists() {
+    let sock = Path::new("/var/run/docker.sock");
+    if UnixStream::connect(sock).is_ok() {
         return;
     }
     let _ = std::thread::Builder::new()
         .name("rsl-docker-autostart".into())
         .spawn(|| {
+            let _ = fs::remove_file("/var/run/docker.sock");
+            let _ = fs::remove_file("/var/run/docker.pid");
             let _ = Command::new("/etc/init.d/docker")
                 .arg("start")
+                .env(
+                    "PATH",
+                    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                )
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
