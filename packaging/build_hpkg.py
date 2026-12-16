@@ -98,12 +98,22 @@ def main() -> None:
     renku_rel = VMM_ROOT / "target/x86_64-unknown-haiku/release"
     musl_rel = VMM_ROOT / "target/x86_64-unknown-linux-musl/release"
 
+    tray_bin = renku_rel / "rsl-tray"
+    if not tray_bin.is_file():
+        candidates = sorted(
+            renku_rel.glob("build/rsl-gui-*/out/rsl-tray"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if candidates:
+            tray_bin = candidates[0]
+
     required_bins = {
         "bin/vmm-cli": renku_rel / "vmm-cli",
         "bin/rsld": renku_rel / "rsld",
         "bin/rsl": renku_rel / "rsl",
         "bin/rsl-gui": renku_rel / "rsl-gui",
-        "data/rsl/rsl-tray": renku_rel / "rsl-tray",
+        "data/rsl/rsl-tray": tray_bin,
         "data/rsl/rsl-agent": musl_rel / "rsl-agent",
     }
     for rel_dst, src in required_bins.items():
