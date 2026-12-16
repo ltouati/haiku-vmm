@@ -9,6 +9,7 @@ pub mod launcher;
 pub mod provision;
 pub mod router;
 pub mod shortcuts;
+pub mod snapshots;
 pub mod terminal;
 
 use std::net::SocketAddr;

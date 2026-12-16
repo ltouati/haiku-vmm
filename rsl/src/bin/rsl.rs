@@ -20,6 +20,7 @@ use rsl::shortcuts::{
     DEFAULT_DAEMON_AUTOSTART_SCRIPT, DEFAULT_DESKBAR_APPS_DIR, DEFAULT_SHORTCUT_SUBMENU,
     ShortcutSpec, create_shortcut, list_shortcuts, remove_shortcut, sync_desktop_entries,
 };
+use rsl::snapshots::{create_snapshot, delete_snapshot, list_snapshots, restore_snapshot};
 use rsl::{
     DEFAULT_SOCKET_PATH, ExecRequest, client_exec_buffered, client_exec_stdio,
     client_exec_to_writer, client_list_routes, client_ping, client_shutdown, client_switch_distro,
@@ -120,6 +121,22 @@ struct Args {
     /// List all active `*.rsl.local` VM and Docker container routes & ports
     #[arg(long)]
     routes: bool,
+
+    /// Save a named QCOW2 disk snapshot of the target/default distro (stops VM cleanly first)
+    #[arg(long, value_name = "NAME")]
+    snapshot: Option<String>,
+
+    /// List all saved QCOW2 disk snapshots for the target/default distro
+    #[arg(long)]
+    snapshots: bool,
+
+    /// Restore a saved QCOW2 disk snapshot for the target/default distro (stops VM cleanly first)
+    #[arg(long, value_name = "NAME")]
+    restore: Option<String>,
+
+    /// Delete a saved QCOW2 disk snapshot by name
+    #[arg(long, value_name = "NAME")]
+    delete_snapshot: Option<String>,
 
     /// Create a RenkuOS Deskbar shortcut named `<NAME>` for the trailing Linux command
     #[arg(long, value_name = "NAME")]
@@ -740,6 +757,22 @@ fn main() -> ExitCode {
         };
     }
 
+    if args.snapshots {
+        return cmd_list_snapshots(args.distro.as_deref());
+    }
+
+    if let Some(ref snap_name) = args.snapshot {
+        return cmd_create_snapshot(&sock, args.distro.as_deref(), snap_name);
+    }
+
+    if let Some(ref snap_name) = args.restore {
+        return cmd_restore_snapshot(&sock, args.distro.as_deref(), snap_name);
+    }
+
+    if let Some(ref snap_name) = args.delete_snapshot {
+        return cmd_delete_snapshot(args.distro.as_deref(), snap_name);
+    }
+
     if args.list_shortcuts {
         return match list_shortcuts(&args.deskbar_dir) {
             Ok(list) => {
@@ -1014,6 +1047,159 @@ fn main() -> ExitCode {
         Ok(code) => ExitCode::from((code & 0xFF) as u8),
         Err(e) => {
             eprintln!("rsl error: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn resolve_snapshot_target(
+    cfg_dir: &Path,
+    distro_arg: Option<&str>,
+) -> anyhow::Result<(String, PathBuf)> {
+    let reg = DistroRegistry::load(cfg_dir)?;
+    let name = match distro_arg {
+        Some(n) => n.to_owned(),
+        None => reg
+            .default_name()
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow::anyhow!("no default distribution registered (run `rsl --list`)"))?,
+    };
+    let entry = reg
+        .get(&name)
+        .ok_or_else(|| anyhow::anyhow!("distribution '{name}' is not registered"))?;
+    Ok((name, entry.disk_path.clone()))
+}
+
+fn ensure_distro_stopped_for_snapshot(sock: &Path, distro: &str) -> anyhow::Result<()> {
+    let Ok(st) = client_vm_control(sock, VmControlAction::Status) else {
+        return Ok(());
+    };
+    if st.config.active_distro != distro || st.state == VmRunState::Stopped {
+        return Ok(());
+    }
+    eprintln!("Stopping running '{distro}' VM cleanly before disk operation...");
+    client_shutdown(sock)?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if let Ok(cur) = client_vm_control(sock, VmControlAction::Status)
+            && cur.state == VmRunState::Stopped
+        {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    anyhow::bail!("timed out waiting for '{distro}' VM to stop cleanly");
+}
+
+fn cmd_list_snapshots(distro_arg: Option<&str>) -> ExitCode {
+    let cfg_dir = default_config_dir();
+    let (distro, _) = match resolve_snapshot_target(&cfg_dir, distro_arg) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("rsl --snapshots failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    match list_snapshots(&cfg_dir, &distro) {
+        Ok(snaps) => {
+            if snaps.is_empty() {
+                println!("No snapshots saved for distribution '{distro}'.");
+            } else {
+                println!("{:<28} {:>10}  PATH", "SNAPSHOT", "SIZE");
+                for s in snaps {
+                    let mib = (s.size_bytes as f64) / (1024.0 * 1024.0);
+                    println!("{:<28} {:>7.1} MiB  {}", s.name, mib, s.path.display());
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("rsl --snapshots failed: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cmd_create_snapshot(sock: &Path, distro_arg: Option<&str>, snap_name: &str) -> ExitCode {
+    let cfg_dir = default_config_dir();
+    let (distro, disk_path) = match resolve_snapshot_target(&cfg_dir, distro_arg) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("rsl --snapshot failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(e) = ensure_distro_stopped_for_snapshot(sock, &distro) {
+        eprintln!("rsl --snapshot failed: {e}");
+        return ExitCode::from(1);
+    }
+    match create_snapshot(&cfg_dir, &distro, &disk_path, snap_name, false) {
+        Ok(info) => {
+            let mib = (info.size_bytes as f64) / (1024.0 * 1024.0);
+            println!(
+                "Saved snapshot '{}' for '{}' ({:.1} MiB) -> {}",
+                info.name,
+                distro,
+                mib,
+                info.path.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("rsl --snapshot failed: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cmd_restore_snapshot(sock: &Path, distro_arg: Option<&str>, snap_name: &str) -> ExitCode {
+    let cfg_dir = default_config_dir();
+    let (distro, disk_path) = match resolve_snapshot_target(&cfg_dir, distro_arg) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("rsl --restore failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(e) = ensure_distro_stopped_for_snapshot(sock, &distro) {
+        eprintln!("rsl --restore failed: {e}");
+        return ExitCode::from(1);
+    }
+    match restore_snapshot(&cfg_dir, &distro, &disk_path, snap_name) {
+        Ok(bytes) => {
+            let mib = (bytes as f64) / (1024.0 * 1024.0);
+            println!(
+                "Restored snapshot '{}' for '{}' ({:.1} MiB) -> {}",
+                snap_name,
+                distro,
+                mib,
+                disk_path.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("rsl --restore failed: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cmd_delete_snapshot(distro_arg: Option<&str>, snap_name: &str) -> ExitCode {
+    let cfg_dir = default_config_dir();
+    let (distro, _) = match resolve_snapshot_target(&cfg_dir, distro_arg) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("rsl --delete-snapshot failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    match delete_snapshot(&cfg_dir, &distro, snap_name) {
+        Ok(()) => {
+            println!("Deleted snapshot '{snap_name}' for '{distro}'");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("rsl --delete-snapshot failed: {e}");
             ExitCode::from(1)
         }
     }
