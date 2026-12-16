@@ -606,15 +606,28 @@ fn resolve_or_download_tarball(cfg: &ProvisionConfig) -> anyhow::Result<PathBuf>
     }
     let cached = cfg.cache_dir.join(&cache_filename);
     if cached.is_file() && fs::metadata(&cached).is_ok_and(|m| m.len() > 0) {
-        if let Some(ref expected) = expected_sha256 {
-            verify_file_sha256(&cached, expected)?;
+        let cache_valid = match expected_sha256.as_deref() {
+            Some(expected) => match verify_file_sha256(&cached, expected) {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!(
+                        "rsl-provision: cached rootfs '{}' failed checksum ({e}); removing and re-downloading",
+                        cached.display()
+                    );
+                    let _ = fs::remove_file(&cached);
+                    false
+                }
+            },
+            None => true,
+        };
+        if cache_valid {
+            eprintln!(
+                "rsl-provision: using cached {} rootfs '{}'",
+                cfg.distro.as_str(),
+                cached.display()
+            );
+            return Ok(cached);
         }
-        eprintln!(
-            "rsl-provision: using cached {} rootfs '{}'",
-            cfg.distro.as_str(),
-            cached.display()
-        );
-        return Ok(cached);
     }
 
     let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);

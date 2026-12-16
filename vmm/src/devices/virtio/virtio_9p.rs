@@ -1114,8 +1114,8 @@ impl P9Server {
                     name,
                 });
             }
-            self.total_dir_cache_entries += items.len();
             if let Some(entry) = self.fids.get_mut(&fid) {
+                self.total_dir_cache_entries += items.len();
                 entry.dir_cache = Some(items);
             }
         }

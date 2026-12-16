@@ -256,7 +256,7 @@ impl<B: HypervisorBackend> VirtioBalloonDevice<B> {
 
         #[cfg(target_os = "haiku")]
         let rc = unsafe {
-            // Haiku `<sys/mman.h>` defines `POSIX_MADV_DONTNEED == MADV_DONTNEED (5)`.
+            // RenkuOS `<sys/mman.h>` defines `POSIX_MADV_DONTNEED == MADV_DONTNEED (5)`.
             libc::posix_madvise(ptr.cast_mut().cast(), len_usize, libc::MADV_DONTNEED)
         };
         #[cfg(all(not(target_os = "linux"), not(target_os = "haiku")))]

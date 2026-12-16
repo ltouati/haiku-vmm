@@ -739,7 +739,7 @@ pub fn bind_private_unix_listener(
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static SOCK_SEQ: AtomicU64 = AtomicU64::new(0);
-    // Conservative `sun_path` limit (108 bytes on Linux, 104–126 bytes on BSD/Haiku).
+    // Conservative `sun_path` limit (108 bytes on Linux, 104–126 bytes on RenkuOS/BSD).
     const MAX_SUN_PATH_BYTES: usize = 100;
 
     let parent = path
