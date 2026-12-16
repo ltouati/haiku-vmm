@@ -15,7 +15,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -407,19 +407,18 @@ struct ListenerTarget {
 }
 
 struct ActiveListener {
-    host_ip: Ipv4Addr,
-    port: u16,
     target: ListenerTarget,
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
 
 impl ActiveListener {
-    fn stop_and_join(&mut self) {
+    fn signal_stop(&self) {
         self.stop.store(true, Ordering::Release);
-        // Wake the blocking `accept()` immediately with a localhost connect.
-        let addr = SocketAddr::V4(SocketAddrV4::new(self.host_ip, self.port));
-        let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(100));
+    }
+
+    fn join_stopped(&mut self) {
+        self.signal_stop();
         if let Some(h) = self.join.take() {
             let _ = h.join();
         }
@@ -428,7 +427,16 @@ impl ActiveListener {
 
 impl Drop for ActiveListener {
     fn drop(&mut self) {
-        self.stop_and_join();
+        self.join_stopped();
+    }
+}
+
+fn stop_listeners_batch(mut listeners: Vec<ActiveListener>) {
+    for l in &listeners {
+        l.signal_stop();
+    }
+    for l in &mut listeners {
+        l.join_stopped();
     }
 }
 
@@ -439,8 +447,6 @@ struct RouterState {
     active_aliases: HashSet<Ipv4Addr>,
     /// Currently running per-(host_ip, port) TCP listeners.
     listeners: BTreeMap<(Ipv4Addr, u16), ActiveListener>,
-    /// Latest active route snapshot for `rsl --routes`.
-    snapshot: Vec<ActiveRouteInfo>,
     /// Next sequential fallback IP in `127.17.1.1..127.17.254.254`.
     next_fallback_seq: u16,
 }
@@ -451,7 +457,6 @@ impl RouterState {
             id_to_ip: HashMap::new(),
             active_aliases: HashSet::new(),
             listeners: BTreeMap::new(),
-            snapshot: Vec::new(),
             next_fallback_seq: 1,
         }
     }
@@ -497,6 +502,7 @@ pub struct RouteManager {
     hosts_path: PathBuf,
     loopback: Box<dyn LoopbackAliasBackend>,
     tls_config: Option<Arc<rustls::ServerConfig>>,
+    snapshot: RwLock<Vec<ActiveRouteInfo>>,
     state: Mutex<RouterState>,
 }
 
@@ -512,6 +518,7 @@ impl RouteManager {
             hosts_path,
             loopback,
             tls_config: None,
+            snapshot: RwLock::new(Vec::new()),
             state: Mutex::new(RouterState::new()),
         }
     }
@@ -580,7 +587,7 @@ impl RouteManager {
                         events: libc::POLLIN,
                         revents: 0,
                     };
-                    let prc = unsafe { libc::poll(&raw mut pfd, 1, 200) };
+                    let prc = unsafe { libc::poll(&raw mut pfd, 1, 50) };
                     if stop_thr.load(Ordering::Acquire) {
                         break;
                     }
@@ -629,8 +636,6 @@ impl RouteManager {
             })
             .map_err(io::Error::other)?;
         Ok(ActiveListener {
-            host_ip,
-            port: listen_port,
             target,
             stop,
             join: Some(join),
@@ -778,18 +783,18 @@ impl RouteSink for RouteManager {
             });
         }
 
-        // 1. Stop listeners no longer present or whose guest target/TLS mode changed.
+        // 1. Batch-stop listeners no longer present or whose guest target/TLS mode changed.
         let stale_keys: Vec<(Ipv4Addr, u16)> = st
             .listeners
             .iter()
             .filter(|(k, active)| desired_listeners.get(k) != Some(&active.target))
             .map(|(k, _)| *k)
             .collect();
-        for key in stale_keys {
-            if let Some(mut old) = st.listeners.remove(&key) {
-                old.stop_and_join();
-            }
-        }
+        let stale_listeners: Vec<ActiveListener> = stale_keys
+            .into_iter()
+            .filter_map(|key| st.listeners.remove(&key))
+            .collect();
+        stop_listeners_batch(stale_listeners);
 
         // 2. Remove stale loopback aliases, add new ones.
         let stale_aliases: Vec<Ipv4Addr> = st
@@ -839,34 +844,38 @@ impl RouteSink for RouteManager {
             }
         }
 
-        // 4. Sync managed hosts block cleanly and publish snapshot.
-        st.snapshot = next_snapshot;
+        // 4. Sync managed hosts block cleanly and publish lock-free snapshot.
         self.write_hosts_file(&host_entries);
+        if let Ok(mut snap) = self.snapshot.write() {
+            *snap = next_snapshot;
+        }
     }
 
     fn clear_routes(&self) {
+        if let Ok(mut snap) = self.snapshot.write() {
+            snap.clear();
+        }
         let Ok(mut st) = self.state.lock() else {
             return;
         };
         let keys: Vec<(Ipv4Addr, u16)> = st.listeners.keys().copied().collect();
-        for k in keys {
-            if let Some(mut active) = st.listeners.remove(&k) {
-                active.stop_and_join();
-            }
-        }
+        let stale_listeners: Vec<ActiveListener> = keys
+            .into_iter()
+            .filter_map(|k| st.listeners.remove(&k))
+            .collect();
+        stop_listeners_batch(stale_listeners);
         let aliases: Vec<Ipv4Addr> = st.active_aliases.drain().collect();
         for ip in aliases {
             let _ = self.loopback.remove_alias(ip);
         }
         st.id_to_ip.clear();
-        st.snapshot.clear();
         self.write_hosts_file(&[]);
     }
 
     fn snapshot_routes(&self) -> Vec<ActiveRouteInfo> {
-        self.state
-            .lock()
-            .map(|st| st.snapshot.clone())
+        self.snapshot
+            .read()
+            .map(|snap| snap.clone())
             .unwrap_or_default()
     }
 }
@@ -999,6 +1008,89 @@ mod tests {
 
         guest_thr.join().unwrap();
         tunnel_thr.join().unwrap();
+        let _ = fs::remove_file(&hosts_path);
+    }
+
+    #[test]
+    fn test_route_manager_rapid_service_churn_and_concurrent_snapshots() {
+        let hosts_path = std::env::temp_dir().join(format!(
+            "rsl-router-stress-hosts-{}",
+            std::process::id()
+        ));
+        fs::write(&hosts_path, "127.0.0.1 localhost\n").unwrap();
+
+        let mgr = Arc::new(RouteManager::new(
+            TunnelEndpoint::Tcp(SocketAddr::from(([127, 0, 0, 1], 1))),
+            hosts_path.clone(),
+            Box::new(NoopLoopbackBackend),
+        ));
+
+        // 4 concurrent snapshot reader threads (simulating rsl --routes + Deskbar polling)
+        // asserting that snapshot_routes() never blocks for >= 50ms even during heavy churn.
+        let stop_readers = Arc::new(AtomicBool::new(false));
+        let mut reader_handles = Vec::new();
+        for _ in 0..4 {
+            let mgr_c = Arc::clone(&mgr);
+            let stop_c = Arc::clone(&stop_readers);
+            reader_handles.push(thread::spawn(move || {
+                let mut reads = 0usize;
+                while !stop_c.load(Ordering::Acquire) {
+                    let t0 = Instant::now();
+                    let _ = mgr_c.snapshot_routes();
+                    assert!(
+                        t0.elapsed() < Duration::from_millis(50),
+                        "snapshot_routes() blocked for {:?}",
+                        t0.elapsed()
+                    );
+                    reads += 1;
+                    thread::sleep(Duration::from_millis(2));
+                }
+                reads
+            }));
+        }
+
+        // Rapidly create, restart, mutate, and tear down multi-service routes across 25 rounds.
+        for round in 0..25u16 {
+            let base_port = 41_000 + (round % 5) * 10;
+            let routes = vec![
+                RouteEntry {
+                    id: "vm".into(),
+                    names: vec![],
+                    target_ip: [127, 0, 0, 1],
+                    ports: vec![base_port],
+                },
+                RouteEntry {
+                    id: format!("svc{round:02}aaaaaa"),
+                    names: vec![format!("web-{round}")],
+                    target_ip: [172, 17, 0, 2],
+                    ports: vec![base_port + 1, base_port + 2],
+                },
+                RouteEntry {
+                    id: format!("api{round:02}bbbbbb"),
+                    names: vec![format!("api-{round}")],
+                    target_ip: [172, 17, 0, 3],
+                    ports: vec![base_port + 3],
+                },
+            ];
+            mgr.update_routes("ubuntu", &routes);
+            let snap = mgr.snapshot_routes();
+            assert_eq!(snap.len(), 3);
+
+            // Stop half the services and verify immediate update.
+            mgr.update_routes("ubuntu", &routes[..2]);
+            let snap2 = mgr.snapshot_routes();
+            assert_eq!(snap2.len(), 2);
+        }
+
+        mgr.clear_routes();
+        assert!(mgr.snapshot_routes().is_empty());
+
+        stop_readers.store(true, Ordering::Release);
+        for h in reader_handles {
+            let reads = h.join().unwrap();
+            assert!(reads > 0);
+        }
+
         let _ = fs::remove_file(&hosts_path);
     }
 }
