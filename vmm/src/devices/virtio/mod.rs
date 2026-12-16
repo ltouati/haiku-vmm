@@ -39,6 +39,7 @@ pub mod virtio_balloon;
 pub mod virtio_blk;
 pub mod virtio_console;
 pub mod virtio_fs;
+pub mod virtio_gpu;
 pub mod virtio_net;
 
 pub mod virtio_pci;
