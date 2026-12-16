@@ -64,6 +64,9 @@ jobs:
     name: Build & Publish RenkuOS x86_64 .hpkg
     needs: test-and-lint
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
     container:
       image: ghcr.io/renkuos/cross-compiler:x86_64-33d46bf5c300bd34cd07c596431e4545c754ac03
     steps:
@@ -71,6 +74,8 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install Rust nightly (build-std) & musl target
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
           set -euo pipefail
           apt-get update
@@ -84,7 +89,11 @@ jobs:
       - name: Build static Linux guest agent (rsl-agent)
         run: |
           set -euo pipefail
-          cargo build --release -p rsl-agent --target x86_64-unknown-linux-musl
+          if ! cargo build --release -p rsl-agent --target x86_64-unknown-linux-musl 2>&1 | tee /tmp/ci-musl.log; then
+            SUMMARY=$(grep -E "(error\[E|error: |--> )" /tmp/ci-musl.log | tail -n 15 | tr '\n' ' ')
+            echo "::error::rsl-agent musl build failed: ${SUMMARY}"
+            exit 1
+          fi
 
       - name: Cross-compile RSL host binaries for RenkuOS x86_64
         env:
@@ -93,17 +102,25 @@ jobs:
           HAIKU_AR: /bin/x86_64-unknown-haiku-ar
         run: |
           set -euo pipefail
-          RUSTFLAGS="-C linker=x86_64-unknown-haiku-gcc -C link-arg=-B/system/develop/lib -C link-arg=-L/system/develop/lib -C link-arg=-L/system/lib -C link-arg=-Wl,-rpath-link,/system/lib -C link-arg=-lroot -C link-arg=-lnetwork -C link-arg=-lbsd" \
-          cargo build --release -Z build-std=std,panic_abort \
-            --target x86_64-unknown-haiku \
-            -p vmm-cli -p rsl -p rsl-gui --bins
+          if ! RUSTFLAGS="-C linker=x86_64-unknown-haiku-gcc -C link-arg=-B/system/develop/lib -C link-arg=-L/system/develop/lib -C link-arg=-L/system/lib -C link-arg=-Wl,-rpath-link,/system/lib -C link-arg=-lroot -C link-arg=-lnetwork -C link-arg=-lbsd" \
+            cargo build --release -Z build-std=std,panic_abort \
+              --target x86_64-unknown-haiku \
+              -p vmm-cli -p rsl -p rsl-gui --bins 2>&1 | tee /tmp/ci-renku.log; then
+            SUMMARY=$(grep -E "(error\[E|error: |undefined reference|cannot find|panicked at|--> )" /tmp/ci-renku.log | tail -n 20 | tr '\n' ' ')
+            echo "::error::RenkuOS x86_64 cross-compile failed: ${SUMMARY}"
+            exit 1
+          fi
 
       - name: Package RenkuOS .hpkg & SHA-256 checksum
         env:
           RENKU_SYSROOT: /system
         run: |
           set -euo pipefail
-          python3 packaging/build_hpkg.py --no-kernel --output target/rsl-0.1.0-1-x86_64.hpkg
+          if ! python3 packaging/build_hpkg.py --no-kernel --output target/rsl-0.1.0-1-x86_64.hpkg 2>&1 | tee /tmp/ci-hpkg.log; then
+            SUMMARY=$(tail -n 15 /tmp/ci-hpkg.log | tr '\n' ' ')
+            echo "::error::build_hpkg.py failed: ${SUMMARY}"
+            exit 1
+          fi
           (cd target && sha256sum rsl-0.1.0-1-x86_64.hpkg > rsl-0.1.0-1-x86_64.hpkg.sha256)
           cat target/rsl-0.1.0-1-x86_64.hpkg.sha256
 
