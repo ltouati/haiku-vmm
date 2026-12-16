@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: MIT
 SUMMARY="Renku Subsystem for Linux (RSL) — NVMM hypervisor and WSL2/WSLg-style Linux subsystem"
 DESCRIPTION="RSL (Renku Subsystem for Linux) runs multi-core Linux CLI toolchains, \
-development servers, and native Wayland GUI applications seamlessly on RenkuOS/Haiku \
+development servers, and native Wayland GUI applications seamlessly on RenkuOS \
 using the NVMM hypervisor. Includes vmm-cli, rsld background supervisor, rsl multi-distro \
-CLI, native Haiku rsl-gui Wayland/audio bridge, rsl-tray Deskbar replicant with BeOS HVIF \
+CLI, native RenkuOS rsl-gui Wayland/audio bridge, rsl-tray Deskbar replicant with HVIF \
 icon, static Linux rsl-agent, bootstrap initramfs, and slim Linux 6.6.14 kernel."
-HOMEPAGE="https://github.com/ltouati/haiku-vmm"
-COPYRIGHT="2026 RenkuOS / Haiku VMM Contributors"
+HOMEPAGE="https://renkuos.org"
+COPYRIGHT="2026 RenkuOS Contributors"
 LICENSE="MIT"
 REVISION="1"
 SOURCE_URI="https://github.com/ltouati/haiku-vmm/archive/refs/heads/main.tar.gz"

@@ -35,7 +35,7 @@ When applying this skill, use the following instruction set as your core review 
 >    - Exact C/Rust FFI layout and alignment (`#[repr(C)]`, `#[repr(C, align(16))]` for FXSAVE/XSAVE, compile-time or unit-test `size_of` / offset checks) across `sys.rs` and native shims (e.g. `rsl-gui`).
 >    - Silent failure points, ignored errors, guest-triggerable `unwrap()`/`expect()` panics, or missing bounds checks on guest-controlled GPAs/GVAs, VirtIO descriptor chains, MMIO instruction decoding (all operand sizes and immediate kinds), and cross-page GVA translation.
 >    - Hardware/spec fidelity: ACPI/DSDT AML `PkgLength` & checksums, MADT overrides, PCI config-space byte/word/dword writes (`0xCFC`), PS/2 `i8042` command/response framing, LAPIC/IOAPIC/PIT/CMOS semantics, VirtIO 1.0/legacy contracts, and PVClock wall/system-time contracts.
->    - OS & host resource lifetimes: POSIX/Haiku timers (`timer_delete`), `termios` restore (`VMIN = 1`, `VTIME = 0` on Haiku where `VMIN` aliases `VEOF`), mmap/SHM/fd cleanup, and `EINTR` / `B_INTERRUPTED` handling.
+>    - OS & host resource lifetimes: POSIX/RenkuOS timers (`timer_delete`), `termios` restore (`VMIN = 1`, `VTIME = 0` on RenkuOS where `VMIN` aliases `VEOF`), mmap/SHM/fd cleanup, and `EINTR` / `B_INTERRUPTED` handling.
 > 3. **Architecture (DRY, KISS & SOLID)**:
 >    - Duplicate sources of truth, speculative over-engineering, god functions/structs (e.g. monolithic boot/run loops), tight coupling, leaky abstractions, or violations of DRY, KISS, and SOLID principles.
 > 4. **Concurrency, Interrupts & State Synchronization**:

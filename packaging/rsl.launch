@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Haiku / RenkuOS user-session launch_daemon service for RSL (Renku Subsystem for Linux).
+# RenkuOS user-session launch_daemon service for RSL (Renku Subsystem for Linux).
 # Installed to /boot/system/data/user_launch/rsl (via .hpkg) or
 # /boot/home/config/settings/launch/rsl (manual per-user install).
 

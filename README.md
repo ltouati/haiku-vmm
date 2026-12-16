@@ -1,33 +1,33 @@
-# Haiku VMM & RSL — Renku Subsystem for Linux
+# Renku VMM & RSL — Renku Subsystem for Linux
 
-A fast, modern **Rust NVMM Virtual Machine Monitor** (`vmm` / `vmm-cli`) and **WSL2/WSLg-style Linux subsystem** (`rsl` — *Renku Subsystem for Linux*) for **Haiku** and **RenkuOS** (`x86_64`).
+A fast, modern **Rust NVMM Virtual Machine Monitor** (`vmm` / `vmm-cli`) and **WSL2/WSLg-style Linux subsystem** (`rsl` — *Renku Subsystem for Linux*) built for **RenkuOS** (`x86_64`).
 
-Run full multi-core Linux CLI toolchains, development servers, and **native Wayland GUI applications (including Google Chrome)** side-by-side with native Haiku apps — with ~1-second cold boots, thin-provisioned QCOW2 disks, zero-copy IVSHMEM framebuffers, bidirectional clipboard & keyboard layout sync, and a native BeOS/Haiku Deskbar tray controller.
+Run full multi-core Linux CLI toolchains, development servers, and **native Wayland GUI applications (including Google Chrome)** side-by-side with native RenkuOS apps — with ~1-second cold boots, thin-provisioned QCOW2 disks, zero-copy IVSHMEM framebuffers, bidirectional clipboard & keyboard layout sync, and a native RenkuOS Deskbar tray controller.
 
 ---
 
-## Screenshots (Bare-Metal RenkuOS/Haiku on Intel VMX)
+## Screenshots (Bare-Metal RenkuOS on Intel VMX)
 
-### Linux Google Chrome Running Natively in a Haiku `BWindow` + Deskbar VM Control Popup
+### Linux Google Chrome Running Natively in a RenkuOS `BWindow` + Deskbar VM Control Popup
 ![Google Chrome running via RSL Wayland-to-BWindow bridge alongside the RSL Linux VM Deskbar popup](docs/images/rsl-chrome-desktop.png)
 
 ### `rsl` CLI (Linux 6.6.14 SMP, 4 vCPUs, Host `/mnt/boot` Mount) + VM Configuration Popup
 ![RSL terminal session showing Linux 6.6.14 SMP and host /mnt/boot access next to the RSL Linux VM popup](docs/images/rsl-terminal-and-popup.png)
 
-### Native BeOS HVIF Deskbar Tray Icon (Live Running / Paused / Stopped Status Badges)
-![BeOS HVIF isometric cube icon in Haiku Deskbar showing Running (Green), Paused (Amber), and Stopped (Gray) states](docs/images/rsl-deskbar-tray-states.png)
+### Native HVIF Deskbar Tray Icon (Live Running / Paused / Stopped Status Badges)
+![HVIF isometric cube icon in RenkuOS Deskbar showing Running (Green), Paused (Amber), and Stopped (Gray) states](docs/images/rsl-deskbar-tray-states.png)
 
 ---
 
 ## Key Features
 
 ### Hypervisor & Virtual Devices (`vmm`, `vmm-cli`, `qcow2`)
-- **Hardware-accelerated x86_64 virtualization** on Haiku's NVMM hypervisor (both **AMD SVM** and **Intel VMX**).
+- **Hardware-accelerated x86_64 virtualization** on RenkuOS's NVMM hypervisor (both **AMD SVM** and **Intel VMX**).
 - **Multi-vCPU SMP** (`--cpus 1..=15`) with full `INIT`/`SIPI`, per-vCPU LAPIC MMIO/MSR, CPUID topology, and PCI **MSI-X** (`nvmm_vlapic_msi`).
 - **Modern VirtIO 1.0 PCI MMIO devices**:
   - `VirtIO-Blk` (async MSI-X + `VIRTIO_BLK_F_DISCARD`) with pure-Rust **thin-provisioned QCOW2 v2/v3** disks (`64 KiB` clusters + online `fstrim` tail compaction).
   - `VirtIO-9P` (`9P2000.L` symlink-jailed host `/boot` sharing with host UID/GID remapping) and `VirtIO-FS` (FUSE v7).
-  - `VirtIO-Net` 1.0 (`smoltcp` user-mode NAT with TX checksum offload + dynamic `--net-ctl` port forwarding, or Haiku TAP bridging).
+  - `VirtIO-Net` 1.0 (`smoltcp` user-mode NAT with TX checksum offload + dynamic `--net-ctl` port forwarding, or RenkuOS TAP bridging).
   - `VirtIO-Vsock` (`CID=3`, zero-network guest↔host transport) and `VirtIO-Balloon` (Free Page Reporting + live `--balloon-ctl`).
   - Native `--cloud-init` auto-generated ISO9660 CIDATA seed disk (`/dev/vdb`).
 - **32 MiB IVSHMEM PCI BAR** (`1AF4:1110`, Slot 11) for zero-copy GUI framebuffer transfers.
@@ -35,23 +35,23 @@ Run full multi-core Linux CLI toolchains, development servers, and **native Wayl
 
 ### Renku Subsystem for Linux (`rsl`, `rsld`, `rsl-agent`, `rsl-gui`)
 - **Zero-friction WSL2 UX**: Lazy VM boot (~1s with the slim Linux 6.6.14 kernel), multiplexed interactive PTY & piped commands, non-root Linux user matching the host UID/GID, automatic `/boot` ↔ `/mnt/boot` CWD translation, automatic `localhost` port forwarding, and idle ACPI S5 auto-shutdown.
-- **First-boot auto-provisioning**: Automatically fetches the latest Ubuntu or Alpine base rootfs, formats a sparse 64 GiB QCOW2 disk, installs `/sbin/rsl-agent`, and resizes online.
+- **First-boot auto-provisioning**: Automatically fetches the latest Ubuntu, Debian, or Alpine base rootfs, formats a sparse 64 GiB QCOW2 disk, installs `/sbin/rsl-agent`, and resizes online.
 - **WSLg-style Wayland GUI Bridge (`rsl-gui` + `rsl-agent`)**:
-  - Pure-Rust in-guest Wayland compositor (`wl_shm`, `xdg-shell`, `xdg_positioner` popups/context menus, subsurfaces) paired with a Rust Haiku `libbe.so` desktop bridge.
+  - Pure-Rust in-guest Wayland compositor (`wl_shm`, `xdg-shell`, `xdg_positioner` popups/context menus, subsurfaces) paired with a native RenkuOS `libbe.so` desktop bridge.
   - Zero-copy IVSHMEM framebuffer + `FrameAck` pacing (**240+ FPS @ 720p**, **210+ FPS @ 900p** on bare-metal Intel VMX).
   - **Bidirectional clipboard sharing** (`BClipboard` ↔ `wl_data_device`) and **live keyboard layout sync** (`get_key_map()` → XKB, including AZERTY/dead keys).
 - **Guest ↔ Host Shell & Media Interop (over `VirtIO-Vsock`)**:
-  - `haiku-open` / `renku-open` / `xdg-open` opens URLs and `/mnt/boot/...` files natively in Haiku `/bin/open`.
-  - `haiku-run` / `renku-run` executes Haiku host binaries from inside Linux shells with automatic `/mnt/boot` → `/boot` path translation.
-  - `rsl-clip` / `wl-copy` / `wl-paste` provides headless CLI clipboard access to Haiku `BClipboard`.
-  - `rsl-audio-play` + `/etc/asound.conf` streams stereo 48 kHz S16LE PCM audio to Haiku's Media Kit (`BSoundPlayer`).
+  - `renku-open` / `xdg-open` opens URLs and `/mnt/boot/...` files natively in RenkuOS `/bin/open`.
+  - `renku-run` executes RenkuOS host binaries from inside Linux shells with automatic `/mnt/boot` → `/boot` path translation.
+  - `rsl-clip` / `wl-copy` / `wl-paste` provides headless CLI clipboard access to RenkuOS `BClipboard`.
+  - `rsl-audio-play` + `/etc/asound.conf` streams stereo 48 kHz S16LE PCM audio to RenkuOS's Media Kit (`BSoundPlayer`).
 - **Multi-Distro Management & Zero-Config Startup**:
   - `rsl --list`, `rsl -d <distro>`, `rsl --set-default`, `rsl --install <ubuntu|alpine|debian>`, `rsl --import`, `rsl --export`, `rsl --unregister`, plus a live **Distribution** selector dropdown in the Deskbar popup.
-  - Zero-flag `rsld` auto-discovery, lazy `rsld` auto-spawn from `rsl`, Haiku `launch_daemon` service ([packaging/rsl.launch](packaging/rsl.launch)), HaikuPorts recipe ([packaging/rsl-0.1.0.recipe](packaging/rsl-0.1.0.recipe)), and `.hpkg` builder ([packaging/build_hpkg.py](packaging/build_hpkg.py)).
-- **Native BeOS/Haiku Desktop Integration**:
+  - Zero-flag `rsld` auto-discovery, lazy `rsld` auto-spawn from `rsl`, RenkuOS `launch_daemon` user service ([packaging/rsl.launch](packaging/rsl.launch)), package recipe ([packaging/rsl-0.1.0.recipe](packaging/rsl-0.1.0.recipe)), and `.hpkg` builder ([packaging/build_hpkg.py](packaging/build_hpkg.py)).
+- **Native RenkuOS Desktop Integration**:
   - Custom **HVIF vector icon (`BEOS:ICON`)** embedded in `rsl-gui` and `rsl-tray`.
   - **Deskbar tray replicant (`rsl-tray`)** with live status indicator (**Green** Running, **Amber** Paused, **Gray** Stopped), right-click quick actions menu, and left-click **VM Configuration & Control Popup** (Memory & CPU Core sliders, Idle timeout, Networking/Balloon/Host-Share/GUI toggles, `Start`, `Pause`/`Resume`, `Restart`, `Stop`, `Save`, and `Apply & Restart`).
-  - Automatic Deskbar application shortcuts synced from Linux `.desktop` entries.
+  - Automatic Deskbar application shortcuts synced from Linux `.desktop` entries, with native RenkuOS cold-boot notifications and missing-app error alerts.
 
 ---
 
@@ -59,13 +59,13 @@ Run full multi-core Linux CLI toolchains, development servers, and **native Wayl
 
 ```mermaid
 flowchart LR
-    subgraph HaikuHost["Haiku / RenkuOS Host"]
+    subgraph RenkuHost["RenkuOS Host"]
         CLI["Terminal: rsl [cmd]"]
         TRAY["Deskbar Tray (rsl-tray)"]
         GUI["rsl-gui (Rust + libbe.so)"]
         RSLD["rsld (VM Supervisor)"]
         VMM["vmm-cli (NVMM VMM)"]
-        BFS["Haiku BFS (/boot)"]
+        BFS["RenkuOS BFS (/boot)"]
     end
 
     subgraph LinuxGuest["Linux 6.6.14 Guest (1..=15 vCPUs, MSI-X)"]
@@ -99,13 +99,13 @@ flowchart LR
 | [`linux-loader`](linux-loader/) | Linux ELF / bzImage kernel loader and boot parameter builder |
 | [`vmm-bench`](vmm-bench/) | Performance and stress benchmark suite |
 | [`rsl-proto`](rsl-proto/) | Framed binary protocol shared by `rsld`, `rsl`, `rsl-agent`, and `rsl-gui` |
-| [`rsl-agent`](rsl-agent/) | Static Linux musl guest init, session multiplexer, port watcher, and Wayland compositor |
-| [`rsl-gui`](rsl-gui/) | Native Haiku GUI renderer, BeOS HVIF icon resources, `rsl-tray` Deskbar replicant, and VM Config Popup |
-| [`rsl`](rsl/) | `rsld` background daemon, `rsl` CLI, auto-provisioning engine, and Deskbar shortcut manager |
+| [`rsl-agent`](rsl-agent/) | Static Linux musl guest init, session multiplexer, port watcher, interop shims, and Wayland compositor |
+| [`rsl-gui`](rsl-gui/) | Native RenkuOS GUI renderer, HVIF icon resources, `rsl-tray` Deskbar replicant, audio bridge, and VM Config Popup |
+| [`rsl`](rsl/) | `rsld` background daemon, `rsl` CLI, auto-provisioning engine, multi-distro registry, and Deskbar shortcut manager |
 
 ---
 
-## Quick Start (On Haiku / RenkuOS)
+## Quick Start (On RenkuOS)
 
 ### 1. Start the RSL Daemon (auto-provisions Ubuntu on first boot)
 ```sh
@@ -116,21 +116,21 @@ flowchart LR
   --cpus 4 --memory 2048 \
   --vsock --balloon --gui
 ```
-When started with `--gui`, `rsld` launches `rsl-gui --deskbar`, which automatically adds the **RSL** isometric cube icon to the Deskbar tray.
+Or run `./rsld` with zero flags to auto-discover the kernel and launch your default registered distribution. When GUI mode is enabled, `rsld` launches `rsl-gui --deskbar`, which automatically adds the **RSL** isometric cube icon to the Deskbar tray.
 
 ### 2. Run Linux Commands, Shells & GUI Apps
 ```sh
-# Open an interactive Linux shell in your current Haiku directory (/mnt/boot/...)
+# Open an interactive Linux shell in your current RenkuOS directory (/mnt/boot/...)
 ./rsl
 
 # Run a command directly
 ./rsl -- uname -a
 
-# Launch a Linux Wayland GUI app natively on your Haiku desktop
+# Launch a Linux Wayland GUI app natively on your RenkuOS desktop
 ./rsl -- google-chrome --ozone-platform=wayland --no-sandbox --disable-gpu
 
-# Sync installed Linux .desktop apps into Haiku Deskbar shortcuts
-./rsl --sync-shortcuts
+# Sync installed Linux .desktop apps into RenkuOS Deskbar shortcuts
+./rsl --sync-shortcuts --prune
 ```
 
 ### 3. Manage Distributions & VMs (Deskbar Tray or CLI)
@@ -152,11 +152,11 @@ Click the **RSL** cube icon in the Deskbar tray to switch distributions, adjust 
 ./rsl --shutdown
 ```
 
-### 4. Haiku ↔ Linux Shell & Media Interop (Inside Linux)
+### 4. RenkuOS ↔ Linux Shell & Media Interop (Inside Linux)
 ```sh
-haiku-open https://renkuos.org
-haiku-open /mnt/boot/home/notes.txt
-haiku-run uname -a
+renku-open https://renkuos.org
+renku-open /mnt/boot/home/notes.txt
+renku-run uname -a
 printf "hello RenkuOS" | rsl-clip
 rsl-clip --get
 ```
@@ -177,22 +177,22 @@ cargo clippy --no-deps -p qcow2 -p rsl-proto -p rsl -p rsl-gui -p rsl-agent --al
 cargo test -p qcow2 -p rsl-proto -p rsl -p rsl-gui -p rsl-agent
 ```
 
-### Cross-Compile for Haiku (`x86_64-unknown-haiku`)
-With a Haiku x86_64 cross-toolchain built in `$HAIKU_NVMM`:
+### Cross-Compile for RenkuOS (`x86_64`)
+RenkuOS currently uses the `x86_64-unknown-haiku` Rust/GCC cross-compilation target triple. With a RenkuOS x86_64 cross-toolchain built in `$RENKU_SYSROOT`:
 ```bash
-HAIKU_NVMM=/path/to/haiku-nvmm
-HAIKU_GCC=$HAIKU_NVMM/generated.x86_64/cross-tools-x86_64/bin/x86_64-unknown-haiku-gcc
-DEVEL_LIB=$HAIKU_NVMM/generated.x86_64/objects/haiku/x86_64/packaging/packages_build/regular/hpkg_-haiku_devel.hpkg/contents/develop/lib
-SYS_LIB=$HAIKU_NVMM/generated.x86_64/objects/haiku/x86_64/packaging/packages_build/regular/hpkg_-haiku.hpkg/contents/lib
-GCC_LIB=$HAIKU_NVMM/generated.x86_64/build_packages/gcc_syslibs-13.3.0_2023_08_10-6-x86_64/lib
-XRES=$HAIKU_NVMM/generated.x86_64/objects/linux/x86_64/release/tools/xres
+RENKU_SYSROOT=/path/to/renku-source
+RENKU_GCC=$RENKU_SYSROOT/generated.x86_64/cross-tools-x86_64/bin/x86_64-unknown-haiku-gcc
+DEVEL_LIB=$RENKU_SYSROOT/generated.x86_64/objects/haiku/x86_64/packaging/packages_build/regular/hpkg_-haiku_devel.hpkg/contents/develop/lib
+SYS_LIB=$RENKU_SYSROOT/generated.x86_64/objects/haiku/x86_64/packaging/packages_build/regular/hpkg_-haiku.hpkg/contents/lib
+GCC_LIB=$RENKU_SYSROOT/generated.x86_64/build_packages/gcc_syslibs-13.3.0_2023_08_10-6-x86_64/lib
+XRES=$RENKU_SYSROOT/generated.x86_64/objects/linux/x86_64/release/tools/xres
 
-RUSTFLAGS="-C linker=$HAIKU_GCC -C link-arg=-B$DEVEL_LIB -C link-arg=-L$DEVEL_LIB -C link-arg=-L$SYS_LIB -C link-arg=-L$GCC_LIB -C link-arg=-L$(pwd) -C link-arg=-lroot -C link-arg=-lnetwork -C link-arg=-lbsd" \
+RUSTFLAGS="-C linker=$RENKU_GCC -C link-arg=-B$DEVEL_LIB -C link-arg=-L$DEVEL_LIB -C link-arg=-L$SYS_LIB -C link-arg=-L$GCC_LIB -C link-arg=-L$(pwd) -C link-arg=-lroot -C link-arg=-lnetwork -C link-arg=-lbsd" \
   cargo +nightly build --release -Z build-std=std,panic_abort \
   --target x86_64-unknown-haiku \
   --bin vmm-cli --bin rsld --bin rsl --bin rsl-gui
 
-# Attach BeOS HVIF icon + app signature resources to rsl-gui
+# Attach HVIF icon + app signature resources to rsl-gui
 $XRES -o target/x86_64-unknown-haiku/release/rsl-gui \
          target/x86_64-unknown-haiku/release/rsl_icon.rsrc
 ```
@@ -218,12 +218,12 @@ python3 scripts/test_qcow2_provision_qemu.py
 
 - [x] NVMM AMD SVM & Intel VMX hypervisor, multi-vCPU SMP (`--cpus 1..=15`), PCI MSI-X
 - [x] Modern VirtIO 1.0 (`blk`, `9p`, `fs`, `net`, `vsock`, `balloon`, `cidata`) & thin QCOW2 with online `fstrim`
-- [x] `rsld` / `rsl` daemon, non-root host-matched user, auto port forwarding, first-boot Ubuntu/Alpine provisioning
-- [x] Rust `rsl-gui` Wayland-to-`BWindow` bridge, 32 MiB IVSHMEM zero-copy (240+ FPS), bidirectional clipboard, live Haiku keymap sync, Google Chrome support
-- [x] BeOS HVIF vector icon, Deskbar tray replicant (`rsl-tray`), and live VM Configuration & Control Popup
-- [x] `haiku-open` / `xdg-open` URL & file opener, `haiku-run` host command bridge, `rsl-clip` CLI clipboard, and Haiku Media Kit (`BSoundPlayer`) audio bridge
+- [x] `rsld` / `rsl` daemon, non-root host-matched user, auto port forwarding, first-boot Ubuntu/Debian/Alpine provisioning
+- [x] Rust `rsl-gui` Wayland-to-`BWindow` bridge, 32 MiB IVSHMEM zero-copy (240+ FPS), bidirectional clipboard, live RenkuOS keymap sync, Google Chrome support
+- [x] HVIF vector icon, Deskbar tray replicant (`rsl-tray`), and live VM Configuration & Control Popup
+- [x] `renku-open` / `xdg-open` URL & file opener, `renku-run` host command bridge, `rsl-clip` CLI clipboard, and RenkuOS Media Kit (`BSoundPlayer`) audio bridge
 - [x] Multi-distro registry (`rsl --list`, `rsl -d <distro>`, `--install`, `--import`, `--export`, `--unregister`) & Deskbar popup distro selector
-- [x] Zero-config lazy `rsld` auto-spawn, Haiku `launch_daemon` job, HaikuPorts `.recipe`, and `.hpkg` package builder
+- [x] Zero-config lazy `rsld` auto-spawn, RenkuOS `launch_daemon` user job, `.recipe`, and `.hpkg` package builder
 - [ ] Phase 7 (Stretch): `VirtIO-GPU` + VirGL / Venus hardware GPU acceleration
 
 ---
