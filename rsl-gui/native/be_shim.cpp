@@ -667,14 +667,7 @@ public:
                          IsActive() ? 1 : 0);
     }
 
-    void WindowActivated(bool active) override {
-        if (active) cb_.on_keymap_changed(cb_.user_data);
-        BRect b = Bounds();
-        cb_.on_configure(cb_.user_data, wid_,
-                         static_cast<uint32_t>(std::max(1.0f, b.Width() + 1.0f)),
-                         static_cast<uint32_t>(std::max(1.0f, b.Height() + 1.0f)),
-                         active ? 1 : 0);
-    }
+    void WindowActivated(bool active) override;
 
     bool QuitRequested() override;
 
@@ -1480,6 +1473,7 @@ public:
             if (windows_.size() < kMaxWindows) {
                 windows_[wid] = msgr;
                 window_titles_[wid] = safe_title;
+                focused_wid_ = wid;
                 inserted = true;
             }
         }
@@ -1504,6 +1498,9 @@ public:
                     windows_.erase(it);
                     window_titles_.erase(wid);
                     window_icons_.erase(wid);
+                    if (focused_wid_ == wid) {
+                        focused_wid_ = windows_.empty() ? 0 : windows_.begin()->first;
+                    }
                     erased = true;
                 }
             }
@@ -1637,6 +1634,18 @@ private:
         return label;
     }
 
+    void NoteWindowFocused(uint32_t wid) {
+        bool changed = false;
+        {
+            std::lock_guard<std::mutex> lock(win_mu_);
+            if (windows_.find(wid) != windows_.end() && focused_wid_ != wid) {
+                focused_wid_ = wid;
+                changed = true;
+            }
+        }
+        if (changed) SyncDeskbarTaskbar();
+    }
+
     void SyncDeskbarTaskbar() {
         std::string desired;
         WindowIconData desired_icon;
@@ -1644,35 +1653,29 @@ private:
         {
             std::lock_guard<std::mutex> lock(win_mu_);
             if (!windows_.empty()) {
-                bool mixed_apps = false;
-                bool icon_conflict = false;
-                uint64_t common_hash = 0;
-                uint32_t icon_wid = 0;
-                for (const auto& kv : windows_) {
-                    auto tit = window_titles_.find(kv.first);
-                    std::string app = ExtractAppLabel(tit != window_titles_.end() ? tit->second : "");
-                    if (desired.empty()) {
-                        desired = app;
-                    } else if (desired != app) {
-                        desired = "Linux Apps";
-                        mixed_apps = true;
-                    }
-                    auto iit = window_icons_.find(kv.first);
-                    if (iit != window_icons_.end()) {
-                        if (common_hash == 0) {
-                            common_hash = iit->second.hash;
-                            icon_wid = kv.first;
-                        } else if (common_hash != iit->second.hash) {
-                            icon_conflict = true;
-                        }
-                    }
-                }
+                // Prefer the currently focused Linux window's app name and icon so
+                // switching between concurrent Linux apps (e.g. Chrome + VS Code)
+                // updates the Deskbar taskbar label & RGBA icon live instead of
+                // losing the icon under a generic "Linux Apps" placeholder.
+                uint32_t primary_wid = (focused_wid_ != 0 && windows_.find(focused_wid_) != windows_.end())
+                                           ? focused_wid_
+                                           : windows_.begin()->first;
+                auto tit = window_titles_.find(primary_wid);
+                desired = ExtractAppLabel(tit != window_titles_.end() ? tit->second : "");
                 if (desired.empty()) desired = "Linux Apps";
-                if (!mixed_apps && !icon_conflict && common_hash != 0) {
-                    auto iit = window_icons_.find(icon_wid);
-                    if (iit != window_icons_.end()) {
-                        desired_icon = iit->second;
-                        has_icon = true;
+
+                auto iit = window_icons_.find(primary_wid);
+                if (iit != window_icons_.end()) {
+                    desired_icon = iit->second;
+                    has_icon = true;
+                } else {
+                    for (const auto& kv : windows_) {
+                        auto it = window_icons_.find(kv.first);
+                        if (it != window_icons_.end()) {
+                            desired_icon = it->second;
+                            has_icon = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -1738,6 +1741,7 @@ private:
     std::unordered_map<uint32_t, BMessenger> windows_;
     std::unordered_map<uint32_t, std::string> window_titles_;
     std::unordered_map<uint32_t, WindowIconData> window_icons_;
+    uint32_t focused_wid_ = 0;
     std::mutex taskbar_mu_;
     std::string taskbar_label_;
     uint64_t taskbar_icon_hash_ = 0;
@@ -1753,6 +1757,18 @@ private:
     bool watching_clipboard_ = false;
     bool deskbar_installed_ = false;
 };
+
+void ShimWindow::WindowActivated(bool active) {
+    if (active) {
+        cb_.on_keymap_changed(cb_.user_data);
+        if (app_ != nullptr) app_->NoteWindowFocused(wid_);
+    }
+    BRect b = Bounds();
+    cb_.on_configure(cb_.user_data, wid_,
+                     static_cast<uint32_t>(std::max(1.0f, b.Width() + 1.0f)),
+                     static_cast<uint32_t>(std::max(1.0f, b.Height() + 1.0f)),
+                     active ? 1 : 0);
+}
 
 bool ShimWindow::QuitRequested() {
     if (force_close_) return true;
