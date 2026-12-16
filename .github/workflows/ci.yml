@@ -39,7 +39,14 @@ jobs:
             ${{ runner.os }}-cargo-
 
       - name: Run unit & integration tests
-        run: cargo test --workspace
+        run: |
+          set -o pipefail
+          rustc --version
+          if ! cargo test --workspace -- --nocapture 2>&1 | tee /tmp/ci-test.log; then
+            SUMMARY=$(grep -E "(FAILED|panicked at|error\[E|error: )" /tmp/ci-test.log | tail -n 20 | tr '\n' ' ')
+            echo "::error::cargo test failed: ${SUMMARY}"
+            exit 1
+          fi
 
       - name: Run Clippy on VMM and RSL crates
         run: |
