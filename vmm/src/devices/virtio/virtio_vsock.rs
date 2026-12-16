@@ -52,12 +52,12 @@ pub const VIRTIO_VSOCK_SHUTDOWN_RCV: u32 = 1;
 pub const VIRTIO_VSOCK_SHUTDOWN_SEND: u32 = 2;
 
 const VSOCK_HDR_LEN: usize = 44;
-const VSOCK_QUEUE_SIZE: u16 = 256;
+const VSOCK_QUEUE_SIZE: u16 = 512;
 const HOST_BUF_ALLOC: u32 = 1_048_576;
 const MAX_RX_PAYLOAD: usize = 4096;
 const MAX_TX_PACKET_BYTES: usize = VSOCK_HDR_LEN + 65536;
-const MAX_PENDING_TX_PKTS: usize = 512;
-const MAX_PENDING_RX_DATA_PKTS: usize = 128;
+const MAX_PENDING_TX_PKTS: usize = 1024;
+const MAX_PENDING_RX_DATA_PKTS: usize = 256;
 const MAX_VSOCK_CONNS: usize = 64;
 const MAX_PENDING_HANDSHAKES: usize = 16;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -451,7 +451,7 @@ impl<B: HypervisorBackend> VirtioVsockDevice<B> {
         let irq_line = state.irq_line;
         let level_trigger = state.level_trigger;
         let injector = state.injector.clone();
-        signal_virtio_queue_interrupt(
+        let delivered_msix = signal_virtio_queue_interrupt(
             &mut state.config,
             msix.as_ref(),
             queue_idx,
@@ -459,7 +459,9 @@ impl<B: HypervisorBackend> VirtioVsockDevice<B> {
             irq_line,
             level_trigger,
         );
-        if let Some(inj) = injector {
+        if !delivered_msix
+            && let Some(inj) = injector
+        {
             let _ = inj.kick();
         }
     }
@@ -883,6 +885,22 @@ impl<B: HypervisorBackend> VirtioVsockDevice<B> {
                             ));
                         }
                         break;
+                    }
+                    // Proactively request credit update once half the guest receive window is in flight
+                    // so the update arrives before the pipeline stalls at credit == 0.
+                    if !conn.credit_requested
+                        && conn.peer_buf_alloc > 0
+                        && credit <= (conn.peer_buf_alloc as usize) / 2
+                    {
+                        conn.credit_requested = true;
+                        out_rx.push(Self::make_ctrl_pkt(
+                            guest_cid,
+                            conn.host_port,
+                            conn.guest_port,
+                            VIRTIO_VSOCK_OP_CREDIT_REQUEST,
+                            0,
+                            conn.fwd_cnt,
+                        ));
                     }
                     let max_read = credit.min(MAX_RX_PAYLOAD);
                     match conn.stream.read(&mut read_buf[..max_read]) {

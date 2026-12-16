@@ -244,6 +244,7 @@ pub fn signal_config_change_interrupt<B: HypervisorBackend>(
 
 /// Signal a VirtIO virtqueue used-ring interrupt, routing through MSI-X if enabled
 /// and cleanly falling back to legacy INTx + `ISR_CFG` otherwise.
+/// Returns `true` when delivered via MSI-X (which already wakes the target vCPU).
 pub fn signal_virtio_queue_interrupt<B: HypervisorBackend>(
     config: &mut VirtioConfig<Queue>,
     msix: Option<&Arc<msix::MsixConfig>>,
@@ -251,30 +252,33 @@ pub fn signal_virtio_queue_interrupt<B: HypervisorBackend>(
     pic: Option<&Arc<Mutex<Pic<B>>>>,
     irq_line: u8,
     level_trigger: bool,
-) {
+) -> bool {
     if let Some(m) = msix
         && m.trigger_queue(queue_idx)
     {
-        return;
+        return true;
     }
     signal_guest_interrupt(config, pic, irq_line, level_trigger);
+    false
 }
 
 /// Signal a VirtIO configuration-change interrupt, routing through MSI-X if enabled
 /// and cleanly falling back to legacy INTx + `ISR_CFG` bit 1 otherwise.
+/// Returns `true` when delivered via MSI-X (which already wakes the target vCPU).
 pub fn signal_virtio_config_interrupt<B: HypervisorBackend>(
     config: &mut VirtioConfig<Queue>,
     msix: Option<&Arc<msix::MsixConfig>>,
     pic: Option<&Arc<Mutex<Pic<B>>>>,
     irq_line: u8,
     level_trigger: bool,
-) {
+) -> bool {
     if let Some(m) = msix
         && m.trigger_config()
     {
-        return;
+        return true;
     }
     signal_config_change_interrupt(config, pic, irq_line, level_trigger);
+    false
 }
 
 pub fn default_signal_interrupt<B: HypervisorBackend>(

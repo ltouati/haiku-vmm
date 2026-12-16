@@ -6,7 +6,7 @@
 //! probes modern-only devices (`VirtIO-Vsock`, `VirtIO-Balloon`, 64-bit features) cleanly
 //! using INTx + `ISR_CFG` without requiring kernel MSI-X support.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 use std::sync::atomic::Ordering;
 
 use log::debug;
@@ -277,7 +277,7 @@ where
         }
     }
 
-    fn write_config(&mut self, offset: u32, val: u32, _len: usize, _io_mgr: &Mutex<IoManager>) {
+    fn write_config(&mut self, offset: u32, val: u32, _len: usize, _io_mgr: &RwLock<IoManager>) {
         match offset {
             0x04 => {
                 self.command = (val & 0xFFFF) as u16;
@@ -709,6 +709,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     use std::borrow::{Borrow, BorrowMut};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -795,7 +796,7 @@ mod tests {
             0xE000_8000,
             Box::new(move || acked_c.store(true, Ordering::SeqCst)),
         );
-        let io_mgr = Mutex::new(IoManager::new());
+        let io_mgr = RwLock::new(IoManager::new());
 
         // 1. Vendor 0x1AF4, Modern Device ID 0x1040 + 19 = 0x1053, Revision 1, Cap-list bit set
         assert_eq!(pci.read_config(0x00, 4), (0x1053 << 16) | 0x1AF4);
@@ -930,7 +931,7 @@ mod tests {
             Box::new(|| {}),
             Some(Arc::clone(&msix)),
         );
-        let io_mgr = Mutex::new(IoManager::new());
+        let io_mgr = RwLock::new(IoManager::new());
         let base = MmioAddress(0xE000_8000);
 
         // 1. Walk PCI capability chain: 4 VirtIO VNDR caps + 1 MSI-X cap (0x11)

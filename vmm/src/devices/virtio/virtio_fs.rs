@@ -48,11 +48,11 @@ use crate::telemetry::VmmTelemetry;
 pub const VIRTIO_FS_HIPRIO_Q: usize = 0;
 pub const VIRTIO_FS_REQUEST_Q: usize = 1;
 
-const FS_QUEUE_SIZE: u16 = 128;
+const FS_QUEUE_SIZE: u16 = 256;
 const MAX_REQ_BYTES: usize = 1024 * 1024 + 4096;
 const MAX_IO_BYTES: usize = 1024 * 1024;
-const MAX_WRITE_ADVERTISED: u32 = 128 * 1024;
-const MAX_PAGES_ADVERTISED: u16 = 32;
+const MAX_WRITE_ADVERTISED: u32 = 256 * 1024;
+const MAX_PAGES_ADVERTISED: u16 = 64;
 const MAX_INODES: usize = 65_536;
 const MAX_OPEN_HANDLES: usize = 4_096;
 
@@ -139,7 +139,25 @@ impl FsServerState {
         if !Self::is_valid_name(name) {
             return Err(LINUX_EPERM);
         }
+        if parent_id == FUSE_ROOT_ID {
+            // `self.root_dir` was canonicalized at construction time and has no intermediate components.
+            return Ok(self.root_dir.join(name));
+        }
         let parent_path = self.path_for_node(parent_id)?;
+        if !parent_path.starts_with(&self.root_dir) {
+            return Err(LINUX_EPERM);
+        }
+        if parent_path.parent() == Some(self.root_dir.as_path()) {
+            // Depth-1 directory: only the leaf component lies below `root_dir`, so a single
+            // `lstat` (`symlink_metadata`) suffices to prove it is a real directory, not a symlink.
+            let parent_meta =
+                fs::symlink_metadata(&parent_path).map_err(|e| io_err_to_linux_errno(&e))?;
+            if !parent_meta.file_type().is_dir() {
+                return Err(LINUX_EPERM);
+            }
+            return Ok(parent_path.join(name));
+        }
+        // Depth >= 2: canonicalize to defend against any intermediate ancestor swapped to a symlink.
         let parent_canon = fs::canonicalize(&parent_path).map_err(|e| io_err_to_linux_errno(&e))?;
         if !parent_canon.starts_with(&self.root_dir) {
             return Err(LINUX_EPERM);
@@ -1231,7 +1249,7 @@ impl<B: HypervisorBackend> VirtioMmioDevice for VirtioFsDevice<B> {
 
         if needs_interrupt {
             let msix = state.msix.clone();
-            signal_virtio_queue_interrupt(
+            let delivered_msix = signal_virtio_queue_interrupt(
                 &mut state.config,
                 msix.as_ref(),
                 queue_idx,
@@ -1240,7 +1258,9 @@ impl<B: HypervisorBackend> VirtioMmioDevice for VirtioFsDevice<B> {
                 use_level,
             );
             drop(state);
-            if let Some(inj) = self.injector.as_ref() {
+            if !delivered_msix
+                && let Some(inj) = self.injector.as_ref()
+            {
                 let _ = inj.kick();
             }
         }
@@ -1446,6 +1466,33 @@ mod tests {
                 "opening symlink escaping root MUST fail"
             );
         }
+
+        // 5b. Security: swapping an intermediate ancestor directory (`root/a` in `root/a/b`) to
+        //     a symlink escaping root MUST be rejected on child lookup.
+        fs::create_dir_all(root.path().join("a/b")).unwrap();
+        let rep_a = dev
+            .handle_fuse_request(&make_req(FUSE_LOOKUP, 50, FUSE_ROOT_ID, b"a\0"))
+            .unwrap();
+        let node_a = FuseEntryOut::read_from(&rep_a[16..16 + size_of::<FuseEntryOut>()])
+            .unwrap()
+            .nodeid;
+        let rep_b = dev
+            .handle_fuse_request(&make_req(FUSE_LOOKUP, 51, node_a, b"b\0"))
+            .unwrap();
+        let node_b = FuseEntryOut::read_from(&rep_b[16..16 + size_of::<FuseEntryOut>()])
+            .unwrap()
+            .nodeid;
+        fs::create_dir_all(outside.path().join("b")).unwrap();
+        fs::write(outside.path().join("b/leak.txt"), b"LEAK").unwrap();
+        fs::remove_dir_all(root.path().join("a")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("a")).unwrap();
+        let rep_esc = dev
+            .handle_fuse_request(&make_req(FUSE_LOOKUP, 52, node_b, b"leak.txt\0"))
+            .unwrap();
+        assert!(
+            FuseOutHeader::read_from(&rep_esc[..16]).unwrap().error < 0,
+            "lookup through swapped intermediate ancestor symlink MUST fail"
+        );
 
         // 6. FUSE_FORGET produces NO reply (None)
         let forget_in = FuseForgetIn { nlookup: 1 };

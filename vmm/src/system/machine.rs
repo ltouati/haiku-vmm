@@ -6,7 +6,7 @@ use anyhow::{Result, anyhow};
 use log::debug;
 use std::cell::UnsafeCell;
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 use vm_device::device_manager::IoManager;
 use vm_memory::{
     Address, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion, MemoryRegionAddress,
@@ -15,7 +15,7 @@ use vm_memory::{
 /// A Virtual Machine instance.
 pub struct Machine<B: HypervisorBackend> {
     pub(crate) raw: UnsafeCell<B::MachineHandle>,
-    pub device_mgr: Arc<Mutex<IoManager>>,
+    pub device_mgr: Arc<RwLock<IoManager>>,
     pub(crate) backend: Arc<B>,
     ivshmem_backings: Vec<IvshmemHostBacking>,
 }
@@ -34,7 +34,7 @@ impl<B: HypervisorBackend> Machine<B> {
     pub fn new(raw: B::MachineHandle, backend: Arc<B>) -> Self {
         Self {
             raw: UnsafeCell::new(raw),
-            device_mgr: Arc::new(Mutex::new(IoManager::new())),
+            device_mgr: Arc::new(RwLock::new(IoManager::new())),
             backend,
             ivshmem_backings: Vec::new(),
         }

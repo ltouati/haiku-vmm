@@ -92,6 +92,8 @@ pub struct Qcow2Image {
     refcount_block_entries: u64,
     next_free_offset: u64,
     free_clusters: BTreeSet<u64>,
+    cluster_scratch: Vec<u8>,
+    dirty_since_flush: bool,
 }
 
 impl Qcow2Image {
@@ -244,6 +246,8 @@ impl Qcow2Image {
             refcount_block_entries,
             next_free_offset,
             free_clusters,
+            cluster_scratch: Vec::new(),
+            dirty_since_flush: false,
         })
     }
 
@@ -463,6 +467,7 @@ impl Qcow2Image {
         debug_assert_eq!(self.refcount_bits, 16);
         let byte_off = rfb_offset + (rfb_idx as u64) * 2;
         self.file.write_all_at(&value.to_be_bytes(), byte_off)?;
+        self.dirty_since_flush = true;
         Ok(())
     }
 
@@ -483,6 +488,7 @@ impl Qcow2Image {
             &entry.to_be_bytes(),
             self.l1_table_offset + (l1_idx as u64) * 8,
         )?;
+        self.dirty_since_flush = true;
         if self.l2_cache.len() >= MAX_L2_CACHE_ENTRIES
             && let Some(&evict_key) = self.l2_cache.keys().next()
         {
@@ -506,6 +512,7 @@ impl Qcow2Image {
         }
         if shrank {
             self.file.set_len(self.next_free_offset)?;
+            self.dirty_since_flush = true;
         }
         Ok(())
     }
@@ -617,6 +624,7 @@ impl Qcow2Image {
 
         if shrank {
             self.file.set_len(self.next_free_offset)?;
+            self.dirty_since_flush = true;
         }
         Ok(())
     }
@@ -668,6 +676,30 @@ impl Qcow2Image {
             }
             done += chunk_len;
         }
+        Ok(())
+    }
+
+    /// Write `chunk` at `in_cluster` inside a zero-initialized cluster at host `cluster_off`,
+    /// reusing `self.cluster_scratch` to avoid per-allocation 64 KiB heap churn.
+    fn write_zero_padded_cluster(
+        &mut self,
+        cluster_off: u64,
+        in_cluster: usize,
+        chunk: &[u8],
+    ) -> io::Result<()> {
+        let cs = self.cluster_size as usize;
+        if chunk.len() < cs {
+            if self.cluster_scratch.len() != cs {
+                self.cluster_scratch.resize(cs, 0);
+            } else {
+                self.cluster_scratch.fill(0);
+            }
+            self.cluster_scratch[in_cluster..in_cluster + chunk.len()].copy_from_slice(chunk);
+            self.file.write_all_at(&self.cluster_scratch, cluster_off)?;
+        } else {
+            self.file.write_all_at(chunk, cluster_off)?;
+        }
+        self.dirty_since_flush = true;
         Ok(())
     }
 
@@ -727,13 +759,7 @@ impl Qcow2Image {
                 let new_off = self.alloc_cluster()?;
                 // For partial-cluster writes, initialize the whole newly allocated cluster to zero
                 // so unwritten bytes read as zero rather than stale recycled bytes.
-                if chunk_len < self.cluster_size as usize {
-                    let mut full = vec![0u8; self.cluster_size as usize];
-                    full[in_cluster..in_cluster + chunk_len].copy_from_slice(chunk);
-                    self.file.write_all_at(&full, new_off)?;
-                } else {
-                    self.file.write_all_at(chunk, new_off)?;
-                }
+                self.write_zero_padded_cluster(new_off, in_cluster, chunk)?;
                 let new_entry = new_off | QCOW2_OFLAG_COPIED;
                 self.file
                     .write_all_at(&new_entry.to_be_bytes(), l2_off + (l2_idx as u64) * 8)?;
@@ -746,13 +772,7 @@ impl Qcow2Image {
                 if !existing_data_off.is_multiple_of(self.cluster_size) {
                     return Err(invalid_data("misaligned QCOW2 data cluster offset"));
                 }
-                if chunk_len < self.cluster_size as usize {
-                    let mut full = vec![0u8; self.cluster_size as usize];
-                    full[in_cluster..in_cluster + chunk_len].copy_from_slice(chunk);
-                    self.file.write_all_at(&full, existing_data_off)?;
-                } else {
-                    self.file.write_all_at(chunk, existing_data_off)?;
-                }
+                self.write_zero_padded_cluster(existing_data_off, in_cluster, chunk)?;
                 let new_entry = existing_data_off | QCOW2_OFLAG_COPIED;
                 self.file
                     .write_all_at(&new_entry.to_be_bytes(), l2_off + (l2_idx as u64) * 8)?;
@@ -770,6 +790,7 @@ impl Qcow2Image {
 
             self.file
                 .write_all_at(chunk, data_off + in_cluster as u64)?;
+            self.dirty_since_flush = true;
             done += chunk_len;
         }
         Ok(())
@@ -828,13 +849,19 @@ impl Qcow2Image {
             }
             self.set_refcount(data_off, 0)?;
             self.free_clusters.insert(data_off);
+            self.dirty_since_flush = true;
         }
 
         self.compact_tail_and_shrink()
     }
 
     pub fn flush(&mut self) -> io::Result<()> {
-        self.file.sync_data()
+        if !self.dirty_since_flush {
+            return Ok(());
+        }
+        self.file.sync_data()?;
+        self.dirty_since_flush = false;
+        Ok(())
     }
 }
 

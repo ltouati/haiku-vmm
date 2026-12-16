@@ -16,7 +16,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
 use vm_device::MutDevicePio;
@@ -110,6 +110,7 @@ const VIRTIO_FS_IRQ: u8 = PCI_IRQ_FS;
 const VIRTIO_FS_SLOT: u8 = PCI_SLOT_FS;
 const VIRTIO_FS_MMIO_BAR0: u32 = 0xE001_0000;
 const VIRTIO_NET_MMIO_BAR0: u32 = 0xE001_8000;
+const VIRTIO_BLK_MMIO_BAR0: u32 = 0xE002_0000;
 
 pub struct Linux64Guest {
     pub kernel_path: PathBuf,
@@ -683,7 +684,7 @@ impl Linux64Guest {
 
         {
             let mut device_mgr = device_mgr_shared
-                .lock()
+                .write()
                 .map_err(|_| anyhow!("Failed to lock device manager"))?;
 
             // Capture a clone for the handler
@@ -778,10 +779,29 @@ impl Linux64Guest {
             // vCPU's memory handler so SMP vCPUs access their own kernel vLAPIC and INIT/SIPI
             // IPIs are intercepted cleanly.
 
-            // Initialize VirtIO Block
+            // Shared MSI-X sender closure backed by nvmm_vlapic_msi() + direct target-vCPU wakeup
+            let make_msix = |num_queues: usize| -> Arc<MsixConfig> {
+                let pic_msi = pic.clone();
+                let smp_msi = smp.clone();
+                let sender: MsiSender = Arc::new(move |addr, data| {
+                    if let Ok(p) = pic_msi.lock() {
+                        p.send_msi(addr, data);
+                    }
+                    smp_msi.kick_msi_target(addr);
+                });
+                Arc::new(MsixConfig::new(num_queues, sender))
+            };
+
+            // Initialize VirtIO Block (Modern PCI 1.0 + MSI-X, Slot 4, IRQ 9, MMIO BAR0 0xE002_0000)
             if let Some(disk_path) = self.disk_path.as_ref() {
+                anyhow::ensure!(
+                    self.memory_size_mib.saturating_mul(1024 * 1024)
+                        <= u64::from(VIRTIO_BALLOON_MMIO_BAR0),
+                    "Guest RAM ({} MiB) overlaps Modern PCI MMIO window at {VIRTIO_BALLOON_MMIO_BAR0:#x}",
+                    self.memory_size_mib
+                );
                 info!(
-                    "Initializing VirtIO Block (PCI Legacy) with {}",
+                    "Initializing VirtIO Block (Modern PCI 1.0 + MSI-X, Slot {VIRTIO_BLK_SLOT}, BAR0 {VIRTIO_BLK_MMIO_BAR0:#x}) with {}",
                     disk_path.display()
                 );
                 let disk_file = std::fs::OpenOptions::new()
@@ -792,18 +812,19 @@ impl Linux64Guest {
 
                 // Create Block Device
                 let mut block_dev = BlockDevice::<B>::new(disk_file)?;
+                let blk_msix = make_msix(1);
                 {
                     // Configure Device Internals
                     block_dev.set_memory(guest_mem.clone());
                     block_dev.set_injector(bsp_injector.clone(), pic.clone(), VIRTIO_BLK_IRQ); // IRQ 9
-                    block_dev.set_level_trigger(true); // PCI uses Level Triggering
+                    block_dev.set_level_trigger(true); // PCI fallback uses Level Triggering
+                    block_dev.set_msix(blk_msix.clone());
                     if let Some(t) = self.telemetry.as_ref() {
                         block_dev.set_telemetry(t.clone());
                     }
                 }
 
-                // Wrap in PCI Device
-                // Address 0xC000 is chosen arbitrarily for BAR0
+                // Wrap in Modern VirtIO 1.0 PCI Device with MSI-X
                 let pic_clone = pic.clone();
                 let params_irq = VIRTIO_BLK_IRQ;
                 let ack_handler = Box::new(move || {
@@ -814,11 +835,12 @@ impl Linux64Guest {
                         .set_irq(params_irq, false);
                 });
 
-                let virtio_pci_blk = Arc::new(Mutex::new(VirtioPciDevice::new(
+                let virtio_pci_blk = Arc::new(Mutex::new(VirtioPciModernDevice::new_with_msix(
                     block_dev,
                     VIRTIO_BLK_IRQ,
-                    0xC000,
+                    VIRTIO_BLK_MMIO_BAR0,
                     ack_handler,
+                    Some(blk_msix),
                 )));
 
                 // Add to PCI Bus (Device 4)
@@ -827,14 +849,17 @@ impl Linux64Guest {
                     .expect("Poisoned lock")
                     .add_device(VIRTIO_BLK_SLOT, virtio_pci_blk.clone());
 
-                // Register IO BAR (Pre-mapped)
+                // Register Modern MMIO BAR0
                 device_mgr
-                    .register_pio(
-                        PioRange::new(PioAddress(0xC000), 0x100)
-                            .map_err(|e| anyhow!("Invalid PIO Range: {e:?}"))?,
-                        virtio_pci_blk.clone(),
+                    .register_mmio(
+                        MmioRange::new(
+                            MmioAddress(u64::from(VIRTIO_BLK_MMIO_BAR0)),
+                            u64::from(MODERN_BAR_SIZE),
+                        )
+                        .map_err(|e| anyhow!("Invalid MMIO Range: {e:?}"))?,
+                        virtio_pci_blk,
                     )
-                    .context("VirtIO Block PCI IO")?;
+                    .context("VirtIO Block Modern PCI MMIO")?;
             }
 
             // Initialize VirtIO-9P Host Filesystem Share (PCI Legacy, Slot 5, IRQ 10)
@@ -880,17 +905,6 @@ impl Linux64Guest {
                     )
                     .context("VirtIO-9P PCI IO")?;
             }
-
-            // Shared MSI-X sender closure backed by nvmm_vlapic_msi()
-            let make_msix = |num_queues: usize| -> Arc<MsixConfig> {
-                let pic_msi = pic.clone();
-                let sender: MsiSender = Arc::new(move |addr, data| {
-                    if let Ok(p) = pic_msi.lock() {
-                        p.send_msi(addr, data);
-                    }
-                });
-                Arc::new(MsixConfig::new(num_queues, sender))
-            };
 
             // Initialize VirtIO-Net (Modern PCI 1.0 + MSI-X, Slot 6, IRQ 11, MMIO BAR0 0xE001_8000)
             if let Some(net_cfg) = self.net_config.as_ref() {
@@ -1821,7 +1835,7 @@ fn handle_io_exit(
     data: &[u8],
     op_size: u8,
     npc: u64,
-    device_mgr: &Arc<Mutex<vm_device::device_manager::IoManager>>,
+    device_mgr: &Arc<RwLock<vm_device::device_manager::IoManager>>,
     reset_evt: &Arc<AtomicBool>,
     telemetry: Option<&VmmTelemetry>,
 ) -> anyhow::Result<VmAction> {
@@ -1831,7 +1845,7 @@ fn handle_io_exit(
         if let Some(t) = telemetry {
             let t0 = std::time::Instant::now();
             let guard = device_mgr
-                .lock()
+                .read()
                 .map_err(|_| anyhow!("Failed to lock device manager"))?;
             let t1 = std::time::Instant::now();
             let _ = guard.pio_read(vm_device::bus::PioAddress(port), &mut read_data[..len]);
@@ -1842,7 +1856,7 @@ fn handle_io_exit(
             );
         } else {
             let _ = device_mgr
-                .lock()
+                .read()
                 .map_err(|_| anyhow!("Failed to lock device manager"))?
                 .pio_read(vm_device::bus::PioAddress(port), &mut read_data[..len]);
         }
@@ -1868,7 +1882,7 @@ fn handle_io_exit(
         if let Some(t) = telemetry {
             let t0 = std::time::Instant::now();
             let guard = device_mgr
-                .lock()
+                .read()
                 .map_err(|_| anyhow!("Failed to lock device manager"))?;
             let t1 = std::time::Instant::now();
             let _ = guard.pio_write(vm_device::bus::PioAddress(port), data);
@@ -1879,7 +1893,7 @@ fn handle_io_exit(
             );
         } else {
             let _ = device_mgr
-                .lock()
+                .read()
                 .map_err(|_| anyhow!("Failed to lock device manager"))?
                 .pio_write(vm_device::bus::PioAddress(port), data);
         }
@@ -1899,7 +1913,7 @@ fn handle_mmio_exit<B: HypervisorBackend>(
     inst_len: u8,
     inst_bytes: [u8; 15],
     value: u64,
-    device_mgr: &Arc<Mutex<vm_device::device_manager::IoManager>>,
+    device_mgr: &Arc<RwLock<vm_device::device_manager::IoManager>>,
     guest_mem: &GuestMemoryMmap,
     injector: &crate::system::vmachine::vcpu::VcpuInjector<B>,
     lapic: &Arc<Mutex<Lapic<B>>>,
@@ -1960,7 +1974,7 @@ fn handle_mmio_exit<B: HypervisorBackend>(
         if let Some(t) = telemetry {
             let t0 = std::time::Instant::now();
             let guard = device_mgr
-                .lock()
+                .read()
                 .map_err(|_| anyhow!("Failed to lock device manager"))?;
             let t1 = std::time::Instant::now();
             let res = guard.mmio_write(MmioAddress(gpa), &val_bytes[..mmio.size]);
@@ -1972,7 +1986,7 @@ fn handle_mmio_exit<B: HypervisorBackend>(
             res.map_err(|e| anyhow!("MMIO Write Error at {gpa:#x}: {e:?}"))?;
         } else {
             device_mgr
-                .lock()
+                .read()
                 .map_err(|_| anyhow!("Failed to lock device manager"))?
                 .mmio_write(MmioAddress(gpa), &val_bytes[..mmio.size])
                 .map_err(|e| anyhow!("MMIO Write Error at {gpa:#x}: {e:?}"))?;
@@ -1983,7 +1997,7 @@ fn handle_mmio_exit<B: HypervisorBackend>(
         if let Some(t) = telemetry {
             let t0 = std::time::Instant::now();
             let guard = device_mgr
-                .lock()
+                .read()
                 .map_err(|_| anyhow!("Failed to lock device manager"))?;
             let t1 = std::time::Instant::now();
             let res = guard.mmio_read(MmioAddress(gpa), &mut data[..mmio.size]);
@@ -1995,7 +2009,7 @@ fn handle_mmio_exit<B: HypervisorBackend>(
             res.map_err(|e| anyhow!("MMIO Read Error at {gpa:#x}: {e:?}"))?;
         } else {
             device_mgr
-                .lock()
+                .read()
                 .map_err(|_| anyhow!("Failed to lock device manager"))?
                 .mmio_read(MmioAddress(gpa), &mut data[..mmio.size])
                 .map_err(|e| anyhow!("MMIO Read Error at {gpa:#x}: {e:?}"))?;
@@ -2017,7 +2031,7 @@ fn run_ap_vcpu<B: HypervisorBackend + 'static>(
     ap: &mut Vcpu<'_, B>,
     backend: Arc<B>,
     ioapic: Arc<Mutex<crate::devices::ioapic::Ioapic<B>>>,
-    device_mgr: Arc<Mutex<vm_device::device_manager::IoManager>>,
+    device_mgr: Arc<RwLock<vm_device::device_manager::IoManager>>,
     guest_mem: &GuestMemoryMmap,
     host_tsc_hz: u64,
     host_tsc_mhz: u32,

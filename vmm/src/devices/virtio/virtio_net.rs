@@ -122,7 +122,7 @@ pub fn complete_tx_checksum(frame: &mut [u8], csum_start: u16, csum_offset: u16)
 }
 
 /// Bounded queue depth for pending TX/RX frames to prevent guest-triggerable RAM exhaustion.
-const MAX_PENDING_FRAMES: usize = 256;
+const MAX_PENDING_FRAMES: usize = 512;
 
 /// Maximum poll interval when idle in the worker thread.
 const WORKER_MAX_WAIT: Duration = Duration::from_millis(250);
@@ -334,7 +334,7 @@ impl<B: HypervisorBackend> VirtioNetDevice<B> {
         let irq_line = state.irq_line;
         let level_trigger = state.level_trigger;
         let injector = state.injector.clone();
-        signal_virtio_queue_interrupt(
+        let delivered_msix = signal_virtio_queue_interrupt(
             &mut state.config,
             msix.as_ref(),
             queue_idx,
@@ -342,7 +342,9 @@ impl<B: HypervisorBackend> VirtioNetDevice<B> {
             irq_line,
             level_trigger,
         );
-        if let Some(inj) = injector {
+        if !delivered_msix
+            && let Some(inj) = injector
+        {
             let _ = inj.kick();
         }
     }
@@ -400,7 +402,7 @@ impl<B: HypervisorBackend> VirtioNetDevice<B> {
                 }
             }
 
-            let mut need_immediate_retry = false;
+            let mut need_immediate_retry = room > 0 && got_frames.len() >= room;
             {
                 let mut guard = state.lock().expect("Poisoned VirtioNet lock");
                 for frame in got_frames {

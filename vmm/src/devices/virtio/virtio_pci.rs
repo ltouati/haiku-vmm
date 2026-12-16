@@ -1,7 +1,7 @@
 use crate::devices::pci::PciDevice;
 use log::debug;
 
-use std::sync::Mutex;
+use std::sync::RwLock;
 use std::sync::atomic::Ordering;
 use virtio_device::{VirtioConfig, VirtioDeviceActions, VirtioMmioDevice};
 use virtio_queue::{Queue, QueueT};
@@ -104,7 +104,7 @@ where
         val
     }
 
-    fn write_config(&mut self, offset: u32, val: u32, _len: usize, _io_mgr: &Mutex<IoManager>) {
+    fn write_config(&mut self, offset: u32, val: u32, _len: usize, _io_mgr: &RwLock<IoManager>) {
         log::debug!("VirtIO PCI Config WRITE: offset={offset:#x}, val={val:#x}");
         match offset {
             0x04 => {

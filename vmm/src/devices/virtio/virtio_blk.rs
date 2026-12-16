@@ -3,13 +3,17 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 #[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 
 use virtio_bindings::virtio_blk::{
     VIRTIO_BLK_F_BLK_SIZE, VIRTIO_BLK_F_DISCARD, VIRTIO_BLK_F_FLUSH, VIRTIO_BLK_F_MQ,
     VIRTIO_BLK_F_RO, VIRTIO_BLK_F_SEG_MAX, VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK,
     VIRTIO_BLK_S_UNSUPP, virtio_blk_config,
 };
+use virtio_bindings::virtio_config::VIRTIO_F_VERSION_1;
+use virtio_bindings::virtio_ring::VIRTIO_RING_F_INDIRECT_DESC;
 
 use virtio_blk::defs::SECTOR_SHIFT;
 use virtio_blk::request::{Request, RequestType};
@@ -19,7 +23,8 @@ use virtio_queue::{Queue, QueueT};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
 use crate::devices::pic::Pic;
-use crate::devices::virtio::{DeviceType, default_signal_interrupt, signal_level_interrupt};
+use crate::devices::virtio::msix::MsixConfig;
+use crate::devices::virtio::{DeviceType, signal_virtio_queue_interrupt};
 use crate::system::backend::HypervisorBackend;
 use crate::system::vmachine::vcpu::VcpuInjector;
 use crate::telemetry::VmmTelemetry;
@@ -42,6 +47,8 @@ enum DataSegment {
 struct SharedState<B: HypervisorBackend> {
     config: VirtioConfig<Queue>,
     pic: Option<Arc<Mutex<Pic<B>>>>,
+    msix: Option<Arc<MsixConfig>>,
+    injector: Option<VcpuInjector<B>>,
     irq_line: u8,
     level_trigger: bool,
     guest_mem: Option<GuestMemoryMmap>,
@@ -49,17 +56,30 @@ struct SharedState<B: HypervisorBackend> {
 
 /// Backing storage for `BlockDevice`: raw host file, thin-provisioned QCOW2 image, or read-only memory.
 enum BlockBacking {
-    File(File),
+    File { file: File, dirty: bool },
     Qcow2(qcow2::Qcow2Image),
     MemoryReadOnly(Vec<u8>),
 }
 
-/// `VirtIO` Block Device with synchronous I/O.
+#[derive(Default)]
+struct WorkerSignal {
+    pending_queues: u32,
+    stop: bool,
+}
+
+struct BlkWorkerHandle {
+    join: JoinHandle<()>,
+}
+
+/// Modern VirtIO 1.0 (and legacy-compatible) Block Device with async worker thread and MSI-X.
 pub struct BlockDevice<B: HypervisorBackend> {
     state: Arc<Mutex<SharedState<B>>>,
     backing: Arc<Mutex<BlockBacking>>,
     injector: Option<VcpuInjector<B>>,
     telemetry: Option<Arc<VmmTelemetry>>,
+    worker_signal: Arc<(Mutex<WorkerSignal>, Condvar)>,
+    worker_active: AtomicBool,
+    worker: Mutex<Option<BlkWorkerHandle>>,
 }
 
 impl<B: HypervisorBackend> BlockDevice<B> {
@@ -85,7 +105,15 @@ impl<B: HypervisorBackend> BlockDevice<B> {
         }
         let metadata = disk_file.metadata()?;
         let disk_size = metadata.len();
-        Self::from_backing(BlockBacking::File(disk_file), disk_size, false, 8)
+        Self::from_backing(
+            BlockBacking::File {
+                file: disk_file,
+                dirty: false,
+            },
+            disk_size,
+            false,
+            8,
+        )
     }
 
     /// Create a read-only (`VIRTIO_BLK_F_RO`) in-memory VirtIO block device (e.g. CIDATA seed ISO).
@@ -125,7 +153,7 @@ impl<B: HypervisorBackend> BlockDevice<B> {
             ..Default::default()
         };
 
-        let mut device_features = 0u64;
+        let mut device_features = (1u64 << VIRTIO_F_VERSION_1) | (1u64 << VIRTIO_RING_F_INDIRECT_DESC);
         device_features |= 1 << VIRTIO_BLK_F_SEG_MAX;
         device_features |= 1 << VIRTIO_BLK_F_BLK_SIZE;
         device_features |= 1 << VIRTIO_BLK_F_MQ;
@@ -147,6 +175,8 @@ impl<B: HypervisorBackend> BlockDevice<B> {
         let state = SharedState {
             config: VirtioConfig::new(device_features, queues, config_space),
             pic: None,
+            msix: None,
+            injector: None,
             irq_line: 0,
             level_trigger: false,
             guest_mem: None,
@@ -157,6 +187,9 @@ impl<B: HypervisorBackend> BlockDevice<B> {
             backing: Arc::new(Mutex::new(backing)),
             injector: None,
             telemetry: None,
+            worker_signal: Arc::new((Mutex::new(WorkerSignal::default()), Condvar::new())),
+            worker_active: AtomicBool::new(false),
+            worker: Mutex::new(None),
         })
     }
 
@@ -164,13 +197,32 @@ impl<B: HypervisorBackend> BlockDevice<B> {
         self.telemetry = Some(telemetry);
     }
 
+    pub fn set_msix(&mut self, msix: Arc<MsixConfig>) {
+        self.state.lock().expect("Poisoned lock").msix = Some(msix);
+    }
+
+    fn stop_worker(&self) {
+        self.worker_active.store(false, Ordering::Release);
+        let handle = self.worker.lock().expect("Poisoned blk worker lock").take();
+        if let Some(handle) = handle {
+            {
+                let (lock, cv) = &*self.worker_signal;
+                let mut sig = lock.lock().expect("Poisoned blk signal lock");
+                sig.stop = true;
+                cv.notify_all();
+            }
+            let _ = handle.join.join();
+        }
+    }
+
     pub fn set_memory(&mut self, mem: GuestMemoryMmap) {
         self.state.lock().expect("Poisoned lock").guest_mem = Some(mem);
     }
 
-    pub fn set_injector(&mut self, _injector: VcpuInjector<B>, pic: Arc<Mutex<Pic<B>>>, line: u8) {
-        self.injector = Some(_injector);
+    pub fn set_injector(&mut self, injector: VcpuInjector<B>, pic: Arc<Mutex<Pic<B>>>, line: u8) {
+        self.injector = Some(injector.clone());
         let mut state = self.state.lock().expect("Poisoned lock");
+        state.injector = Some(injector);
         state.pic = Some(pic);
         state.irq_line = line;
     }
@@ -187,10 +239,19 @@ impl<B: HypervisorBackend> BlockDevice<B> {
         let mut data_segments = Vec::new();
         let mut read_error = false;
         const MAX_DISCARD_BYTES: u32 = 16 * 1024;
+        // Cap per-request payload at 16 MiB so a malformed/malicious guest descriptor cannot OOM the host.
+        const MAX_IO_REQUEST_BYTES: u32 = 16 * 1024 * 1024;
 
         match request.request_type() {
             RequestType::In => {
+                let mut total_bytes = 0u32;
                 for (addr, len) in request.data() {
+                    total_bytes = total_bytes.saturating_add(*len);
+                    if total_bytes > MAX_IO_REQUEST_BYTES {
+                        log::warn!("VirtIO Block: rejecting oversized read request ({total_bytes} B)");
+                        read_error = true;
+                        break;
+                    }
                     data_segments.push(DataSegment::Read {
                         addr: *addr,
                         len: *len,
@@ -198,14 +259,18 @@ impl<B: HypervisorBackend> BlockDevice<B> {
                 }
             }
             RequestType::Out | RequestType::Discard => {
-                let mut total_discard = 0u32;
+                let mut total_bytes = 0u32;
+                let max_bytes = if request.request_type() == RequestType::Discard {
+                    MAX_DISCARD_BYTES
+                } else {
+                    MAX_IO_REQUEST_BYTES
+                };
                 for (addr, len) in request.data() {
-                    if request.request_type() == RequestType::Discard {
-                        total_discard = total_discard.saturating_add(*len);
-                        if total_discard > MAX_DISCARD_BYTES {
-                            read_error = true;
-                            break;
-                        }
+                    total_bytes = total_bytes.saturating_add(*len);
+                    if total_bytes > max_bytes {
+                        log::warn!("VirtIO Block: rejecting oversized write/discard request ({total_bytes} B)");
+                        read_error = true;
+                        break;
                     }
                     let mut buf = vec![0u8; *len as usize];
                     if let Err(e) = chain.memory().read_slice(&mut buf, *addr) {
@@ -228,10 +293,21 @@ impl<B: HypervisorBackend> BlockDevice<B> {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn process_parsed_request(
         backing: &mut BlockBacking,
         request: &ParsedRequest,
         mem: &GuestMemoryMmap,
+    ) -> (u32, u8) {
+        let mut scratch = Vec::new();
+        Self::process_parsed_request_with_scratch(backing, request, mem, &mut scratch)
+    }
+
+    fn process_parsed_request_with_scratch(
+        backing: &mut BlockBacking,
+        request: &ParsedRequest,
+        mem: &GuestMemoryMmap,
+        scratch: &mut Vec<u8>,
     ) -> (u32, u8) {
         log::trace!(
             "BLK Req: type={:?} sector={} segment_count={}",
@@ -263,27 +339,37 @@ impl<B: HypervisorBackend> BlockDevice<B> {
                         };
                         log::debug!("VirtIO Block: Reading {} bytes to GPA {:#x}", len, addr.0);
                         match backing {
-                            BlockBacking::File(disk_file) => {
-                                let mut buf = vec![0u8; *len as usize];
-                                if let Err(e) = disk_file.read_exact_at(&mut buf, seg_off) {
+                            BlockBacking::File {
+                                file: disk_file, ..
+                            } => {
+                                let need = *len as usize;
+                                if scratch.len() < need {
+                                    scratch.resize(need, 0);
+                                }
+                                let buf = &mut scratch[..need];
+                                if let Err(e) = disk_file.read_exact_at(buf, seg_off) {
                                     log::error!("Read failed at offset {seg_off}: {e}");
                                     status = VIRTIO_BLK_S_IOERR;
                                     break;
                                 }
-                                if let Err(e) = mem.write_slice(&buf, *addr) {
+                                if let Err(e) = mem.write_slice(buf, *addr) {
                                     log::error!("Guest write failed: {e:?}");
                                     status = VIRTIO_BLK_S_IOERR;
                                     break;
                                 }
                             }
                             BlockBacking::Qcow2(img) => {
-                                let mut buf = vec![0u8; *len as usize];
-                                if let Err(e) = img.read_at(seg_off, &mut buf) {
+                                let need = *len as usize;
+                                if scratch.len() < need {
+                                    scratch.resize(need, 0);
+                                }
+                                let buf = &mut scratch[..need];
+                                if let Err(e) = img.read_at(seg_off, buf) {
                                     log::error!("QCOW2 read failed at offset {seg_off}: {e}");
                                     status = VIRTIO_BLK_S_IOERR;
                                     break;
                                 }
-                                if let Err(e) = mem.write_slice(&buf, *addr) {
+                                if let Err(e) = mem.write_slice(buf, *addr) {
                                     log::error!("Guest write failed: {e:?}");
                                     status = VIRTIO_BLK_S_IOERR;
                                     break;
@@ -323,7 +409,10 @@ impl<B: HypervisorBackend> BlockDevice<B> {
                     log::warn!("VirtIO Block: rejected write to read-only device");
                     status = VIRTIO_BLK_S_IOERR;
                 }
-                BlockBacking::File(disk_file) => {
+                BlockBacking::File {
+                    file: disk_file,
+                    dirty,
+                } => {
                     let Some(offset) = request.sector.checked_mul(1u64 << SECTOR_SHIFT) else {
                         let _ = mem.write_obj(VIRTIO_BLK_S_IOERR as u8, request.status_addr);
                         return (1, VIRTIO_BLK_S_IOERR as u8);
@@ -341,6 +430,7 @@ impl<B: HypervisorBackend> BlockDevice<B> {
                                 status = VIRTIO_BLK_S_IOERR;
                                 break;
                             }
+                            *dirty = true;
                             total_written += data.len() as u64;
                         }
                     }
@@ -371,10 +461,17 @@ impl<B: HypervisorBackend> BlockDevice<B> {
                 }
             },
             RequestType::Flush => match backing {
-                BlockBacking::File(disk_file) => {
-                    if let Err(e) = disk_file.sync_all() {
-                        log::error!("Flush failed: {e}");
-                        status = VIRTIO_BLK_S_IOERR;
+                BlockBacking::File {
+                    file: disk_file,
+                    dirty,
+                } => {
+                    if *dirty {
+                        if let Err(e) = disk_file.sync_data() {
+                            log::error!("Flush failed: {e}");
+                            status = VIRTIO_BLK_S_IOERR;
+                        } else {
+                            *dirty = false;
+                        }
                     }
                 }
                 BlockBacking::Qcow2(img) => {
@@ -409,7 +506,9 @@ impl<B: HypervisorBackend> BlockDevice<B> {
 
     fn process_discard(backing: &mut BlockBacking, segments: &[DataSegment]) -> u32 {
         let disk_len = match backing {
-            BlockBacking::File(disk_file) => match disk_file.metadata() {
+            BlockBacking::File {
+                file: disk_file, ..
+            } => match disk_file.metadata() {
                 Ok(m) => m.len(),
                 Err(_) => return VIRTIO_BLK_S_IOERR,
             },
@@ -462,12 +561,16 @@ impl<B: HypervisorBackend> BlockDevice<B> {
         }
 
         match backing {
-            BlockBacking::File(disk_file) => {
+            BlockBacking::File {
+                file: disk_file,
+                dirty,
+            } => {
                 for (byte_offset, byte_len) in ranges {
                     if let Err(e) = Self::punch_hole(disk_file, byte_offset, byte_len) {
                         log::error!("VirtIO Block DISCARD failed at {byte_offset}+{byte_len}: {e}");
                         return VIRTIO_BLK_S_IOERR;
                     }
+                    *dirty = true;
                 }
             }
             BlockBacking::Qcow2(img) => {
@@ -523,6 +626,137 @@ impl<B: HypervisorBackend> BlockDevice<B> {
         // Haiku BFS does not expose FALLOC_FL_PUNCH_HOLE; acknowledge DISCARD cleanly.
         Ok(())
     }
+    /// Drain up to 64 available requests on `queue_idx`, execute host I/O WITHOUT holding `state`
+    /// lock, then commit completions and signal one coalesced MSI-X / legacy IRQ.
+    /// Returns `true` if the batch hit the 64-item cap and more work may remain.
+    fn process_queue_batch(
+        state_arc: &Arc<Mutex<SharedState<B>>>,
+        backing_arc: &Arc<Mutex<BlockBacking>>,
+        telemetry: Option<&VmmTelemetry>,
+        queue_idx: usize,
+        scratch: &mut Vec<u8>,
+        completions: &mut Vec<(u16, u32)>,
+    ) -> bool {
+        enum BatchItem {
+            ParseError(u16),
+            Valid(u16, ParsedRequest),
+        }
+
+        let mut batch: Vec<BatchItem> = Vec::with_capacity(16);
+        let mut hit_cap = false;
+        let mem = {
+            let mut state = state_arc.lock().expect("Poisoned lock");
+            let Some(mem) = state.guest_mem.clone() else {
+                return false;
+            };
+            if let Some(queue) = state.config.queues.get_mut(queue_idx) {
+                while batch.len() < 64 {
+                    let Some(mut chain) = queue.pop_descriptor_chain(&mem) else {
+                        break;
+                    };
+                    let head_index = chain.head_index();
+                    match Request::parse(&mut chain) {
+                        Ok(req) => {
+                            let parsed = Self::parse_request_from_chain(&req, &mut chain);
+                            batch.push(BatchItem::Valid(head_index, parsed));
+                        }
+                        Err(e) => {
+                            log::debug!("Failed to parse block request: {e}");
+                            batch.push(BatchItem::ParseError(head_index));
+                        }
+                    }
+                }
+                if batch.len() == 64 {
+                    hit_cap = true;
+                }
+            }
+            mem
+        };
+
+        if batch.is_empty() {
+            return false;
+        }
+
+        // Execute host I/O outside `state` lock so guest/vCPU register accesses never stall.
+        completions.clear();
+        {
+            let mut backing = backing_arc.lock().expect("Poisoned lock");
+            for item in &batch {
+                match item {
+                    BatchItem::ParseError(head_index) => completions.push((*head_index, 1)),
+                    BatchItem::Valid(head_index, parsed) => {
+                        let io_start = telemetry.map(|_| std::time::Instant::now());
+                        let (used_len, status_byte) = Self::process_parsed_request_with_scratch(
+                            &mut backing,
+                            parsed,
+                            &mem,
+                            scratch,
+                        );
+                        if let (Some(t), Some(start)) = (telemetry, io_start) {
+                            let elapsed_ns = start.elapsed().as_nanos() as u64;
+                            let ok = u32::from(status_byte) == VIRTIO_BLK_S_OK;
+                            match parsed.request_type {
+                                RequestType::In => {
+                                    t.blk
+                                        .record_read(u64::from(used_len.saturating_sub(1)), elapsed_ns, ok);
+                                }
+                                RequestType::Out => {
+                                    let bytes: u64 = parsed
+                                        .data_segments
+                                        .iter()
+                                        .map(|s| match s {
+                                            DataSegment::Write { data } => data.len() as u64,
+                                            DataSegment::Read { .. } => 0,
+                                        })
+                                        .sum();
+                                    t.blk.record_write(bytes, elapsed_ns, ok);
+                                }
+                                RequestType::Flush => t.blk.record_flush(elapsed_ns, ok),
+                                RequestType::Discard => t.blk.record_discard(elapsed_ns, ok),
+                                _ => {}
+                            }
+                        }
+                        completions.push((*head_index, used_len));
+                    }
+                }
+            }
+        }
+
+        // Commit completions and raise one coalesced interrupt.
+        let legacy_injector = {
+            let mut state = state_arc.lock().expect("Poisoned lock");
+            if let Some(queue) = state.config.queues.get_mut(queue_idx) {
+                for &(head_index, used_len) in completions.iter() {
+                    let _ = queue.add_used(&mem, head_index, used_len);
+                }
+            }
+            let pic = state.pic.clone();
+            let msix = state.msix.clone();
+            let irq_line = state.irq_line;
+            let use_level = state.level_trigger;
+            let injector = state.injector.clone();
+            let delivered_msix = signal_virtio_queue_interrupt(
+                &mut state.config,
+                msix.as_ref(),
+                queue_idx,
+                pic.as_ref(),
+                irq_line,
+                use_level,
+            );
+            if delivered_msix { None } else { injector }
+        };
+
+        if let Some(inj) = legacy_injector {
+            let _ = inj.kick();
+        }
+        hit_cap
+    }
+}
+
+impl<B: HypervisorBackend> Drop for BlockDevice<B> {
+    fn drop(&mut self) {
+        self.stop_worker();
+    }
 }
 
 impl<B: HypervisorBackend> VirtioDeviceType for BlockDevice<B> {
@@ -530,15 +764,66 @@ impl<B: HypervisorBackend> VirtioDeviceType for BlockDevice<B> {
         DeviceType::Block as u32
     }
 }
-impl<B: HypervisorBackend> VirtioDeviceActions for BlockDevice<B> {
+impl<B: HypervisorBackend + 'static> VirtioDeviceActions for BlockDevice<B> {
     type E = anyhow::Error;
 
     fn activate(&mut self) -> anyhow::Result<()> {
-        log::debug!("VirtIO Block Activated (Synchronous Mode)");
+        self.stop_worker();
+        {
+            let (lock, _) = &*self.worker_signal;
+            let mut sig = lock.lock().expect("Poisoned blk signal lock");
+            sig.stop = false;
+            sig.pending_queues = 0;
+        }
+        let signal_w = self.worker_signal.clone();
+        let state_w = self.state.clone();
+        let backing_w = self.backing.clone();
+        let telemetry_w = self.telemetry.clone();
+
+        let join = thread::Builder::new()
+            .name("vmm-blk-worker".to_string())
+            .spawn(move || {
+                let mut scratch = Vec::with_capacity(128 * 1024);
+                let mut completions = Vec::with_capacity(64);
+                loop {
+                    let mask = {
+                        let (lock, cv) = &*signal_w;
+                        let mut sig = lock.lock().expect("Poisoned blk signal lock");
+                        while sig.pending_queues == 0 && !sig.stop {
+                            sig = cv.wait(sig).expect("Poisoned blk signal lock");
+                        }
+                        if sig.stop {
+                            break;
+                        }
+                        let m = sig.pending_queues;
+                        sig.pending_queues = 0;
+                        m
+                    };
+
+                    for q_idx in 0..32usize {
+                        if (mask & (1u32 << q_idx)) != 0 {
+                            while Self::process_queue_batch(
+                                &state_w,
+                                &backing_w,
+                                telemetry_w.as_deref(),
+                                q_idx,
+                                &mut scratch,
+                                &mut completions,
+                            ) {}
+                        }
+                    }
+                }
+            })
+            .map_err(|e| anyhow::anyhow!("Failed to spawn vmm-blk-worker: {e}"))?;
+
+        *self.worker.lock().expect("Poisoned blk worker lock") = Some(BlkWorkerHandle { join });
+        self.worker_active.store(true, Ordering::Release);
+        log::debug!("VirtIO Block Activated (Async Worker Mode)");
         Ok(())
     }
 
     fn reset(&mut self) -> anyhow::Result<()> {
+        self.stop_worker();
         log::debug!("VirtIO Block Reset");
         Ok(())
     }
@@ -577,114 +862,30 @@ impl<B: HypervisorBackend> VirtioConfigAccess for BlockDevice<B> {
     }
 }
 
-impl<B: HypervisorBackend> VirtioMmioDevice for BlockDevice<B> {
+impl<B: HypervisorBackend + 'static> VirtioMmioDevice for BlockDevice<B> {
     fn queue_notify(&mut self, val: u32) {
         log::debug!("VirtIO Block Notify: queue={val}");
 
-        let queue_idx = val as usize;
-        let mut state = self.state.lock().expect("Poisoned lock");
-
-        let Some(mem) = state.guest_mem.clone() else {
+        // Fast async path: wake `vmm-blk-worker` without blocking the vCPU or holding I/O locks.
+        if self.worker_active.load(Ordering::Acquire) {
+            let (lock, cv) = &*self.worker_signal;
+            let mut sig = lock.lock().expect("Poisoned blk signal lock");
+            sig.pending_queues |= 1u32 << (val & 31);
+            cv.notify_one();
             return;
-        };
-
-        // Extract pic/irq before queue iteration
-        let pic = state.pic.clone();
-        let irq_line = state.irq_line;
-        let use_level = state.level_trigger;
-
-        let mut needs_interrupt = false;
-
-        // Process requests synchronously
-        if let Some(queue) = state.config.queues.get_mut(queue_idx) {
-            let mut processed_count = 0;
-            log::debug!(
-                "VirtIO Block: Checking queue {} (avail_idx={})",
-                queue_idx,
-                queue
-                    .avail_idx(&mem, std::sync::atomic::Ordering::Acquire)
-                    .map(|w| w.0)
-                    .unwrap_or(0)
-            );
-            while let Some(mut chain) = queue.pop_descriptor_chain(&mem) {
-                processed_count += 1;
-                let head_index = chain.head_index();
-
-                let request = match Request::parse(&mut chain) {
-                    Ok(r) => {
-                        log::debug!(
-                            "VirtIO Block Request: type={:?} sector={}",
-                            r.request_type(),
-                            r.sector()
-                        );
-                        r
-                    }
-                    Err(e) => {
-                        log::debug!("Failed to parse block request: {e}");
-                        // Add the descriptor back to the used ring with an error status
-                        let _ = queue.add_used(&mem, head_index, 1); // 1 byte for status
-                        needs_interrupt = true;
-                        continue;
-                    }
-                };
-
-                let parsed = Self::parse_request_from_chain(&request, &mut chain);
-
-                // Synchronous I/O
-                let io_start = self.telemetry.as_ref().map(|_| std::time::Instant::now());
-                let (used_len, status_byte) = {
-                    let mut backing = self.backing.lock().expect("Poisoned lock");
-                    Self::process_parsed_request(&mut backing, &parsed, &mem)
-                };
-                if let (Some(telemetry), Some(start)) = (self.telemetry.as_ref(), io_start) {
-                    let elapsed_ns = start.elapsed().as_nanos() as u64;
-                    let ok = u32::from(status_byte) == VIRTIO_BLK_S_OK;
-                    match parsed.request_type {
-                        RequestType::In => {
-                            let bytes = u64::from(used_len.saturating_sub(1));
-                            telemetry.blk.record_read(bytes, elapsed_ns, ok);
-                        }
-                        RequestType::Out => {
-                            let bytes: u64 = parsed
-                                .data_segments
-                                .iter()
-                                .map(|s| match s {
-                                    DataSegment::Write { data } => data.len() as u64,
-                                    DataSegment::Read { .. } => 0,
-                                })
-                                .sum();
-                            telemetry.blk.record_write(bytes, elapsed_ns, ok);
-                        }
-                        RequestType::Flush => telemetry.blk.record_flush(elapsed_ns, ok),
-                        RequestType::Discard => telemetry.blk.record_discard(elapsed_ns, ok),
-                        _ => {}
-                    }
-                }
-
-                let _ = queue.add_used(&mem, head_index, used_len);
-                log::debug!("VirtIO Block Request Processed (head={head_index})");
-                needs_interrupt = true; // A request was processed, so an interrupt might be needed
-            }
-            log::debug!("VirtIO Block: Processed {processed_count} requests");
-            needs_interrupt |= queue.needs_notification(&mem).unwrap_or(true);
-            log::debug!("VirtIO Block needs_interrupt={needs_interrupt}");
         }
 
-        if needs_interrupt {
-            if use_level {
-                log::debug!("VirtIO Block Signaling Level Interrupt {irq_line}");
-                signal_level_interrupt(&mut state.config, pic.as_ref(), irq_line);
-            } else {
-                log::debug!("VirtIO Block Signaling Edge Interrupt {irq_line}");
-                default_signal_interrupt(&mut state.config, pic.as_ref(), irq_line);
-            }
-            // Kick VCPU *after* the interrupt is signaled and used ring is committed,
-            // so the guest always sees a consistent view (no torn data races).
-            drop(state);
-            if let Some(inj) = self.injector.as_ref() {
-                let _ = inj.kick();
-            }
-        }
+        // Fallback synchronous path for direct unit/micro-bench callers that skip `activate()`.
+        let mut scratch = Vec::new();
+        let mut completions = Vec::new();
+        while Self::process_queue_batch(
+            &self.state,
+            &self.backing,
+            self.telemetry.as_deref(),
+            val as usize,
+            &mut scratch,
+            &mut completions,
+        ) {}
     }
 }
 
@@ -850,7 +1051,7 @@ mod tests {
         // On Linux, FALLOC_FL_PUNCH_HOLE zeroes the punched 4 KiB range while preserving neighbors.
         #[cfg(target_os = "linux")]
         {
-            if let BlockBacking::File(ref f) = *backing {
+            if let BlockBacking::File { file: ref f, .. } = *backing {
                 let mut before = [0u8; 4096];
                 let mut punched = [0u8; 4096];
                 let mut after = [0u8; 4096];

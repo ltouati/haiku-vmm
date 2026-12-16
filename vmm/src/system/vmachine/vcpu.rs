@@ -294,21 +294,30 @@ impl<B: HypervisorBackend> VcpuInjector<B> {
         // Increment interrupt request count with Release ordering to pair with Acquire in runner.
         self.interrupt_request_count.fetch_add(1, Ordering::Release);
 
-        // Wake up if halted
-        if let Ok(mut halted) = self.halted.lock() {
+        // Wake up immediately if halted in userspace `condvar.wait_timeout()`.
+        let was_halted = if let Ok(mut halted) = self.halted.lock() {
+            let was = *halted;
             *halted = false;
-            self.condvar.notify_all();
-        }
+            if was {
+                self.condvar.notify_all();
+            }
+            was
+        } else {
+            false
+        };
 
-        // Also signal the VCPU thread to interrupt nvmm_vcpu_run() ioctl.
-        // Without this, a running VCPU (e.g. in a PAUSE spin loop) will never
-        // exit and the pre_run handler will never get to inject pending interrupts.
-        let tid = self.tid.load(Ordering::Relaxed);
-        if tid != 0 {
-            let current_tid = unsafe { usize::try_from(libc::pthread_self()).unwrap() };
-            if current_tid != tid {
-                unsafe {
-                    libc::pthread_kill(tid as libc::pthread_t, libc::SIGUSR1);
+        // Only send SIGUSR1 when the vCPU was NOT parked on the halt condvar (i.e. it may be
+        // executing inside `nvmm_vcpu_run()`). Skipping SIGUSR1 on condvar wakeups avoids a
+        // redundant kernel signal and spurious `EINTR` (`VmExit::Interrupted`) immediately upon
+        // re-entering `nvmm_vcpu_run()`.
+        if !was_halted {
+            let tid = self.tid.load(Ordering::Relaxed);
+            if tid != 0 {
+                let current_tid = unsafe { usize::try_from(libc::pthread_self()).unwrap() };
+                if current_tid != tid {
+                    unsafe {
+                        libc::pthread_kill(tid as libc::pthread_t, libc::SIGUSR1);
+                    }
                 }
             }
         }

@@ -3,7 +3,7 @@
 //! resolution, real-mode AP SIPI register state, and coordinated VM shutdown.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 use crate::system::backend::HypervisorBackend;
 use crate::system::nvmm::sys::{NvmmX64State, NvmmX64StateSeg};
@@ -32,7 +32,7 @@ pub enum ApRunState {
 struct ApSlot<B: HypervisorBackend> {
     state: Mutex<ApRunState>,
     cv: Condvar,
-    injector: Mutex<Option<VcpuInjector<B>>>,
+    injector: OnceLock<VcpuInjector<B>>,
 }
 
 impl<B: HypervisorBackend> ApSlot<B> {
@@ -40,7 +40,7 @@ impl<B: HypervisorBackend> ApSlot<B> {
         Self {
             state: Mutex::new(initial),
             cv: Condvar::new(),
-            injector: Mutex::new(None),
+            injector: OnceLock::new(),
         }
     }
 }
@@ -77,7 +77,7 @@ impl<B: HypervisorBackend> SmpCoordinator<B> {
 
     pub fn register_injector(&self, vcpu_id: u32, injector: VcpuInjector<B>) {
         if let Some(slot) = self.slots.get(vcpu_id as usize) {
-            *slot.injector.lock().expect("Poisoned SMP injector lock") = Some(injector);
+            let _ = slot.injector.set(injector);
         }
     }
 
@@ -152,11 +152,7 @@ impl<B: HypervisorBackend> SmpCoordinator<B> {
             };
             log::debug!("SMP: INIT delivered from vCPU {src_id} -> vCPU {target_id}");
             if was_running
-                && let Some(inj) = slot
-                    .injector
-                    .lock()
-                    .expect("Poisoned SMP injector lock")
-                    .as_ref()
+                && let Some(inj) = slot.injector.get()
             {
                 let _ = inj.kick();
             }
@@ -235,11 +231,59 @@ impl<B: HypervisorBackend> SmpCoordinator<B> {
                 continue;
             }
             if let Some(slot) = self.slots.get(target_id as usize)
-                && let Some(inj) = slot
-                    .injector
-                    .lock()
-                    .expect("Poisoned SMP injector lock")
-                    .as_ref()
+                && let Some(inj) = slot.injector.get()
+            {
+                let _ = inj.kick();
+            }
+        }
+    }
+
+    /// Resolve destination vCPU IDs for an x86 MSI/MSI-X message address (Intel SDM Vol. 3A §10.11.1).
+    ///
+    /// Bits `[19:12]` hold the 8-bit Destination ID; bit `2` selects Logical (1) vs. Physical (0) mode.
+    #[must_use]
+    pub fn resolve_msi_targets(num_cpus: u8, msi_addr: u64) -> Vec<u32> {
+        let dest = ((msi_addr >> 12) & 0xFF) as u32;
+        let dest_mode_logical = (msi_addr & (1 << 2)) != 0;
+        let count = u32::from(num_cpus);
+        let mut targets = Vec::new();
+
+        if !dest_mode_logical {
+            if dest == 0xFF {
+                targets.extend(0..count);
+            } else if dest < count {
+                targets.push(dest);
+            }
+        } else {
+            for id in 0..count.min(8) {
+                if (dest & (1 << id)) != 0 {
+                    targets.push(id);
+                }
+            }
+        }
+        targets
+    }
+
+    /// Kick the exact target vCPU(s) encoded in an MSI/MSI-X message address so halted APs wake
+    /// immediately instead of waiting for `VcpuRunner::wait_for_interrupt()`'s timeout.
+    pub fn kick_msi_target(&self, msi_addr: u64) {
+        let dest = ((msi_addr >> 12) & 0xFF) as u32;
+        let dest_mode_logical = (msi_addr & (1 << 2)) != 0;
+        let count = u32::from(self.num_cpus);
+
+        if !dest_mode_logical && dest < count {
+            // Fast lock-free, allocation-free path for the 99.9% physical unicast MSI-X case.
+            if let Some(slot) = self.slots.get(dest as usize)
+                && let Some(inj) = slot.injector.get()
+            {
+                let _ = inj.kick();
+            }
+            return;
+        }
+
+        for target_id in Self::resolve_msi_targets(self.num_cpus, msi_addr) {
+            if let Some(slot) = self.slots.get(target_id as usize)
+                && let Some(inj) = slot.injector.get()
             {
                 let _ = inj.kick();
             }
@@ -253,12 +297,7 @@ impl<B: HypervisorBackend> SmpCoordinator<B> {
                 let _st = slot.state.lock().expect("Poisoned SMP state lock");
                 slot.cv.notify_all();
             }
-            if let Some(inj) = slot
-                .injector
-                .lock()
-                .expect("Poisoned SMP injector lock")
-                .as_ref()
-            {
+            if let Some(inj) = slot.injector.get() {
                 let _ = inj.kick();
             }
         }
@@ -349,6 +388,27 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
     use std::time::Duration;
+
+    #[test]
+    fn test_smp_msi_target_resolution() {
+        // Physical unicast to APIC ID 3 (0xFEE0_3000)
+        assert_eq!(
+            SmpCoordinator::<MockBackend>::resolve_msi_targets(4, 0xFEE0_3000),
+            vec![3]
+        );
+        // Physical broadcast (0xFEEF_F000)
+        assert_eq!(
+            SmpCoordinator::<MockBackend>::resolve_msi_targets(4, 0xFEEF_F000),
+            vec![0, 1, 2, 3]
+        );
+        // Logical flat mask 0b1010 -> CPUs 1 and 3 (bit 2 = DM=1)
+        assert_eq!(
+            SmpCoordinator::<MockBackend>::resolve_msi_targets(4, 0xFEE0_A004),
+            vec![1, 3]
+        );
+        // Out-of-range physical ID ignored
+        assert!(SmpCoordinator::<MockBackend>::resolve_msi_targets(4, 0xFEE0_9000).is_empty());
+    }
 
     #[test]
     fn test_smp_icr_target_resolution_shorthands_and_physical() {

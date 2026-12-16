@@ -36,13 +36,13 @@ use crate::devices::virtio::net_backend::{
 /// Virtual gateway MAC address (`52:54:00:12:35:02`, QEMU SLIRP convention).
 const GATEWAY_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x35, 0x02];
 
-const MAX_PHY_QUEUE: usize = 512;
+const MAX_PHY_QUEUE: usize = 1024;
 const MAX_TCP_CONNS: usize = 256;
 const MAX_UDP_CONNS: usize = 256;
 const MAX_DYNAMIC_HOSTFWDS: usize = 64;
 const MAX_NET_CTL_CMD_BYTES: usize = 4096;
 const DNS_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
-const TCP_SOCKET_BUF_SIZE: usize = 64 * 1024;
+const TCP_SOCKET_BUF_SIZE: usize = 256 * 1024;
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const LISTEN_ORPHAN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -58,13 +58,32 @@ struct VirtualPhy {
     rx_queue: VecDeque<Vec<u8>>,
     /// smoltcp -> Guest frames.
     tx_queue: VecDeque<Vec<u8>>,
+    /// Recycled Ethernet frame buffers to avoid per-packet heap allocations.
+    buf_pool: Vec<Vec<u8>>,
 }
 
 impl VirtualPhy {
     fn new() -> Self {
         Self {
-            rx_queue: VecDeque::with_capacity(64),
-            tx_queue: VecDeque::with_capacity(64),
+            rx_queue: VecDeque::with_capacity(128),
+            tx_queue: VecDeque::with_capacity(128),
+            buf_pool: Vec::with_capacity(128),
+        }
+    }
+
+    fn alloc_frame(&mut self, len: usize) -> Vec<u8> {
+        if let Some(mut v) = self.buf_pool.pop() {
+            v.resize(len, 0);
+            v
+        } else {
+            vec![0u8; len]
+        }
+    }
+
+    fn recycle_frame(&mut self, mut buf: Vec<u8>) {
+        if self.buf_pool.len() < 256 && buf.capacity() <= 2048 {
+            buf.clear();
+            self.buf_pool.push(buf);
         }
     }
 
@@ -92,17 +111,28 @@ impl RxToken for VirtualRxToken {
     }
 }
 
-struct VirtualTxToken<'a>(&'a mut VecDeque<Vec<u8>>);
+struct VirtualTxToken<'a> {
+    tx_queue: &'a mut VecDeque<Vec<u8>>,
+    buf_pool: &'a mut Vec<Vec<u8>>,
+}
 
 impl TxToken for VirtualTxToken<'_> {
     fn consume<R, F>(self, len: usize, f: F) -> R
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut buf = vec![0u8; len];
+        let mut buf = if let Some(mut v) = self.buf_pool.pop() {
+            v.resize(len, 0);
+            v
+        } else {
+            vec![0u8; len]
+        };
         let res = f(&mut buf);
-        if self.0.len() < MAX_PHY_QUEUE {
-            self.0.push_back(buf);
+        if self.tx_queue.len() < MAX_PHY_QUEUE {
+            self.tx_queue.push_back(buf);
+        } else if self.buf_pool.len() < 256 && buf.capacity() <= 2048 {
+            buf.clear();
+            self.buf_pool.push(buf);
         }
         res
     }
@@ -114,14 +144,23 @@ impl Device for VirtualPhy {
 
     fn receive(&mut self, _timestamp: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         let frame = self.rx_queue.pop_front()?;
-        Some((VirtualRxToken(frame), VirtualTxToken(&mut self.tx_queue)))
+        Some((
+            VirtualRxToken(frame),
+            VirtualTxToken {
+                tx_queue: &mut self.tx_queue,
+                buf_pool: &mut self.buf_pool,
+            },
+        ))
     }
 
     fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
         if self.tx_queue.len() >= MAX_PHY_QUEUE {
             return None;
         }
-        Some(VirtualTxToken(&mut self.tx_queue))
+        Some(VirtualTxToken {
+            tx_queue: &mut self.tx_queue,
+            buf_pool: &mut self.buf_pool,
+        })
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -381,7 +420,7 @@ impl UserNetBackend {
             net_ctl,
             next_ephemeral_port: 40_000,
             pollfds: Vec::with_capacity(64),
-            scratch: vec![0u8; 32 * 1024],
+            scratch: vec![0u8; 64 * 1024],
         })
     }
 
@@ -1048,7 +1087,9 @@ impl NetBackend for UserNetBackend {
 
         // Feed Ethernet frame into smoltcp and poll immediately so any newly-created
         // listening TCP socket binds deterministically to this 4-tuple.
-        self.phy.push_rx(frame.to_vec());
+        let mut pooled = self.phy.alloc_frame(frame.len());
+        pooled.copy_from_slice(frame);
+        self.phy.push_rx(pooled);
         let now = self.now_smol();
         let _ = self.iface.poll(now, &mut self.phy, &mut self.sockets);
         Ok(())
@@ -1058,11 +1099,14 @@ impl NetBackend for UserNetBackend {
         let Some(frame) = self.phy.tx_queue.pop_front() else {
             return Ok(None);
         };
-        if frame.len() > buf.len() {
+        let len = frame.len();
+        if len > buf.len() {
+            self.phy.recycle_frame(frame);
             return Ok(None);
         }
-        buf[..frame.len()].copy_from_slice(&frame);
-        Ok(Some(frame.len()))
+        buf[..len].copy_from_slice(&frame);
+        self.phy.recycle_frame(frame);
+        Ok(Some(len))
     }
 
     fn poll_now(&mut self) -> io::Result<()> {

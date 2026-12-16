@@ -391,7 +391,7 @@ impl<B: HypervisorBackend> VirtioMmioDevice for VirtioBalloonDevice<B> {
 
         if needs_interrupt {
             let msix = state.msix.clone();
-            signal_virtio_queue_interrupt(
+            let delivered_msix = signal_virtio_queue_interrupt(
                 &mut state.config,
                 msix.as_ref(),
                 queue_idx,
@@ -400,7 +400,9 @@ impl<B: HypervisorBackend> VirtioMmioDevice for VirtioBalloonDevice<B> {
                 use_level,
             );
             drop(state);
-            if let Some(inj) = injector.as_ref() {
+            if !delivered_msix
+                && let Some(inj) = injector.as_ref()
+            {
                 let _ = inj.kick();
             }
         }
@@ -450,7 +452,7 @@ fn apply_num_pages<B: HypervisorBackend>(
     let injector = guard.injector.clone();
     let irq_line = guard.irq_line;
     let level_trigger = guard.level_trigger;
-    signal_virtio_config_interrupt(
+    let delivered_msix = signal_virtio_config_interrupt(
         &mut guard.config,
         msix.as_ref(),
         pic.as_ref(),
@@ -458,7 +460,9 @@ fn apply_num_pages<B: HypervisorBackend>(
         level_trigger,
     );
     drop(guard);
-    if let Some(inj) = injector.as_ref() {
+    if !delivered_msix
+        && let Some(inj) = injector.as_ref()
+    {
         let _ = inj.kick();
     }
 }

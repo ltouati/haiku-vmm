@@ -6,7 +6,7 @@ use crate::types::{VmAction, VmExit};
 use anyhow::{Result, anyhow};
 use iced_x86::{Decoder, DecoderOptions};
 use log::{error, info};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 use vm_device::device_manager::{MmioManager, PioManager};
 
 pub type IoHandler<'b> = dyn FnMut(u16, bool, &[u8], u8, u64) -> Result<VmAction> + 'b;
@@ -67,7 +67,7 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
     }
 
     fn create_io_handler(
-        device_mgr: Arc<Mutex<vm_device::device_manager::IoManager>>,
+        device_mgr: Arc<RwLock<vm_device::device_manager::IoManager>>,
     ) -> Box<IoHandler<'b>> {
         Box::new(move |port, is_in, data, op_size, npc| {
             let device_mgr = device_mgr.clone();
@@ -79,7 +79,7 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
 
                 // Attempt read, ignore errors
                 let _ = device_mgr
-                    .lock()
+                    .read()
                     .map_err(|_| anyhow!("Failed to lock device manager"))?
                     .pio_read(vm_device::bus::PioAddress(port), &mut read_data[..len]);
 
@@ -103,7 +103,7 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
             } else {
                 // Write (ignore errors e.g. unmapped ports)
                 let _ = device_mgr
-                    .lock()
+                    .read()
                     .map_err(|_| anyhow!("Failed to lock device manager"))?
                     .pio_write(vm_device::bus::PioAddress(port), data);
 
@@ -127,7 +127,7 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
     }
 
     fn create_memory_handler(
-        device_mgr: Arc<Mutex<vm_device::device_manager::IoManager>>,
+        device_mgr: Arc<RwLock<vm_device::device_manager::IoManager>>,
     ) -> Box<MemoryHandler<'b>> {
         Box::new(move |gpa, is_write, inst_len, inst_bytes, value| {
             let device_mgr = device_mgr.clone();
@@ -164,7 +164,7 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
                 // Write
                 let val_bytes = value.to_le_bytes();
                 device_mgr
-                    .lock()
+                    .read()
                     .map_err(|_| anyhow!("Failed to lock device manager"))?
                     .mmio_write(vm_device::bus::MmioAddress(gpa), &val_bytes[..size])
                     .map_err(|e| {
@@ -175,7 +175,7 @@ impl<'a, 'b, B: HypervisorBackend> VcpuRunner<'a, 'b, B> {
                 // Read
                 let mut data = [0u8; 8];
                 device_mgr
-                    .lock()
+                    .read()
                     .map_err(|_| anyhow!("Failed to lock device manager"))?
                     .mmio_read(vm_device::bus::MmioAddress(gpa), &mut data[..size])
                     .map_err(|e| anyhow!("MMIO Read Error: gpa={gpa:#x}, error={e:?}"))?;
@@ -750,7 +750,7 @@ mod tests {
 
     #[test]
     fn test_runner_mmio_unsupported_width_returns_err() {
-        let device_mgr = Arc::new(Mutex::new(vm_device::device_manager::IoManager::new()));
+        let device_mgr = Arc::new(RwLock::new(vm_device::device_manager::IoManager::new()));
         let mut handler = VcpuRunner::<MockBackend>::create_memory_handler(device_mgr);
 
         // `movaps xmm0, [rbx]` -> 0F 28 03 (16-byte access; must return Err, not panic)

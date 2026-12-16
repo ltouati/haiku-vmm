@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use vm_device::MutDevicePio;
 use vm_device::bus::PioAddress;
 use vm_device::device_manager::IoManager;
 
 pub trait PciDevice: Send + Sync {
     fn read_config(&mut self, offset: u32, len: usize) -> u32;
-    fn write_config(&mut self, offset: u32, val: u32, len: usize, io_mgr: &Mutex<IoManager>);
+    fn write_config(&mut self, offset: u32, val: u32, len: usize, io_mgr: &RwLock<IoManager>);
 }
 
 /// PCI Host Controller (Bus 0)
@@ -14,13 +14,13 @@ pub trait PciDevice: Send + Sync {
 pub struct PciHost {
     config_addr: u32,
     devices: BTreeMap<u8, Arc<Mutex<dyn PciDevice>>>, // Device ID -> Device
-    io_mgr: Arc<Mutex<IoManager>>,
+    io_mgr: Arc<RwLock<IoManager>>,
     isa_bridge: Arc<Mutex<IsaBridge>>,
 }
 
 impl PciHost {
     #[must_use]
-    pub fn new(io_mgr: Arc<Mutex<IoManager>>) -> Self {
+    pub fn new(io_mgr: Arc<RwLock<IoManager>>) -> Self {
         let isa_bridge = Arc::new(Mutex::new(IsaBridge::new()));
         let mut host = Self {
             config_addr: 0,
@@ -111,7 +111,7 @@ impl PciDevice for HostBridge {
         val
     }
 
-    fn write_config(&mut self, offset: u32, val: u32, len: usize, _io_mgr: &Mutex<IoManager>) {
+    fn write_config(&mut self, offset: u32, val: u32, len: usize, _io_mgr: &RwLock<IoManager>) {
         let offset = offset as usize;
         for i in 0..len {
             if offset + i < 256 {
@@ -182,7 +182,7 @@ impl PciDevice for IsaBridge {
         val
     }
 
-    fn write_config(&mut self, offset: u32, val: u32, len: usize, _io_mgr: &Mutex<IoManager>) {
+    fn write_config(&mut self, offset: u32, val: u32, len: usize, _io_mgr: &RwLock<IoManager>) {
         let offset = offset as usize;
         for i in 0..len {
             if offset + i < 256 {
@@ -345,7 +345,7 @@ mod tests {
 
     #[test]
     fn test_pci_single_byte_write_0xcfc() {
-        let io_mgr = Arc::new(Mutex::new(IoManager::new()));
+        let io_mgr = Arc::new(RwLock::new(IoManager::new()));
         let mut host = PciHost::new(io_mgr);
 
         // Select Bus 0, Dev 1 (ISA Bridge), Func 0, Reg 0x60 (PIRQA)

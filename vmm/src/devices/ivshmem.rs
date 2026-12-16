@@ -8,7 +8,7 @@
 //! shared framebuffer with zero VM-exits on pixel writes.
 
 use std::io;
-use std::sync::Mutex;
+use std::sync::RwLock;
 
 use anyhow::{Result, anyhow};
 use vm_device::device_manager::IoManager;
@@ -201,7 +201,7 @@ impl PciDevice for IvshmemPciDevice {
         val
     }
 
-    fn write_config(&mut self, offset: u32, val: u32, len: usize, _io_mgr: &Mutex<IoManager>) {
+    fn write_config(&mut self, offset: u32, val: u32, len: usize, _io_mgr: &RwLock<IoManager>) {
         if offset == PCI_BAR2_OFFSET && len == 4 {
             let addr_mask = !(self.bar2_size - 1);
             if (val & addr_mask) == addr_mask {
@@ -240,7 +240,7 @@ mod tests {
 
     #[test]
     fn test_ivshmem_pci_config_and_bar2_sizing() {
-        let io_mgr = Mutex::new(IoManager::new());
+        let io_mgr = RwLock::new(IoManager::new());
         let mut dev = IvshmemPciDevice::new(IVSHMEM_BAR2_GPA as u32, IVSHMEM_SIZE_BYTES as u32);
 
         // Vendor/Device ID & Class Code
