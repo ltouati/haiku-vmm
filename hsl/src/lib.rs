@@ -9,12 +9,15 @@ pub mod shortcuts;
 pub mod terminal;
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use hsl_proto::WinSize;
+use hsl_proto::{VmConfigSnapshot, WinSize};
 
-pub use client::{client_exec_buffered, client_exec_stdio, client_ping, client_shutdown};
+pub use client::{
+    client_exec_buffered, client_exec_stdio, client_ping, client_shutdown, client_vm_control,
+    client_vm_set_config,
+};
 pub use daemon::HslDaemon;
 
 pub const DEFAULT_SOCKET_PATH: &str = "/tmp/hsld.sock";
@@ -45,6 +48,12 @@ pub trait RunningVm: Send {
     fn is_alive(&mut self) -> bool;
     fn wait_exit(&mut self, timeout: Duration);
     fn kill(&mut self);
+    fn pause(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn resume(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
     fn port_sink(&self) -> Option<std::sync::Arc<dyn PortForwardSink>> {
         None
     }
@@ -53,6 +62,16 @@ pub trait RunningVm: Send {
 /// Strategy for launching the Linux VM on demand (real `vmm-cli` or in-process mock in tests).
 pub trait VmLauncher: Send + Sync + 'static {
     fn launch(&self) -> anyhow::Result<Box<dyn RunningVm>>;
+    fn config_snapshot(&self) -> VmConfigSnapshot {
+        VmConfigSnapshot::default()
+    }
+    fn update_config(&self, _cfg: &VmConfigSnapshot) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn start_persistent_gui(&self, _daemon_socket: &Path) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn stop_persistent_gui(&self) {}
 }
 
 pub struct DaemonConfig {
@@ -554,5 +573,159 @@ mod tests {
 
         daemon.stop();
         let _ = bridge_join.join();
+    }
+
+    #[test]
+    fn test_daemon_vm_control_start_pause_resume_stop_and_config() {
+        use hsl_proto::{VmControlAction, VmRunState};
+        use std::sync::atomic::AtomicBool;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("hsld-ctl.sock");
+
+        let paused_flag = Arc::new(AtomicBool::new(false));
+        let cfg_store = Arc::new(std::sync::Mutex::new(VmConfigSnapshot {
+            memory_mib: 1024,
+            cpus: 2,
+            idle_timeout_secs: 60,
+            enable_net: true,
+            enable_balloon: true,
+            enable_gui: true,
+            enable_share: true,
+            disk_path: "/disk.qcow2".into(),
+            kernel_path: "/vmlinux".into(),
+            share_path: "/boot".into(),
+        }));
+
+        struct ControllableVm {
+            addr: SocketAddr,
+            shutdown: ShutdownHandle,
+            join: Option<thread::JoinHandle<()>>,
+            paused_flag: Arc<AtomicBool>,
+        }
+        impl RunningVm for ControllableVm {
+            fn agent_addr(&self) -> SocketAddr {
+                self.addr
+            }
+            fn is_alive(&mut self) -> bool {
+                self.join.as_ref().is_some_and(|j| !j.is_finished())
+            }
+            fn wait_exit(&mut self, timeout: Duration) {
+                let start = std::time::Instant::now();
+                while self.is_alive() && start.elapsed() < timeout {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                if !self.is_alive()
+                    && let Some(j) = self.join.take()
+                {
+                    let _ = j.join();
+                }
+            }
+            fn kill(&mut self) {
+                self.paused_flag.store(false, Ordering::SeqCst);
+                self.shutdown.request_shutdown();
+                if let Some(j) = self.join.take() {
+                    let _ = j.join();
+                }
+            }
+            fn pause(&mut self) -> anyhow::Result<()> {
+                self.paused_flag.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            fn resume(&mut self) -> anyhow::Result<()> {
+                self.paused_flag.store(false, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        struct ControllableLauncher {
+            launches: Arc<AtomicUsize>,
+            paused_flag: Arc<AtomicBool>,
+            cfg: Arc<std::sync::Mutex<VmConfigSnapshot>>,
+        }
+        impl VmLauncher for ControllableLauncher {
+            fn launch(&self) -> anyhow::Result<Box<dyn RunningVm>> {
+                self.launches.fetch_add(1, Ordering::SeqCst);
+                let srv = AgentServer::bind("127.0.0.1:0")?;
+                let addr = srv.local_addr();
+                let shutdown = srv.shutdown_handle();
+                let join = thread::spawn(move || {
+                    let _ = srv.run_until_stopped();
+                });
+                Ok(Box::new(ControllableVm {
+                    addr,
+                    shutdown,
+                    join: Some(join),
+                    paused_flag: Arc::clone(&self.paused_flag),
+                }))
+            }
+            fn config_snapshot(&self) -> VmConfigSnapshot {
+                self.cfg.lock().unwrap().clone()
+            }
+            fn update_config(&self, new_cfg: &VmConfigSnapshot) -> anyhow::Result<()> {
+                *self.cfg.lock().unwrap() = new_cfg.clone();
+                Ok(())
+            }
+        }
+
+        let launches = Arc::new(AtomicUsize::new(0));
+        let daemon = HslDaemon::start(
+            DaemonConfig {
+                socket_path: sock.clone(),
+                idle_timeout: Some(Duration::from_secs(60)),
+                boot_timeout: Duration::from_secs(5),
+            },
+            Arc::new(ControllableLauncher {
+                launches: Arc::clone(&launches),
+                paused_flag: Arc::clone(&paused_flag),
+                cfg: Arc::clone(&cfg_store),
+            }),
+        )
+        .unwrap();
+
+        // 1) Initial state is Stopped
+        let st = client_vm_control(&sock, VmControlAction::Status).unwrap();
+        assert_eq!(st.state, VmRunState::Stopped);
+        assert_eq!(st.config.memory_mib, 1024);
+        assert_eq!(st.config.cpus, 2);
+
+        // 2) Start -> Running
+        let st = client_vm_control(&sock, VmControlAction::Start).unwrap();
+        assert!(st.ok);
+        assert_eq!(st.state, VmRunState::Running);
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+
+        // 3) Pause -> Paused
+        let st = client_vm_control(&sock, VmControlAction::Pause).unwrap();
+        assert!(st.ok);
+        assert_eq!(st.state, VmRunState::Paused);
+        assert!(paused_flag.load(Ordering::SeqCst));
+
+        // 4) Resume -> Running
+        let st = client_vm_control(&sock, VmControlAction::Resume).unwrap();
+        assert!(st.ok);
+        assert_eq!(st.state, VmRunState::Running);
+        assert!(!paused_flag.load(Ordering::SeqCst));
+
+        // 5) Update config + Apply & Restart -> launches == 2 with new memory/cpus
+        let mut new_cfg = st.config;
+        new_cfg.memory_mib = 4096;
+        new_cfg.cpus = 4;
+        new_cfg.idle_timeout_secs = 0;
+        let st = client_vm_set_config(&sock, new_cfg, true).unwrap();
+        assert!(st.ok);
+        assert_eq!(st.state, VmRunState::Running);
+        assert_eq!(st.config.memory_mib, 4096);
+        assert_eq!(st.config.cpus, 4);
+        assert_eq!(st.config.idle_timeout_secs, 0);
+        assert_eq!(launches.load(Ordering::SeqCst), 2);
+
+        // 6) Stop while Paused cleanly resumes & stops VM
+        let _ = client_vm_control(&sock, VmControlAction::Pause).unwrap();
+        let st = client_vm_control(&sock, VmControlAction::Stop).unwrap();
+        assert!(st.ok);
+        assert_eq!(st.state, VmRunState::Stopped);
+
+        daemon.stop();
     }
 }

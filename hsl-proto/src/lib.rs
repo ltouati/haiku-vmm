@@ -27,6 +27,68 @@ const TAG_PORT_UPDATE: u8 = 0x0B;
 const TAG_SHUTDOWN: u8 = 0x0C;
 const TAG_PING: u8 = 0x0D;
 const TAG_PONG: u8 = 0x0E;
+const TAG_VM_CONTROL: u8 = 0x10;
+const TAG_VM_STATUS: u8 = 0x11;
+const TAG_VM_SET_CONFIG: u8 = 0x12;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum VmControlAction {
+    Status = 0,
+    Start = 1,
+    Stop = 2,
+    Pause = 3,
+    Resume = 4,
+    Restart = 5,
+}
+
+impl VmControlAction {
+    fn from_u8(v: u8) -> io::Result<Self> {
+        match v {
+            0 => Ok(Self::Status),
+            1 => Ok(Self::Start),
+            2 => Ok(Self::Stop),
+            3 => Ok(Self::Pause),
+            4 => Ok(Self::Resume),
+            5 => Ok(Self::Restart),
+            other => Err(invalid_data(format!("unknown VmControlAction {other}"))),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum VmRunState {
+    Stopped = 0,
+    Running = 1,
+    Paused = 2,
+}
+
+impl VmRunState {
+    fn from_u8(v: u8) -> io::Result<Self> {
+        match v {
+            0 => Ok(Self::Stopped),
+            1 => Ok(Self::Running),
+            2 => Ok(Self::Paused),
+            other => Err(invalid_data(format!("unknown VmRunState {other}"))),
+        }
+    }
+}
+
+/// Snapshot of runtime-configurable `hsld` VM parameters exchanged with the tray UI / CLI.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VmConfigSnapshot {
+    pub memory_mib: u64,
+    pub cpus: u8,
+    pub idle_timeout_secs: u64,
+    pub enable_net: bool,
+    pub enable_balloon: bool,
+    pub enable_gui: bool,
+    pub enable_share: bool,
+    pub disk_path: String,
+    pub kernel_path: String,
+    pub share_path: String,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WinSize {
@@ -87,6 +149,20 @@ pub enum Frame {
     Shutdown,
     Ping,
     Pong,
+    VmControl {
+        action: VmControlAction,
+    },
+    VmStatus {
+        state: VmRunState,
+        active_sessions: u32,
+        config: VmConfigSnapshot,
+        ok: bool,
+        message: String,
+    },
+    VmSetConfig {
+        config: VmConfigSnapshot,
+        restart_if_running: bool,
+    },
 }
 
 fn invalid_data(msg: impl Into<String>) -> io::Error {
@@ -102,6 +178,21 @@ fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> io::Result<()> {
 
 fn push_str(out: &mut Vec<u8>, s: &str) -> io::Result<()> {
     push_bytes(out, s.as_bytes())
+}
+
+fn push_vm_config(out: &mut Vec<u8>, cfg: &VmConfigSnapshot) -> io::Result<()> {
+    out.extend_from_slice(&cfg.memory_mib.to_le_bytes());
+    out.push(cfg.cpus);
+    out.extend_from_slice(&cfg.idle_timeout_secs.to_le_bytes());
+    let flags = u8::from(cfg.enable_net)
+        | (u8::from(cfg.enable_balloon) << 1)
+        | (u8::from(cfg.enable_gui) << 2)
+        | (u8::from(cfg.enable_share) << 3);
+    out.push(flags);
+    push_str(out, &cfg.disk_path)?;
+    push_str(out, &cfg.kernel_path)?;
+    push_str(out, &cfg.share_path)?;
+    Ok(())
 }
 
 fn push_u16_list(out: &mut Vec<u8>, list: &[u16]) -> io::Result<()> {
@@ -207,6 +298,32 @@ pub fn encode_frame(frame: &Frame) -> io::Result<Vec<u8>> {
         Frame::Shutdown => out.push(TAG_SHUTDOWN),
         Frame::Ping => out.push(TAG_PING),
         Frame::Pong => out.push(TAG_PONG),
+        Frame::VmControl { action } => {
+            out.push(TAG_VM_CONTROL);
+            out.push(*action as u8);
+        }
+        Frame::VmStatus {
+            state,
+            active_sessions,
+            config,
+            ok,
+            message,
+        } => {
+            out.push(TAG_VM_STATUS);
+            out.push(*state as u8);
+            out.extend_from_slice(&active_sessions.to_le_bytes());
+            out.push(u8::from(*ok));
+            push_str(&mut out, message)?;
+            push_vm_config(&mut out, config)?;
+        }
+        Frame::VmSetConfig {
+            config,
+            restart_if_running,
+        } => {
+            out.push(TAG_VM_SET_CONFIG);
+            out.push(u8::from(*restart_if_running));
+            push_vm_config(&mut out, config)?;
+        }
     }
 
     if out.len() > MAX_FRAME_LEN {
@@ -270,6 +387,32 @@ impl<'a> SliceReader<'a> {
 
     fn read_i32(&mut self) -> io::Result<i32> {
         Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+
+    fn read_u64(&mut self) -> io::Result<u64> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+
+    fn read_vm_config(&mut self) -> io::Result<VmConfigSnapshot> {
+        let memory_mib = self.read_u64()?;
+        let cpus = self.read_u8()?;
+        let idle_timeout_secs = self.read_u64()?;
+        let flags = self.read_u8()?;
+        let disk_path = self.read_str()?;
+        let kernel_path = self.read_str()?;
+        let share_path = self.read_str()?;
+        Ok(VmConfigSnapshot {
+            memory_mib,
+            cpus,
+            idle_timeout_secs,
+            enable_net: (flags & 1) != 0,
+            enable_balloon: (flags & 2) != 0,
+            enable_gui: (flags & 4) != 0,
+            enable_share: (flags & 8) != 0,
+            disk_path,
+            kernel_path,
+            share_path,
+        })
     }
 
     fn read_bytes(&mut self) -> io::Result<Vec<u8>> {
@@ -395,6 +538,31 @@ pub fn decode_frame(payload: &[u8]) -> io::Result<Frame> {
         TAG_SHUTDOWN => Frame::Shutdown,
         TAG_PING => Frame::Ping,
         TAG_PONG => Frame::Pong,
+        TAG_VM_CONTROL => Frame::VmControl {
+            action: VmControlAction::from_u8(r.read_u8()?)?,
+        },
+        TAG_VM_STATUS => {
+            let state = VmRunState::from_u8(r.read_u8()?)?;
+            let active_sessions = r.read_u32()?;
+            let ok = r.read_bool()?;
+            let message = r.read_str()?;
+            let config = r.read_vm_config()?;
+            Frame::VmStatus {
+                state,
+                active_sessions,
+                config,
+                ok,
+                message,
+            }
+        }
+        TAG_VM_SET_CONFIG => {
+            let restart_if_running = r.read_bool()?;
+            let config = r.read_vm_config()?;
+            Frame::VmSetConfig {
+                config,
+                restart_if_running,
+            }
+        }
         other => return Err(invalid_data(format!("unknown frame tag 0x{other:02x}"))),
     };
     r.finish()?;
@@ -576,6 +744,42 @@ mod tests {
             Frame::Shutdown,
             Frame::Ping,
             Frame::Pong,
+            Frame::VmControl {
+                action: VmControlAction::Pause,
+            },
+            Frame::VmStatus {
+                state: VmRunState::Paused,
+                active_sessions: 2,
+                config: VmConfigSnapshot {
+                    memory_mib: 2048,
+                    cpus: 4,
+                    idle_timeout_secs: 60,
+                    enable_net: true,
+                    enable_balloon: true,
+                    enable_gui: true,
+                    enable_share: true,
+                    disk_path: "/boot/home/vmm-cli/kernels/my-linux.qcow2".into(),
+                    kernel_path: "/boot/home/vmm-cli/kernels/vmlinux-6.6.14".into(),
+                    share_path: "/boot".into(),
+                },
+                ok: true,
+                message: "VM paused".into(),
+            },
+            Frame::VmSetConfig {
+                config: VmConfigSnapshot {
+                    memory_mib: 4096,
+                    cpus: 6,
+                    idle_timeout_secs: 0,
+                    enable_net: true,
+                    enable_balloon: true,
+                    enable_gui: true,
+                    enable_share: false,
+                    disk_path: "/boot/home/vmm-cli/kernels/my-linux.qcow2".into(),
+                    kernel_path: "/boot/home/vmm-cli/kernels/vmlinux-6.6.14".into(),
+                    share_path: "/boot".into(),
+                },
+                restart_if_running: true,
+            },
         ];
 
         let mut wire = Vec::new();

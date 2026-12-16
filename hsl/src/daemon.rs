@@ -13,7 +13,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use hsl_proto::{Frame, PROTOCOL_VERSION, read_frame, write_frame};
+use hsl_proto::{
+    Frame, PROTOCOL_VERSION, VmConfigSnapshot, VmControlAction, VmRunState, read_frame, write_frame,
+};
 
 use crate::{AgentEndpoint, DaemonConfig, PortForwardSink, RunningVm, VmLauncher};
 
@@ -88,10 +90,12 @@ struct ActiveVm {
     agent_writer: Arc<Mutex<AgentStream>>,
     agent_connected: Arc<AtomicBool>,
     reader_join: Option<JoinHandle<()>>,
+    paused: bool,
 }
 
 struct DaemonInner {
     cfg: DaemonConfig,
+    idle_timeout: Mutex<Option<Duration>>,
     launcher: Arc<dyn VmLauncher>,
     vm_state: Mutex<Option<ActiveVm>>,
     router: SessionRouter,
@@ -148,6 +152,10 @@ impl DaemonInner {
 
         if let Some(active) = guard.as_mut() {
             if active.vm.is_alive() {
+                if active.paused {
+                    active.vm.resume()?;
+                    active.paused = false;
+                }
                 if active.agent_connected.load(Ordering::Acquire) {
                     return Ok(Arc::clone(&active.agent_writer));
                 }
@@ -214,9 +222,165 @@ impl DaemonInner {
             agent_writer: Arc::clone(&agent_writer),
             agent_connected,
             reader_join: Some(reader_join),
+            paused: false,
         });
         self.mark_activity();
         Ok(agent_writer)
+    }
+
+    fn current_idle_timeout(&self) -> Option<Duration> {
+        self.idle_timeout.lock().ok().and_then(|g| *g)
+    }
+
+    fn vm_status_frame(&self, ok: bool, message: impl Into<String>) -> Frame {
+        let state = match self.vm_state.lock() {
+            Ok(mut guard) => {
+                if let Some(active) = guard.as_mut() {
+                    if active.vm.is_alive() {
+                        if active.paused {
+                            VmRunState::Paused
+                        } else {
+                            VmRunState::Running
+                        }
+                    } else {
+                        if let Some(mut dead) = guard.take() {
+                            dead.vm.kill();
+                            if let Some(j) = dead.reader_join.take() {
+                                let _ = j.join();
+                            }
+                        }
+                        VmRunState::Stopped
+                    }
+                } else {
+                    VmRunState::Stopped
+                }
+            }
+            Err(_) => VmRunState::Stopped,
+        };
+        let active_sessions = self
+            .router
+            .lock()
+            .map(|r| r.len() as u32)
+            .unwrap_or(0);
+        let mut config = self.launcher.config_snapshot();
+        config.idle_timeout_secs = self
+            .current_idle_timeout()
+            .map_or(0, |d| d.as_secs());
+        Frame::VmStatus {
+            state,
+            active_sessions,
+            config,
+            ok,
+            message: message.into(),
+        }
+    }
+
+    fn pause_vm(&self) -> anyhow::Result<()> {
+        let mut guard = self
+            .vm_state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("poisoned vm_state lock"))?;
+        let Some(active) = guard.as_mut() else {
+            anyhow::bail!("VM is not running");
+        };
+        if !active.vm.is_alive() {
+            anyhow::bail!("VM is not running");
+        }
+        if !active.paused {
+            active.vm.pause()?;
+            active.paused = true;
+        }
+        Ok(())
+    }
+
+    fn resume_vm(&self) -> anyhow::Result<()> {
+        let mut guard = self
+            .vm_state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("poisoned vm_state lock"))?;
+        let Some(active) = guard.as_mut() else {
+            anyhow::bail!("VM is not running");
+        };
+        if !active.vm.is_alive() {
+            anyhow::bail!("VM is not running");
+        }
+        if active.paused {
+            active.vm.resume()?;
+            active.paused = false;
+            self.mark_activity();
+        }
+        Ok(())
+    }
+
+    fn handle_vm_control(self: &Arc<Self>, action: VmControlAction) -> Frame {
+        match action {
+            VmControlAction::Status => self.vm_status_frame(true, ""),
+            VmControlAction::Start => match self.ensure_agent_writer() {
+                Ok(_) => self.vm_status_frame(true, "VM started"),
+                Err(e) => self.vm_status_frame(false, format!("Failed to start VM: {e}")),
+            },
+            VmControlAction::Stop => {
+                self.shutdown_vm();
+                self.vm_status_frame(true, "VM stopped")
+            }
+            VmControlAction::Pause => match self.pause_vm() {
+                Ok(()) => self.vm_status_frame(true, "VM paused"),
+                Err(e) => self.vm_status_frame(false, e.to_string()),
+            },
+            VmControlAction::Resume => match self.resume_vm() {
+                Ok(()) => self.vm_status_frame(true, "VM resumed"),
+                Err(e) => self.vm_status_frame(false, e.to_string()),
+            },
+            VmControlAction::Restart => {
+                self.shutdown_vm();
+                match self.ensure_agent_writer() {
+                    Ok(_) => self.vm_status_frame(true, "VM restarted"),
+                    Err(e) => self.vm_status_frame(false, format!("Failed to restart VM: {e}")),
+                }
+            }
+        }
+    }
+
+    fn handle_vm_set_config(
+        self: &Arc<Self>,
+        cfg: &VmConfigSnapshot,
+        restart_if_running: bool,
+    ) -> Frame {
+        if let Err(e) = self.launcher.update_config(cfg) {
+            return self.vm_status_frame(false, e.to_string());
+        }
+        if let Ok(mut it) = self.idle_timeout.lock() {
+            *it = if cfg.idle_timeout_secs == 0 {
+                None
+            } else {
+                Some(Duration::from_secs(cfg.idle_timeout_secs))
+            };
+        }
+        self.wake();
+
+        let was_running = self
+            .vm_state
+            .lock()
+            .is_ok_and(|mut g| g.as_mut().is_some_and(|a| a.vm.is_alive()));
+        if restart_if_running && was_running {
+            self.shutdown_vm();
+            match self.ensure_agent_writer() {
+                Ok(_) => self.vm_status_frame(true, "Configuration applied and VM restarted"),
+                Err(e) => self.vm_status_frame(
+                    false,
+                    format!("Configuration saved, but VM restart failed: {e}"),
+                ),
+            }
+        } else {
+            self.vm_status_frame(
+                true,
+                if was_running {
+                    "Configuration saved (will apply on next VM restart)"
+                } else {
+                    "Configuration saved"
+                },
+            )
+        }
     }
 
     fn shutdown_vm(&self) {
@@ -225,6 +389,10 @@ impl DaemonInner {
         if let Ok(mut guard) = self.vm_state.lock()
             && let Some(mut active) = guard.take()
         {
+            if active.paused {
+                let _ = active.vm.resume();
+                active.paused = false;
+            }
             if let Ok(mut w) = active.agent_writer.lock() {
                 let _ = write_frame(&mut *w, &Frame::Shutdown);
                 let _ = w.shutdown(Shutdown::Both);
@@ -251,9 +419,16 @@ impl DaemonInner {
     }
 
     fn maybe_idle_shutdown(&self) {
-        let Some(timeout) = self.cfg.idle_timeout else {
+        let Some(timeout) = self.current_idle_timeout() else {
             return;
         };
+        let is_paused = self
+            .vm_state
+            .lock()
+            .is_ok_and(|g| g.as_ref().is_some_and(|a| a.paused));
+        if is_paused {
+            return;
+        }
         let expired = {
             let empty = self.router.lock().is_ok_and(|r| r.is_empty());
             if !empty {
@@ -270,11 +445,14 @@ impl DaemonInner {
     }
 
     fn next_poll_timeout_ms(&self) -> libc::c_int {
-        let Some(timeout) = self.cfg.idle_timeout else {
+        let Some(timeout) = self.current_idle_timeout() else {
             return -1;
         };
-        let vm_running = self.vm_state.lock().is_ok_and(|g| g.is_some());
-        if !vm_running {
+        let vm_active_unpaused = self
+            .vm_state
+            .lock()
+            .is_ok_and(|g| g.as_ref().is_some_and(|a| !a.paused));
+        if !vm_active_unpaused {
             return -1;
         }
         let empty = self.router.lock().is_ok_and(|r| r.is_empty());
@@ -469,6 +647,21 @@ fn handle_client(mut reader: UnixStream, daemon: Arc<DaemonInner>) {
                 }
                 break;
             }
+            Frame::VmControl { action } => {
+                let resp = daemon.handle_vm_control(action);
+                if let Ok(mut w) = client_writer.lock() {
+                    let _ = write_frame(&mut *w, &resp);
+                }
+            }
+            Frame::VmSetConfig {
+                config,
+                restart_if_running,
+            } => {
+                let resp = daemon.handle_vm_set_config(&config, restart_if_running);
+                if let Ok(mut w) = client_writer.lock() {
+                    let _ = write_frame(&mut *w, &resp);
+                }
+            }
             Frame::OpenSession {
                 argv,
                 env,
@@ -629,8 +822,10 @@ impl HslDaemon {
         set_nonblocking(wake_tx.as_raw_fd())?;
 
         let socket_path = cfg.socket_path.clone();
+        let initial_idle = cfg.idle_timeout;
         let inner = Arc::new(DaemonInner {
             cfg,
+            idle_timeout: Mutex::new(initial_idle),
             launcher,
             vm_state: Mutex::new(None),
             router: Arc::new(Mutex::new(HashMap::new())),
@@ -646,6 +841,11 @@ impl HslDaemon {
             .spawn(move || {
                 run_accept_loop(listener, wake_rx, inner_loop);
             })?;
+
+        // Launch persistent GUI renderer & Deskbar tray (if --gui enabled) now that socket is bound.
+        if let Err(e) = inner.launcher.start_persistent_gui(&socket_path) {
+            eprintln!("hsld warning: persistent GUI launch failed: {e}");
+        }
 
         Ok(Self {
             inner,
@@ -665,6 +865,7 @@ impl HslDaemon {
             let _ = j.join();
         }
         self.inner.shutdown_vm();
+        self.inner.launcher.stop_persistent_gui();
         let _ = std::fs::remove_file(&self.socket_path);
     }
 }

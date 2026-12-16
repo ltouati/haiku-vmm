@@ -282,16 +282,124 @@ fn main() -> anyhow::Result<()> {
         disk: disk_abs.clone(),
         disk_size_gb: args.disk_size_gb,
         memory_mib: args.memory,
-        distro,
-        rootfs_tar: rootfs_tar_abs,
-        bootstrap_initrd: bootstrap_initrd_abs,
-        hsl_agent: hsl_agent_abs,
+        distro: distro.clone(),
+        rootfs_tar: rootfs_tar_abs.clone(),
+        bootstrap_initrd: bootstrap_initrd_abs.clone(),
+        hsl_agent: hsl_agent_abs.clone(),
         wl_demo: wl_demo_abs,
-        import_raw: import_raw_abs,
-        cache_dir: cache_dir_abs,
+        import_raw: import_raw_abs.clone(),
+        cache_dir: cache_dir_abs.clone(),
         log_file: args.vmm_log.clone(),
     };
     let guest_user = detect_host_guest_user(args.user.as_deref());
+    let share_default = share_abs.clone();
+    let gui_default = hsl_gui_abs.clone();
+    let persist_autostart =
+        !args.no_save_autostart || args.socket == std::path::Path::new(hsl::DEFAULT_SOCKET_PATH);
+    let on_config_updated: Option<hsl::launcher::ConfigUpdatedHook> =
+        if persist_autostart {
+            let vmm_cli_p = vmm_cli_abs.clone();
+            let kernel_p = kernel_abs.clone();
+            let disk_p = disk_abs.clone();
+            let init_p = args.init.clone();
+            let agent_port_p = args.agent_port;
+            let socket_p = args.socket.clone();
+            let boot_timeout_p = args.boot_timeout;
+            let cloud_init_p = cloud_init_abs.clone();
+            let gui_bin_p = hsl_gui_abs.clone();
+            let gui_port_p = args.gui_port;
+            let disk_size_gb_p = args.disk_size_gb;
+            let distro_p = distro.as_str();
+            let bootstrap_p = bootstrap_initrd_abs.clone();
+            let hsl_agent_p = hsl_agent_abs.clone();
+            let cache_p = cache_dir_abs.clone();
+            let rootfs_tar_p = rootfs_tar_abs.clone();
+            let import_raw_p = import_raw_abs.clone();
+            let user_p = args.user.clone();
+            Some(Arc::new(move |snap: &hsl_proto::VmConfigSnapshot| {
+                let mut saved = vec![
+                    "--vmm-cli".into(),
+                    vmm_cli_p.to_string_lossy().into_owned(),
+                    "--kernel".into(),
+                    kernel_p.to_string_lossy().into_owned(),
+                    "--disk".into(),
+                    disk_p.to_string_lossy().into_owned(),
+                    "--memory".into(),
+                    snap.memory_mib.to_string(),
+                    "--cpus".into(),
+                    snap.cpus.to_string(),
+                    "--init".into(),
+                    init_p.clone(),
+                    "--agent-port".into(),
+                    agent_port_p.to_string(),
+                    "--socket".into(),
+                    socket_p.to_string_lossy().into_owned(),
+                    "--idle-timeout".into(),
+                    snap.idle_timeout_secs.to_string(),
+                    "--boot-timeout".into(),
+                    boot_timeout_p.to_string(),
+                    "--no-save-autostart".into(),
+                ];
+                if snap.enable_share && !snap.share_path.is_empty() {
+                    saved.push("--share".into());
+                    saved.push(snap.share_path.clone());
+                } else {
+                    saved.push("--no-share".into());
+                }
+                if let Some(ci) = cloud_init_p.as_ref() {
+                    saved.push("--cloud-init".into());
+                    saved.push(ci.to_string_lossy().into_owned());
+                }
+                if use_vsock || snap.enable_gui {
+                    saved.push("--vsock".into());
+                }
+                if !snap.enable_net {
+                    saved.push("--no-net".into());
+                }
+                if snap.enable_balloon {
+                    saved.push("--balloon".into());
+                }
+                if snap.enable_gui {
+                    saved.push("--gui".into());
+                    saved.push("--hsl-gui".into());
+                    saved.push(gui_bin_p.to_string_lossy().into_owned());
+                    saved.push("--gui-port".into());
+                    saved.push(gui_port_p.to_string());
+                }
+                saved.push("--disk-size-gb".into());
+                saved.push(disk_size_gb_p.to_string());
+                saved.push("--distro".into());
+                saved.push(distro_p.clone());
+                saved.push("--bootstrap-initrd".into());
+                saved.push(bootstrap_p.to_string_lossy().into_owned());
+                saved.push("--hsl-agent".into());
+                saved.push(hsl_agent_p.to_string_lossy().into_owned());
+                saved.push("--cache-dir".into());
+                saved.push(cache_p.to_string_lossy().into_owned());
+                if let Some(rt) = rootfs_tar_p.as_ref() {
+                    saved.push("--rootfs-tar".into());
+                    saved.push(rt.to_string_lossy().into_owned());
+                }
+                if let Some(ir) = import_raw_p.as_ref() {
+                    saved.push("--import-raw".into());
+                    saved.push(ir.to_string_lossy().into_owned());
+                }
+                if let Some(u) = user_p.as_ref() {
+                    saved.push("--user".into());
+                    saved.push(u.clone());
+                }
+                if let Ok(self_exe) = std::env::current_exe().and_then(std::fs::canonicalize) {
+                    let _ = write_daemon_autostart_script(
+                        std::path::Path::new(DEFAULT_DAEMON_AUTOSTART_SCRIPT),
+                        &self_exe,
+                        &saved,
+                    );
+                }
+            }))
+        } else {
+            None
+        };
+
     let launcher = Arc::new(VmmCliLauncher::new(VmmCliConfig {
         vmm_cli: vmm_cli_abs,
         kernel: kernel_abs,
@@ -312,6 +420,9 @@ fn main() -> anyhow::Result<()> {
         log_file: args.vmm_log,
         provision: Some(provision_cfg),
         guest_user,
+        default_share_dir: share_default,
+        default_gui_binary: gui_default,
+        on_config_updated,
     }));
 
     let idle_timeout = if args.idle_timeout == 0 {

@@ -11,10 +11,10 @@ use hsl::shortcuts::{
     ShortcutSpec, create_shortcut, list_shortcuts, remove_shortcut, sync_desktop_entries,
 };
 use hsl::{
-    DEFAULT_SOCKET_PATH, ExecRequest, client_exec_buffered, client_exec_stdio, client_ping,
-    client_shutdown,
+    DEFAULT_SOCKET_PATH, ExecRequest, client_exec_buffered, client_exec_stdio, client_shutdown,
+    client_vm_control,
 };
-use hsl_proto::{DEFAULT_HOST_MOUNT, haiku_to_linux_path};
+use hsl_proto::{DEFAULT_HOST_MOUNT, VmControlAction, VmRunState, haiku_to_linux_path};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -42,7 +42,23 @@ struct Args {
     #[arg(long)]
     shutdown: bool,
 
-    /// Check whether `hsld` is running
+    /// Start the Linux VM if stopped (or resume if paused)
+    #[arg(long)]
+    start: bool,
+
+    /// Pause the running Linux VM (freeze vCPUs at 0% CPU)
+    #[arg(long)]
+    pause: bool,
+
+    /// Resume a paused Linux VM
+    #[arg(long)]
+    resume: bool,
+
+    /// Restart the Linux VM cleanly
+    #[arg(long)]
+    restart: bool,
+
+    /// Check `hsld` and VM status & configuration
     #[arg(long)]
     status: bool,
 
@@ -298,15 +314,53 @@ fn main() -> ExitCode {
     }
 
     if args.status {
-        match client_ping(&sock) {
-            Ok(true) => {
-                println!("hsld is running ({})", sock.display());
+        match client_vm_control(&sock, VmControlAction::Status) {
+            Ok(st) => {
+                let state_str = match st.state {
+                    VmRunState::Stopped => "Stopped",
+                    VmRunState::Running => "Running",
+                    VmRunState::Paused => "Paused",
+                };
+                println!(
+                    "hsld is running ({}) — VM: {state_str} | {} MiB RAM | {} vCPU(s) | {} active session(s) | idle={}s",
+                    sock.display(),
+                    st.config.memory_mib,
+                    st.config.cpus,
+                    st.active_sessions,
+                    st.config.idle_timeout_secs,
+                );
                 return ExitCode::SUCCESS;
             }
-            _ => {
+            Err(_) => {
                 eprintln!("hsld is not running ({})", sock.display());
                 return ExitCode::from(1);
             }
+        }
+    }
+
+    for (flag, action) in [
+        (args.start, VmControlAction::Start),
+        (args.pause, VmControlAction::Pause),
+        (args.resume, VmControlAction::Resume),
+        (args.restart, VmControlAction::Restart),
+    ] {
+        if flag {
+            return match client_vm_control(&sock, action) {
+                Ok(st) if st.ok => {
+                    if !st.message.is_empty() {
+                        println!("{}", st.message);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Ok(st) => {
+                    eprintln!("hsl control failed: {}", st.message);
+                    ExitCode::from(1)
+                }
+                Err(e) => {
+                    eprintln!("hsl control error: {e}");
+                    ExitCode::from(1)
+                }
+            };
         }
     }
 

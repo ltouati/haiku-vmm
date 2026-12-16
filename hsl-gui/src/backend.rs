@@ -5,6 +5,18 @@
 #[cfg(target_os = "haiku")]
 use std::sync::Arc;
 
+/// User-edited VM configuration fields submitted from the native Configuration Popup.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VmConfigEdit {
+    pub memory_mib: u32,
+    pub cpus: u32,
+    pub idle_timeout_secs: u64,
+    pub net_enabled: bool,
+    pub balloon_enabled: bool,
+    pub share_enabled: bool,
+    pub gui_enabled: bool,
+}
+
 /// Blit rectangle parameters delivered to the native window backend.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BlitRect {
@@ -30,7 +42,8 @@ pub trait GuiBackend: Send + Sync {
     fn quit(&self);
 }
 
-/// Event callbacks invoked by the native platform UI loop into the Rust `GuiSession`.
+/// Event callbacks invoked by the native platform UI loop into the Rust `GuiSession`
+/// and optional Deskbar/VM control handler.
 pub trait GuiEventHandler: Send + Sync + 'static {
     fn on_ready(&self, screen_w: u32, screen_h: u32);
     fn on_pointer_enter(&self, wid: u32, x: f32, y: f32);
@@ -44,20 +57,53 @@ pub trait GuiEventHandler: Send + Sync + 'static {
     fn on_close_requested(&self, wid: u32) -> bool;
     fn on_keymap_changed(&self);
     fn on_clipboard_changed(&self);
+
+    fn on_tray_toggle_popup(&self, _screen_x: f32, _screen_y: f32) {}
+    fn on_vm_action(&self, _raw_action: i32) {}
+    fn on_vm_set_config(&self, _edit: VmConfigEdit, _restart_if_running: bool) {}
 }
 
 #[cfg(target_os = "haiku")]
 pub mod haiku {
     use super::*;
+    use crate::control::{VmStatusSink, VmStatusSnapshot, encode_vm_state};
     use crate::keymap::{HaikuKeyMapView, build_xkb_keymap_from_haiku};
     use hsl_proto::gui::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, MAX_GUI_CLIPBOARD_LEN};
     use std::ffi::{CString, c_char, c_void};
+    use std::path::Path;
     use std::sync::atomic::{AtomicPtr, Ordering};
 
     const B_PRIMARY_MOUSE_BUTTON: u32 = 0x01;
     const B_SECONDARY_MOUSE_BUTTON: u32 = 0x02;
     const B_TERTIARY_MOUSE_BUTTON: u32 = 0x04;
     const HAIKU_CHARS_SCAN_LIMIT: usize = 65_536;
+
+    #[repr(C)]
+    struct BeVmStatus {
+        state: i32,
+        memory_mib: u32,
+        cpus: u32,
+        idle_timeout_secs: u64,
+        net_enabled: u8,
+        balloon_enabled: u8,
+        share_enabled: u8,
+        gui_enabled: u8,
+        disk_path: *const c_char,
+        kernel_path: *const c_char,
+        busy_msg: *const c_char,
+        notice_msg: *const c_char,
+    }
+
+    #[repr(C)]
+    struct BeVmConfigEdit {
+        memory_mib: u32,
+        cpus: u32,
+        idle_timeout_secs: u64,
+        net_enabled: u8,
+        balloon_enabled: u8,
+        share_enabled: u8,
+        gui_enabled: u8,
+    }
 
     #[repr(C)]
     struct BeCallbacks {
@@ -70,6 +116,9 @@ pub mod haiku {
         on_close_req: extern "C" fn(*mut c_void, u32) -> u8,
         on_keymap_changed: extern "C" fn(*mut c_void),
         on_clipboard_changed: extern "C" fn(*mut c_void),
+        on_tray_toggle_popup: extern "C" fn(*mut c_void, f32, f32),
+        on_vm_action: extern "C" fn(*mut c_void, i32),
+        on_vm_set_config: extern "C" fn(*mut c_void, *const BeVmConfigEdit, u8),
     }
 
     #[repr(C)]
@@ -117,6 +166,15 @@ pub mod haiku {
         fn be_app_run(app: *mut BeAppHandle);
         fn be_app_quit(app: *mut BeAppHandle);
         fn be_app_destroy(app: *mut BeAppHandle);
+        fn be_deskbar_install(app: *mut BeAppHandle, tray_addon_path: *const c_char);
+        fn be_deskbar_remove(app: *mut BeAppHandle);
+        fn be_vm_status_update(app: *mut BeAppHandle, status: *const BeVmStatus);
+        fn be_config_popup_toggle(
+            app: *mut BeAppHandle,
+            screen_x: f32,
+            screen_y: f32,
+            status: *const BeVmStatus,
+        );
         fn be_win_create(app: *mut BeAppHandle, wid: u32, w: u32, h: u32, title: *const c_char);
         fn be_win_set_title(app: *mut BeAppHandle, wid: u32, title: *const c_char);
         fn be_win_blit(
@@ -196,6 +254,34 @@ pub mod haiku {
     extern "C" fn cb_clipboard_changed(ud: *mut c_void) {
         let ctx = unsafe { &*(ud.cast::<CallbackContext>()) };
         ctx.handler.on_clipboard_changed();
+    }
+
+    extern "C" fn cb_tray_toggle_popup(ud: *mut c_void, sx: f32, sy: f32) {
+        let ctx = unsafe { &*(ud.cast::<CallbackContext>()) };
+        ctx.handler.on_tray_toggle_popup(sx, sy);
+    }
+
+    extern "C" fn cb_vm_action(ud: *mut c_void, action: i32) {
+        let ctx = unsafe { &*(ud.cast::<CallbackContext>()) };
+        ctx.handler.on_vm_action(action);
+    }
+
+    extern "C" fn cb_vm_set_config(ud: *mut c_void, raw_ptr: *const BeVmConfigEdit, restart: u8) {
+        if raw_ptr.is_null() {
+            return;
+        }
+        let ctx = unsafe { &*(ud.cast::<CallbackContext>()) };
+        let raw = unsafe { &*raw_ptr };
+        let edit = VmConfigEdit {
+            memory_mib: raw.memory_mib,
+            cpus: raw.cpus,
+            idle_timeout_secs: raw.idle_timeout_secs,
+            net_enabled: raw.net_enabled != 0,
+            balloon_enabled: raw.balloon_enabled != 0,
+            share_enabled: raw.share_enabled != 0,
+            gui_enabled: raw.gui_enabled != 0,
+        };
+        ctx.handler.on_vm_set_config(edit, restart != 0);
     }
 
     extern "C" fn cb_read_clipboard(ud: *mut c_void, data: *const u8, len: usize) {
@@ -295,6 +381,35 @@ pub mod haiku {
         *out = Some(build_xkb_keymap_from_haiku(&view));
     }
 
+    fn with_c_status<F: FnOnce(&BeVmStatus)>(status: &VmStatusSnapshot, f: F) {
+        let c_disk = CString::new(status.config.disk_path.replace('\0', " ")).unwrap_or_default();
+        let c_kernel =
+            CString::new(status.config.kernel_path.replace('\0', " ")).unwrap_or_default();
+        let c_busy = status
+            .busy_message
+            .as_deref()
+            .and_then(|s| CString::new(s.replace('\0', " ")).ok());
+        let c_notice = status
+            .notice_message
+            .as_deref()
+            .and_then(|s| CString::new(s.replace('\0', " ")).ok());
+        let raw = BeVmStatus {
+            state: encode_vm_state(status.state),
+            memory_mib: u32::try_from(status.config.memory_mib).unwrap_or(u32::MAX),
+            cpus: u32::from(status.config.cpus),
+            idle_timeout_secs: status.config.idle_timeout_secs,
+            net_enabled: u8::from(status.config.enable_net),
+            balloon_enabled: u8::from(status.config.enable_balloon),
+            share_enabled: u8::from(status.config.enable_share),
+            gui_enabled: u8::from(status.config.enable_gui),
+            disk_path: c_disk.as_ptr(),
+            kernel_path: c_kernel.as_ptr(),
+            busy_msg: c_busy.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+            notice_msg: c_notice.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+        };
+        f(&raw);
+    }
+
     pub struct HaikuBackend {
         app: AtomicPtr<BeAppHandle>,
     }
@@ -320,6 +435,9 @@ pub mod haiku {
                 on_close_req: cb_close_req,
                 on_keymap_changed: cb_keymap_changed,
                 on_clipboard_changed: cb_clipboard_changed,
+                on_tray_toggle_popup: cb_tray_toggle_popup,
+                on_vm_action: cb_vm_action,
+                on_vm_set_config: cb_vm_set_config,
             };
             let handle = unsafe { be_app_create(cbs) };
             self.app.store(handle, Ordering::Release);
@@ -331,6 +449,46 @@ pub mod haiku {
                 be_app_destroy(handle);
                 drop(Box::from_raw(ctx));
             }
+        }
+
+        pub fn install_deskbar(&self, tray_addon_path: &Path) {
+            let app = self.app.load(Ordering::Acquire);
+            if app.is_null() {
+                return;
+            }
+            let s = tray_addon_path.to_string_lossy();
+            if let Ok(c_path) = CString::new(s.as_ref()) {
+                unsafe { be_deskbar_install(app, c_path.as_ptr()) };
+            }
+        }
+
+        pub fn remove_deskbar(&self) {
+            let app = self.app.load(Ordering::Acquire);
+            if !app.is_null() {
+                unsafe { be_deskbar_remove(app) };
+            }
+        }
+
+        pub fn toggle_config_popup(&self, screen_x: f32, screen_y: f32, status: &VmStatusSnapshot) {
+            let app = self.app.load(Ordering::Acquire);
+            if app.is_null() {
+                return;
+            }
+            with_c_status(status, |raw| unsafe {
+                be_config_popup_toggle(app, screen_x, screen_y, raw);
+            });
+        }
+    }
+
+    impl VmStatusSink for HaikuBackend {
+        fn on_vm_status_updated(&self, status: &VmStatusSnapshot) {
+            let app = self.app.load(Ordering::Acquire);
+            if app.is_null() {
+                return;
+            }
+            with_c_status(status, |raw| unsafe {
+                be_vm_status_update(app, raw);
+            });
         }
     }
 

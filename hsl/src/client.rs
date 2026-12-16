@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use hsl_proto::{Frame, PROTOCOL_VERSION, read_frame, write_frame};
+use hsl_proto::{
+    Frame, PROTOCOL_VERSION, VmConfigSnapshot, VmControlAction, VmRunState, read_frame, write_frame,
+};
 
 use crate::ExecRequest;
 use crate::terminal::{RawModeGuard, get_winsize, is_tty};
@@ -43,6 +45,73 @@ pub fn client_shutdown(socket_path: &Path) -> anyhow::Result<()> {
     write_frame(&mut s, &Frame::Shutdown)?;
     let _ = read_frame(&mut s)?;
     Ok(())
+}
+
+/// Result returned by `hsld` for VM control and configuration requests.
+#[derive(Clone, Debug)]
+pub struct VmStatusReply {
+    pub state: VmRunState,
+    pub active_sessions: u32,
+    pub config: VmConfigSnapshot,
+    pub ok: bool,
+    pub message: String,
+}
+
+/// Send a `VmControl` action (`Status`, `Start`, `Stop`, `Pause`, `Resume`, `Restart`) to `hsld`.
+pub fn client_vm_control(
+    socket_path: &Path,
+    action: VmControlAction,
+) -> anyhow::Result<VmStatusReply> {
+    let mut s = connect_and_hello(socket_path)?;
+    write_frame(&mut s, &Frame::VmControl { action })?;
+    match read_frame(&mut s)? {
+        Some(Frame::VmStatus {
+            state,
+            active_sessions,
+            config,
+            ok,
+            message,
+        }) => Ok(VmStatusReply {
+            state,
+            active_sessions,
+            config,
+            ok,
+            message,
+        }),
+        other => anyhow::bail!("Unexpected response to VmControl: {other:?}"),
+    }
+}
+
+/// Update `hsld`'s runtime VM configuration (optionally restarting the VM if running).
+pub fn client_vm_set_config(
+    socket_path: &Path,
+    config: VmConfigSnapshot,
+    restart_if_running: bool,
+) -> anyhow::Result<VmStatusReply> {
+    let mut s = connect_and_hello(socket_path)?;
+    write_frame(
+        &mut s,
+        &Frame::VmSetConfig {
+            config,
+            restart_if_running,
+        },
+    )?;
+    match read_frame(&mut s)? {
+        Some(Frame::VmStatus {
+            state,
+            active_sessions,
+            config,
+            ok,
+            message,
+        }) => Ok(VmStatusReply {
+            state,
+            active_sessions,
+            config,
+            ok,
+            message,
+        }),
+        other => anyhow::bail!("Unexpected response to VmSetConfig: {other:?}"),
+    }
 }
 
 /// Run a non-interactive command through `hsld`, returning `(exit_code, stdout, stderr)`.
