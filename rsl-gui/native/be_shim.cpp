@@ -84,7 +84,8 @@ struct BeCallbacks {
     void (*on_ready)(void* ud, uint32_t screen_w, uint32_t screen_h);
     void (*on_pointer)(void* ud, uint32_t wid, uint8_t kind, float x, float y);
     void (*on_button)(void* ud, uint32_t wid, uint32_t renku_mask_btn, uint8_t pressed);
-    void (*on_key)(void* ud, uint32_t wid, int32_t renku_key, uint32_t renku_mods, uint8_t pressed);
+    void (*on_key)(void* ud, uint32_t wid, int32_t renku_key, uint32_t renku_mods, uint8_t pressed,
+                   const char* utf8, size_t utf8_len);
     void (*on_configure)(void* ud, uint32_t wid, uint32_t w, uint32_t h, uint8_t active);
     uint8_t (*on_close_req)(void* ud, uint32_t wid);
     void (*on_keymap_changed)(void* ud);
@@ -551,8 +552,21 @@ public:
                 int32 raw_key = 0, raw_mods = 0;
                 msg->FindInt32("key", &raw_key);
                 msg->FindInt32("modifiers", &raw_mods);
+                const char* utf8 = nullptr;
+                size_t utf8_len = 0;
+                char raw_char_buf[2] = {0, 0};
+                if (msg->FindString("bytes", &utf8) == B_OK && utf8 != nullptr) {
+                    utf8_len = std::strlen(utf8);
+                } else {
+                    int32 raw_ch = 0;
+                    if (msg->FindInt32("raw_char", &raw_ch) == B_OK && raw_ch > 0 && raw_ch <= 0x7f) {
+                        raw_char_buf[0] = static_cast<char>(raw_ch);
+                        utf8 = raw_char_buf;
+                        utf8_len = 1;
+                    }
+                }
                 cb_.on_key(cb_.user_data, wid_, raw_key, static_cast<uint32_t>(raw_mods),
-                           pressed ? 1 : 0);
+                           pressed ? 1 : 0, utf8, utf8_len);
                 return;
             }
             default:

@@ -191,8 +191,8 @@ fn run_platform(cli: CliArgs) {
             self.session.on_pointer_button(wid, linux_btn, pressed);
         }
 
-        fn on_key(&self, wid: u32, renku_key: i32, renku_mods: u32, pressed: bool) {
-            self.session.on_key(wid, renku_key, renku_mods, pressed);
+        fn on_key(&self, wid: u32, renku_key: i32, renku_mods: u32, pressed: bool, utf8: &str) {
+            self.session.on_key(wid, renku_key, renku_mods, pressed, utf8);
         }
 
         fn on_configure(&self, wid: u32, width: u32, height: u32, active: bool) {

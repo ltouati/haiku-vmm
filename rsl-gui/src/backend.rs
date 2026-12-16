@@ -2,6 +2,7 @@
 //! GUI platform backend trait (`RenkuBackend` on RenkuOS via `be_shim.cpp`, plus `MockBackend`
 //! for pure-Rust tests on Linux).
 
+use crate::keymap::CompiledRenkuKeyMap;
 #[cfg(target_os = "haiku")]
 use std::sync::Arc;
 
@@ -40,6 +41,12 @@ pub trait GuiBackend: Send + Sync {
     fn read_clipboard(&self) -> Option<String>;
     fn write_clipboard(&self, text: &str);
     fn read_xkb_keymap(&self) -> Option<String>;
+    fn read_compiled_keymap(&self) -> Option<CompiledRenkuKeyMap> {
+        self.read_xkb_keymap().map(|xkb_keymap| CompiledRenkuKeyMap {
+            xkb_keymap,
+            reverse_map: std::collections::HashMap::new(),
+        })
+    }
     fn quit(&self);
 }
 
@@ -52,7 +59,7 @@ pub trait GuiEventHandler: Send + Sync + 'static {
     fn on_pointer_motion(&self, wid: u32, x: f32, y: f32);
     fn on_pointer_wheel(&self, wid: u32, dx: f32, dy: f32);
     fn on_pointer_button(&self, wid: u32, linux_btn: u32, pressed: bool);
-    fn on_key(&self, wid: u32, renku_key: i32, renku_mods: u32, pressed: bool);
+    fn on_key(&self, wid: u32, renku_key: i32, renku_mods: u32, pressed: bool, utf8: &str);
     fn on_configure(&self, wid: u32, width: u32, height: u32, active: bool);
     /// Returns `true` if the window should close immediately (guest disconnected or repeated close).
     fn on_close_requested(&self, wid: u32) -> bool;
@@ -69,7 +76,7 @@ pub trait GuiEventHandler: Send + Sync + 'static {
 pub mod renku {
     use super::*;
     use crate::control::{VmStatusSink, VmStatusSnapshot, encode_vm_state};
-    use crate::keymap::{RenkuKeyMapView, build_xkb_keymap_from_renku};
+    use crate::keymap::{CompiledRenkuKeyMap, RenkuKeyMapView, compile_renku_keymap};
     use rsl_proto::gui::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, MAX_GUI_CLIPBOARD_LEN};
     use std::ffi::{CString, c_char, c_void};
     use std::path::Path;
@@ -115,7 +122,7 @@ pub mod renku {
         on_ready: extern "C" fn(*mut c_void, u32, u32),
         on_pointer: extern "C" fn(*mut c_void, u32, u8, f32, f32),
         on_button: extern "C" fn(*mut c_void, u32, u32, u8),
-        on_key: extern "C" fn(*mut c_void, u32, i32, u32, u8),
+        on_key: extern "C" fn(*mut c_void, u32, i32, u32, u8, *const c_char, usize),
         on_configure: extern "C" fn(*mut c_void, u32, u32, u32, u8),
         on_close_req: extern "C" fn(*mut c_void, u32) -> u8,
         on_keymap_changed: extern "C" fn(*mut c_void),
@@ -252,9 +259,23 @@ pub mod renku {
         ctx.handler.on_pointer_button(wid, linux_btn, pressed != 0);
     }
 
-    extern "C" fn cb_key(ud: *mut c_void, wid: u32, key: i32, mods: u32, pressed: u8) {
+    extern "C" fn cb_key(
+        ud: *mut c_void,
+        wid: u32,
+        key: i32,
+        mods: u32,
+        pressed: u8,
+        utf8_ptr: *const c_char,
+        utf8_len: usize,
+    ) {
         let ctx = unsafe { &*(ud.cast::<CallbackContext>()) };
-        ctx.handler.on_key(wid, key, mods, pressed != 0);
+        let utf8 = if !utf8_ptr.is_null() && utf8_len > 0 && utf8_len <= 16 {
+            let bytes = unsafe { std::slice::from_raw_parts(utf8_ptr.cast::<u8>(), utf8_len) };
+            std::str::from_utf8(bytes).unwrap_or("")
+        } else {
+            ""
+        };
+        ctx.handler.on_key(wid, key, mods, pressed != 0, utf8);
     }
 
     extern "C" fn cb_configure(ud: *mut c_void, wid: u32, w: u32, h: u32, active: u8) {
@@ -335,7 +356,7 @@ pub mod renku {
     }
 
     extern "C" fn cb_read_keymap(ud: *mut c_void, raw_ptr: *const BeKeyMapRaw) {
-        let out = unsafe { &mut *(ud.cast::<Option<String>>()) };
+        let out = unsafe { &mut *(ud.cast::<Option<CompiledRenkuKeyMap>>()) };
         if raw_ptr.is_null() {
             return;
         }
@@ -411,7 +432,7 @@ pub mod renku {
             tilde_tables: raw.tilde_tables,
             chars: chars_slice,
         };
-        *out = Some(build_xkb_keymap_from_renku(&view));
+        *out = Some(compile_renku_keymap(&view));
     }
 
     fn with_c_status<F: FnOnce(&BeVmStatus)>(status: &VmStatusSnapshot, f: F) {
@@ -598,9 +619,16 @@ pub mod renku {
         }
 
         fn read_xkb_keymap(&self) -> Option<String> {
-            let mut out: Option<String> = None;
+            self.read_compiled_keymap().map(|c| c.xkb_keymap)
+        }
+
+        fn read_compiled_keymap(&self) -> Option<CompiledRenkuKeyMap> {
+            let mut out: Option<CompiledRenkuKeyMap> = None;
             unsafe {
-                be_read_key_map(cb_read_keymap, (&mut out as *mut Option<String>).cast());
+                be_read_key_map(
+                    cb_read_keymap,
+                    (&mut out as *mut Option<CompiledRenkuKeyMap>).cast(),
+                );
             }
             out
         }

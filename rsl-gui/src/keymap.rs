@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! RenkuOS raw keycode, modifier, and live `key_map` -> XKB translation for Linux Wayland apps.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 // RenkuOS InterfaceDefs.h modifier bitmasks
@@ -455,10 +456,62 @@ fn lookup_layer_sym(
     }
 }
 
+/// Evdev keycode and XKB layer modifiers required to synthesize a UTF-8 character
+/// when an input source (such as `HaikuRemoteDesktop`) omits the hardware scancode (`key == 0`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SyntheticKeyStroke {
+    pub evdev: u32,
+    pub layer_depressed: u32,
+    pub layer_locked: u32,
+}
+
+/// Synthesized XKB keymap string paired with its reverse UTF-8 -> `(evdev, layer_mods)` table.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CompiledRenkuKeyMap {
+    pub xkb_keymap: String,
+    pub reverse_map: HashMap<String, SyntheticKeyStroke>,
+}
+
+impl CompiledRenkuKeyMap {
+    #[must_use]
+    pub fn resolve_utf8(&self, utf8: &str) -> Option<SyntheticKeyStroke> {
+        lookup_synthetic_control_key(utf8).or_else(|| self.reverse_map.get(utf8).copied())
+    }
+}
+
+/// Fixed non-printable/control UTF-8 bytes emitted by RenkuOS `B_KEY_DOWN` messages.
+#[must_use]
+pub fn lookup_synthetic_control_key(utf8: &str) -> Option<SyntheticKeyStroke> {
+    let evdev = match utf8 {
+        "\x1b" => 1,         // KEY_ESC
+        "\x08" => 14,        // KEY_BACKSPACE
+        "\t" => 15,          // KEY_TAB
+        "\r" | "\n" => 28,   // KEY_ENTER
+        " " => 57,           // KEY_SPACE
+        "\x7f" => 111,       // KEY_DELETE
+        "\x1c" => 105,       // B_LEFT_ARROW -> KEY_LEFT
+        "\x1d" => 106,       // B_RIGHT_ARROW -> KEY_RIGHT
+        "\x1e" => 103,       // B_UP_ARROW -> KEY_UP
+        "\x1f" => 108,       // B_DOWN_ARROW -> KEY_DOWN
+        _ => return None,
+    };
+    Some(SyntheticKeyStroke {
+        evdev,
+        layer_depressed: 0,
+        layer_locked: 0,
+    })
+}
+
 /// Synthesize a complete, self-contained XKB keymap (compatible with `libxkbcommon`)
 /// directly from RenkuOS's active `key_map` structure and character buffer.
 #[must_use]
 pub fn build_xkb_keymap_from_renku(km: &RenkuKeyMapView<'_>) -> String {
+    compile_renku_keymap(km).xkb_keymap
+}
+
+/// Synthesize both the XKB keymap string and its reverse UTF-8 lookup table in one pass.
+#[must_use]
+pub fn compile_renku_keymap(km: &RenkuKeyMapView<'_>) -> CompiledRenkuKeyMap {
     let dead_triggers = [
         read_renku_char_entry(km.chars, km.acute_dead_trigger),
         read_renku_char_entry(km.chars, km.grave_dead_trigger),
@@ -466,6 +519,7 @@ pub fn build_xkb_keymap_from_renku(km: &RenkuKeyMapView<'_>) -> String {
         read_renku_char_entry(km.chars, km.dieresis_dead_trigger),
         read_renku_char_entry(km.chars, km.tilde_dead_trigger),
     ];
+    let mut reverse_best: HashMap<String, (u8, SyntheticKeyStroke)> = HashMap::new();
 
     let mut out = String::with_capacity(12_288);
     out.push_str("xkb_keymap {\n");
@@ -693,6 +747,67 @@ pub fn build_xkb_keymap_from_renku(km: &RenkuKeyMapView<'_>) -> String {
             out,
             "    key {kname} {{ type=\"EIGHT_LEVEL_RENKU\", [ {l1}, {l2}, {l3}, {l4}, {l5}, {l6}, {l7}, {l8} ] }};"
         );
+
+        let reverse_layers = [
+            (0u8, km.normal_map, RENKU_NORMAL_TABLE, 0u32, 0u32),
+            (1u8, km.shift_map, RENKU_SHIFT_TABLE, XKB_MOD_SHIFT, 0u32),
+            (2u8, km.option_map, RENKU_OPTION_TABLE, XKB_MOD_MOD5, 0u32),
+            (
+                3u8,
+                km.option_shift_map,
+                RENKU_OPTION_SHIFT_TABLE,
+                XKB_MOD_SHIFT | XKB_MOD_MOD5,
+                0u32,
+            ),
+            (4u8, km.caps_map, RENKU_CAPS_TABLE, 0u32, XKB_MOD_LOCK),
+            (
+                5u8,
+                km.caps_shift_map,
+                RENKU_CAPS_SHIFT_TABLE,
+                XKB_MOD_SHIFT,
+                XKB_MOD_LOCK,
+            ),
+            (
+                6u8,
+                km.option_caps_map,
+                RENKU_OPTION_CAPS_TABLE,
+                XKB_MOD_MOD5,
+                XKB_MOD_LOCK,
+            ),
+            (
+                7u8,
+                km.option_caps_shift_map,
+                RENKU_OPTION_CAPS_SHIFT_TABLE,
+                XKB_MOD_SHIFT | XKB_MOD_MOD5,
+                XKB_MOD_LOCK,
+            ),
+        ];
+        for (prio, table, mask, layer_depressed, layer_locked) in reverse_layers {
+            let Some(tbl) = table else {
+                continue;
+            };
+            let off = tbl[kidx];
+            let Some(utf8) = read_renku_char_entry(km.chars, off) else {
+                continue;
+            };
+            if utf8.is_empty() || utf8.chars().next().is_none_or(|c| c.is_control()) {
+                continue;
+            }
+            if lookup_dead_key_sym(km, off, mask, utf8, &dead_triggers).is_some() {
+                continue;
+            }
+            let stroke = SyntheticKeyStroke {
+                evdev,
+                layer_depressed,
+                layer_locked,
+            };
+            match reverse_best.get(utf8) {
+                Some(&(existing_prio, _)) if existing_prio <= prio => {}
+                _ => {
+                    reverse_best.insert(utf8.to_owned(), (prio, stroke));
+                }
+            }
+        }
     }
 
     for (mod_name, keys) in [
@@ -710,7 +825,13 @@ pub fn build_xkb_keymap_from_renku(km: &RenkuKeyMapView<'_>) -> String {
     }
 
     out.push_str("};\n};\n");
-    out
+    CompiledRenkuKeyMap {
+        xkb_keymap: out,
+        reverse_map: reverse_best
+            .into_iter()
+            .map(|(ch, (_, stroke))| (ch, stroke))
+            .collect(),
+    }
 }
 
 #[cfg(test)]
@@ -798,7 +919,8 @@ mod tests {
             ..Default::default()
         };
 
-        let xkb = build_xkb_keymap_from_renku(&km);
+        let compiled = compile_renku_keymap(&km);
+        let xkb = &compiled.xkb_keymap;
         assert!(xkb.contains("<K016> = 24;")); // physical Q -> xkb 24
         assert!(xkb.contains("key <K016> { type=\"EIGHT_LEVEL_RENKU\", [ a, A, a, A, A, a, A, a ] };"));
         assert!(xkb.contains("key <K030> { type=\"EIGHT_LEVEL_RENKU\", [ q, Q,"));
@@ -807,5 +929,50 @@ mod tests {
         assert!(xkb.contains("key <K086> { type=\"EIGHT_LEVEL_RENKU\", [ less, greater, less, U20AC,"));
         assert!(xkb.contains("key <K125> { [ Alt_L ] };")); // MacBook swapped Command
         assert!(xkb.contains("key <K056> { [ ISO_Level3_Shift ] };")); // MacBook swapped Option
+
+        // Reverse lookup for synthetic (key == 0) remote-desktop input:
+        assert_eq!(
+            compiled.resolve_utf8("é"),
+            Some(SyntheticKeyStroke {
+                evdev: 3,
+                layer_depressed: 0,
+                layer_locked: 0,
+            })
+        );
+        assert_eq!(
+            compiled.resolve_utf8("2"),
+            Some(SyntheticKeyStroke {
+                evdev: 3,
+                layer_depressed: XKB_MOD_SHIFT,
+                layer_locked: 0,
+            })
+        );
+        assert_eq!(
+            compiled.resolve_utf8("~"),
+            Some(SyntheticKeyStroke {
+                evdev: 3,
+                layer_depressed: XKB_MOD_MOD5,
+                layer_locked: 0,
+            })
+        );
+        assert_eq!(
+            compiled.resolve_utf8("€"),
+            Some(SyntheticKeyStroke {
+                evdev: 86,
+                layer_depressed: XKB_MOD_SHIFT | XKB_MOD_MOD5,
+                layer_locked: 0,
+            })
+        );
+        // Dead-key triggers are skipped so synthetic lookup won't leave dead-key state stuck.
+        assert_eq!(compiled.resolve_utf8("^"), None);
+        // Control characters resolve via fixed table.
+        assert_eq!(
+            compiled.resolve_utf8("\n"),
+            Some(SyntheticKeyStroke {
+                evdev: 28,
+                layer_depressed: 0,
+                layer_locked: 0,
+            })
+        );
     }
 }

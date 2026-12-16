@@ -22,7 +22,10 @@ use rsl_proto::gui::{
 };
 
 use crate::backend::{BlitRect, GuiBackend, GuiEventHandler};
-use crate::keymap::{renku_keycode_to_evdev, renku_mods_to_xkb};
+use crate::keymap::{
+    CompiledRenkuKeyMap, XKB_MOD_LOCK, XKB_MOD_MOD5, XKB_MOD_SHIFT, renku_keycode_to_evdev,
+    renku_mods_to_xkb,
+};
 use crate::shm::ShmAttachment;
 
 /// Listener endpoint for `rsl-gui` (`--unix` or `--tcp`).
@@ -192,6 +195,8 @@ pub struct GuiSession {
     screen_h: AtomicU32,
     stop: AtomicBool,
     keymap_last: Mutex<String>,
+    compiled_keymap: Mutex<CompiledRenkuKeyMap>,
+    last_synthetic_evdev: Mutex<Option<u32>>,
     clipboard_last: Mutex<String>,
     clipboard_enabled: AtomicBool,
     open_windows: Mutex<HashSet<u32>>,
@@ -216,6 +221,8 @@ impl GuiSession {
             screen_h: AtomicU32::new(1080),
             stop: AtomicBool::new(false),
             keymap_last: Mutex::new(String::new()),
+            compiled_keymap: Mutex::new(CompiledRenkuKeyMap::default()),
+            last_synthetic_evdev: Mutex::new(None),
             clipboard_last: Mutex::new(String::new()),
             clipboard_enabled: AtomicBool::new(true),
             open_windows: Mutex::new(HashSet::new()),
@@ -281,6 +288,9 @@ impl GuiSession {
                     }
                     if let Ok(mut cs) = self.close_sent.lock() {
                         cs.clear();
+                    }
+                    if let Ok(mut ls) = self.last_synthetic_evdev.lock() {
+                        *ls = None;
                     }
                     self.backend.destroy_all_windows();
                 }
@@ -475,11 +485,15 @@ impl GuiSession {
     }
 
     pub fn sync_host_keymap(&self, force: bool) {
-        let Some(xkb) = self.backend.read_xkb_keymap() else {
+        let Some(compiled) = self.backend.read_compiled_keymap() else {
             return;
         };
+        let xkb = compiled.xkb_keymap.clone();
         if xkb.is_empty() || xkb.len() > MAX_GUI_KEYMAP_LEN {
             return;
+        }
+        if let Ok(mut km) = self.compiled_keymap.lock() {
+            *km = compiled;
         }
         {
             let Ok(mut last) = self.keymap_last.lock() else {
@@ -562,20 +576,73 @@ impl GuiEventHandler for Arc<GuiSession> {
         });
     }
 
-    fn on_key(&self, wid: u32, renku_key: i32, renku_mods: u32, pressed: bool) {
+    fn on_key(&self, wid: u32, renku_key: i32, renku_mods: u32, pressed: bool, utf8: &str) {
+        let xm = renku_mods_to_xkb(renku_mods);
         let evdev = renku_keycode_to_evdev(renku_key);
-        if evdev == 0 {
+        if evdev != 0 {
+            self.sender.send(&GuiHostMsg::KeyEvent {
+                window_id: wid,
+                keycode: evdev,
+                pressed,
+                mods_depressed: xm.depressed,
+                mods_latched: xm.latched,
+                mods_locked: xm.locked,
+            });
             return;
         }
-        let xm = renku_mods_to_xkb(renku_mods);
-        self.sender.send(&GuiHostMsg::KeyEvent {
-            window_id: wid,
-            keycode: evdev,
-            pressed,
-            mods_depressed: xm.depressed,
-            mods_latched: xm.latched,
-            mods_locked: xm.locked,
-        });
+
+        // Fallback for synthetic input sources (e.g. HaikuRemoteDesktop) that deliver
+        // `key == 0` alongside the UTF-8 character in `bytes`/`raw_char`.
+        let resolved = if !utf8.is_empty() {
+            self.compiled_keymap
+                .lock()
+                .ok()
+                .and_then(|km| km.resolve_utf8(utf8))
+        } else {
+            None
+        };
+
+        if pressed {
+            let Some(stroke) = resolved else {
+                return;
+            };
+            if let Ok(mut last) = self.last_synthetic_evdev.lock() {
+                *last = Some(stroke.evdev);
+            }
+            let base_depressed = xm.depressed & !(XKB_MOD_SHIFT | XKB_MOD_MOD5);
+            let base_locked = xm.locked & !XKB_MOD_LOCK;
+            self.sender.send(&GuiHostMsg::KeyEvent {
+                window_id: wid,
+                keycode: stroke.evdev,
+                pressed: true,
+                mods_depressed: base_depressed | stroke.layer_depressed,
+                mods_latched: 0,
+                mods_locked: base_locked | stroke.layer_locked,
+            });
+        } else {
+            let release_evdev = resolved.map(|s| s.evdev).or_else(|| {
+                self.last_synthetic_evdev
+                    .lock()
+                    .ok()
+                    .and_then(|mut last| last.take())
+            });
+            if let Some(code) = release_evdev {
+                if let Ok(mut last) = self.last_synthetic_evdev.lock()
+                    && *last == Some(code)
+                {
+                    *last = None;
+                }
+                // Restore real host modifiers on release so synthetic Shift/Option never sticks.
+                self.sender.send(&GuiHostMsg::KeyEvent {
+                    window_id: wid,
+                    keycode: code,
+                    pressed: false,
+                    mods_depressed: xm.depressed,
+                    mods_latched: xm.latched,
+                    mods_locked: xm.locked,
+                });
+            }
+        }
     }
 
     fn on_configure(&self, wid: u32, width: u32, height: u32, active: bool) {
@@ -654,7 +721,7 @@ mod tests {
         blits: Mutex<Vec<(u32, BlitRect, Vec<u8>)>>,
         destroyed: Mutex<Vec<u32>>,
         clipboard: Mutex<Option<String>>,
-        keymap: Mutex<Option<String>>,
+        keymap: Mutex<Option<CompiledRenkuKeyMap>>,
     }
 
     impl GuiBackend for MockBackend {
@@ -686,6 +753,13 @@ mod tests {
             *self.clipboard.lock().unwrap() = Some(text.to_owned());
         }
         fn read_xkb_keymap(&self) -> Option<String> {
+            self.keymap
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|c| c.xkb_keymap.clone())
+        }
+        fn read_compiled_keymap(&self) -> Option<CompiledRenkuKeyMap> {
             self.keymap.lock().unwrap().clone()
         }
         fn quit(&self) {}
@@ -699,7 +773,19 @@ mod tests {
             Instant::now().elapsed().as_nanos()
         ));
         let mock = Arc::new(MockBackend::default());
-        *mock.keymap.lock().unwrap() = Some("xkb_keymap { /* test */ };".into());
+        let mut rev = std::collections::HashMap::new();
+        rev.insert(
+            "2".into(),
+            crate::keymap::SyntheticKeyStroke {
+                evdev: 3,
+                layer_depressed: XKB_MOD_SHIFT,
+                layer_locked: 0,
+            },
+        );
+        *mock.keymap.lock().unwrap() = Some(CompiledRenkuKeyMap {
+            xkb_keymap: "xkb_keymap { /* test */ };".into(),
+            reverse_map: rev,
+        });
         *mock.clipboard.lock().unwrap() = Some("Initial RenkuOS Clip".into());
 
         let mut shm_backing = vec![0u8; 8192];
@@ -841,7 +927,7 @@ mod tests {
         }
         assert_eq!(mock.clipboard.lock().unwrap().as_deref(), Some("From Linux"));
         session.on_clipboard_changed(); // MUST be suppressed (no echo!)
-        session.on_key(7, 0x3c, RENKU_SHIFT_KEY | RENKU_CONTROL_KEY, true);
+        session.on_key(7, 0x3c, RENKU_SHIFT_KEY | RENKU_CONTROL_KEY, true, "A");
         assert_eq!(
             read_gui_host_msg(&mut client).unwrap(),
             GuiHostMsg::KeyEvent {
@@ -849,6 +935,33 @@ mod tests {
                 keycode: 30,
                 pressed: true,
                 mods_depressed: XKB_MOD_SHIFT | XKB_MOD_CTRL,
+                mods_latched: 0,
+                mods_locked: 0,
+            }
+        );
+
+        // 3b) Synthetic remote-desktop input (key == 0, bytes = "2", mods = 0 on French AZERTY):
+        //     synthesizes evdev 3 + XKB_MOD_SHIFT on press and restores mods = 0 on release.
+        session.on_key(7, 0, 0, true, "2");
+        assert_eq!(
+            read_gui_host_msg(&mut client).unwrap(),
+            GuiHostMsg::KeyEvent {
+                window_id: 7,
+                keycode: 3,
+                pressed: true,
+                mods_depressed: XKB_MOD_SHIFT,
+                mods_latched: 0,
+                mods_locked: 0,
+            }
+        );
+        session.on_key(7, 0, 0, false, "");
+        assert_eq!(
+            read_gui_host_msg(&mut client).unwrap(),
+            GuiHostMsg::KeyEvent {
+                window_id: 7,
+                keycode: 3,
+                pressed: false,
+                mods_depressed: 0,
                 mods_latched: 0,
                 mods_locked: 0,
             }
