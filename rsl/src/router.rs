@@ -40,6 +40,7 @@ static ACTIVE_PROXY_CONNS: AtomicUsize = AtomicUsize::new(0);
 struct ProxySlotGuard;
 
 impl ProxySlotGuard {
+    #[allow(deprecated)]
     fn try_acquire() -> Option<Self> {
         ACTIVE_PROXY_CONNS
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {

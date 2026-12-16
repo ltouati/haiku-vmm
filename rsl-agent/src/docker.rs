@@ -48,6 +48,7 @@ static ACTIVE_TUNNELS: AtomicUsize = AtomicUsize::new(0);
 struct TunnelSlotGuard;
 
 impl TunnelSlotGuard {
+    #[allow(deprecated)]
     fn try_acquire() -> Option<Self> {
         ACTIVE_TUNNELS
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {

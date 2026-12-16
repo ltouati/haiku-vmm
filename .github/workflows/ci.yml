@@ -50,7 +50,12 @@ jobs:
 
       - name: Run Clippy on VMM and RSL crates
         run: |
-          cargo clippy \
+          set -o pipefail
+          if ! cargo clippy \
             -p qcow2 -p vmm -p vmm-cli \
             -p rsl-proto -p rsl-agent -p rsl -p rsl-gui \
-            --no-deps --all-targets -- -D warnings
+            --no-deps --all-targets -- -D warnings 2>&1 | tee /tmp/ci-clippy.log; then
+            SUMMARY=$(grep -E "(error\[E|error: |--> )" /tmp/ci-clippy.log | tail -n 20 | tr '\n' ' ')
+            echo "::error::cargo clippy failed: ${SUMMARY}"
+            exit 1
+          fi

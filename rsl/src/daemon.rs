@@ -1038,6 +1038,7 @@ fn run_accept_loop(listener: UnixListener, wake_rx: OwnedFd, daemon: Arc<DaemonI
             loop {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        #[allow(deprecated)]
                         if active_clients
                             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                                 (n < MAX_DAEMON_CLIENTS).then_some(n + 1)

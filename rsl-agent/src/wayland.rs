@@ -54,6 +54,7 @@ static ACTIVE_CLIPBOARD_IO: std::sync::atomic::AtomicUsize =
 struct ClipboardIoGuard;
 
 impl ClipboardIoGuard {
+    #[allow(deprecated)]
     fn try_acquire() -> Option<Self> {
         ACTIVE_CLIPBOARD_IO
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
@@ -628,6 +629,7 @@ impl SharedHostBridge {
         }
         if sent < num_strips {
             let unsent = num_strips - sent;
+            #[allow(deprecated)]
             let _ = self
                 .in_flight_shm
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
@@ -885,6 +887,7 @@ impl SharedHostBridge {
                         && window_id != 0
                         && seq != 0
                     {
+                        #[allow(deprecated)]
                         let _ = self.in_flight_shm.fetch_update(
                             Ordering::AcqRel,
                             Ordering::Acquire,
@@ -4599,6 +4602,7 @@ impl WaylandBridge {
                 while !stop_bg.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((stream, _)) => {
+                            #[allow(deprecated)]
                             if active_clients
                                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                                     (n < MAX_WL_CLIENTS).then_some(n + 1)
