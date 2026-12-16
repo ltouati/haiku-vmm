@@ -495,9 +495,7 @@ public:
 
     ~HslGuiApp() override {
         gAppInstance.store(nullptr);
-        if (be_clipboard != nullptr) {
-            be_clipboard->StopWatching(BMessenger(this));
-        }
+        StopClipboardWatch();
         StopServer();
         DetachShmArea();
     }
@@ -510,8 +508,8 @@ public:
             screen_h_ = static_cast<uint32_t>(std::max(480.0f, f.Height() + 1.0f));
         }
 
-        if (be_clipboard != nullptr) {
-            be_clipboard->StartWatching(BMessenger(this));
+        if (be_clipboard != nullptr && be_clipboard->StartWatching(BMessenger(this)) == B_OK) {
+            watching_clipboard_ = true;
         }
 
         if (!BindListener()) {
@@ -523,9 +521,7 @@ public:
     }
 
     bool QuitRequested() override {
-        if (be_clipboard != nullptr) {
-            be_clipboard->StopWatching(BMessenger(this));
-        }
+        StopClipboardWatch();
         StopServer();
         DestroyAllWindows();
         return true;
@@ -635,7 +631,9 @@ public:
                     be_clipboard->Clear();
                     BMessage* clip = be_clipboard->Data();
                     if (clip != nullptr) {
-                        clip->AddData("text/plain", B_MIME_TYPE, text.data(), text.size());
+                        if (!text.empty()) {
+                            clip->AddData("text/plain", B_MIME_TYPE, text.data(), text.size());
+                        }
                         be_clipboard->Commit();
                     }
                     be_clipboard->Unlock();
@@ -829,7 +827,9 @@ private:
                 }
                 case kTagClipboardSet: {
                     BMessage m(kMsgClipboardSet);
-                    m.AddData("text", B_RAW_TYPE, msg.title.data(), msg.title.size());
+                    if (!msg.title.empty()) {
+                        m.AddData("text", B_RAW_TYPE, msg.title.data(), msg.title.size());
+                    }
                     self.SendMessage(&m);
                     break;
                 }
@@ -915,6 +915,13 @@ private:
         DetachShmAreaLocked();
     }
 
+    void StopClipboardWatch() {
+        if (watching_clipboard_ && be_clipboard != nullptr) {
+            be_clipboard->StopWatching(BMessenger(this));
+            watching_clipboard_ = false;
+        }
+    }
+
     void SyncHostClipboard(bool force) {
         if (be_clipboard == nullptr) return;
         std::string text;
@@ -978,6 +985,7 @@ private:
     std::string last_keymap_;
     std::mutex clipboard_mu_;
     std::string last_clipboard_;
+    bool watching_clipboard_ = false;
 };
 
 }  // namespace

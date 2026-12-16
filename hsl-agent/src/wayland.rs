@@ -672,6 +672,15 @@ impl SharedHostBridge {
         }
     }
 
+    fn next_clipboard_epoch(&self) -> u64 {
+        if let Ok(mut cb) = self.clipboard.lock() {
+            cb.0 = cb.0.wrapping_add(1).max(1);
+            cb.0
+        } else {
+            0
+        }
+    }
+
     fn set_clipboard_from_host(&self, text: String) {
         if let Ok(mut cb) = self.clipboard.lock() {
             cb.0 = cb.0.wrapping_add(1).max(1);
@@ -683,14 +692,24 @@ impl SharedHostBridge {
     fn set_clipboard_from_client(
         self: &Arc<Self>,
         origin: &Arc<ClientEventQueue>,
-        text: String,
-    ) {
+        raw_bytes: &[u8],
+        expected_epoch: u64,
+    ) -> bool {
+        let text = clamp_utf8_clipboard(raw_bytes, MAX_GUI_CLIPBOARD_LEN);
+        if text.is_empty() {
+            return false;
+        }
         if let Ok(mut cb) = self.clipboard.lock() {
+            if expected_epoch != 0 && cb.0 != expected_epoch {
+                // Superseded by a newer host or guest selection; discard stale async pipe read.
+                return false;
+            }
             cb.0 = cb.0.wrapping_add(1).max(1);
             cb.1 = text.clone();
         }
         self.broadcast_clipboard(&text, Some(origin));
         let _ = self.send(GuiGuestMsg::ClipboardSet { text });
+        true
     }
 
     fn notify_stop(&self) {
@@ -1525,13 +1544,18 @@ impl WaylandClient {
     }
 
     fn alloc_server_obj_id(&mut self) -> u32 {
-        let id = self.next_server_obj_id;
-        self.next_server_obj_id = if id >= 0xFFFF_FFFE {
-            WL_SERVER_ID_START
-        } else {
-            id + 1
-        };
-        id
+        for _ in 0..=MAX_LIVE_DATA_OFFERS {
+            let id = self.next_server_obj_id;
+            self.next_server_obj_id = if id >= 0xFFFF_FFFE {
+                WL_SERVER_ID_START
+            } else {
+                id + 1
+            };
+            if !self.objects.contains_key(&id) {
+                return id;
+            }
+        }
+        self.next_server_obj_id
     }
 
     fn announce_clipboard_selection(&mut self, text: &str) -> io::Result<()> {
@@ -2517,6 +2541,7 @@ impl WaylandClient {
                         let mut pipe_fds = [-1i32; 2];
                         let rc = unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) };
                         if rc == 0 {
+                            let epoch = self.bridge.next_clipboard_epoch();
                             let read_fd = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
                             let write_fd = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
                             let mut send_ev = WlMsgWriter::new(source_id, 1); // wl_data_source.send(mime, fd)
@@ -2527,6 +2552,7 @@ impl WaylandClient {
                                 read_fd,
                                 Arc::clone(&self.bridge),
                                 Arc::clone(&self.host_events),
+                                epoch,
                             );
                         }
                     }
@@ -3535,6 +3561,20 @@ impl WaylandClient {
     }
 }
 
+/// Convert raw clipboard bytes to valid UTF-8 strictly bounded to `max_bytes` on a UTF-8
+/// character boundary so lossy U+FFFD expansion can never exceed `MAX_GUI_CLIPBOARD_LEN`.
+fn clamp_utf8_clipboard(raw: &[u8], max_bytes: usize) -> String {
+    let mut text = String::from_utf8_lossy(raw).into_owned();
+    if text.len() > max_bytes {
+        let mut end = max_bytes;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    text
+}
+
 /// Choose the best UTF-8 text MIME type offered by a Wayland `wl_data_source`.
 fn choose_text_mime(mimes: &[String]) -> Option<&str> {
     const PREFERRED: &[&str] = &[
@@ -3646,6 +3686,7 @@ fn spawn_clipboard_pipe_reader(
     read_fd: OwnedFd,
     bridge: Arc<SharedHostBridge>,
     origin: Arc<ClientEventQueue>,
+    expected_epoch: u64,
 ) {
     let Some(io_guard) = ClipboardIoGuard::try_acquire() else {
         return;
@@ -3699,8 +3740,7 @@ fn spawn_clipboard_pipe_reader(
                 }
             }
             if !buf.is_empty() {
-                let text = String::from_utf8_lossy(&buf).into_owned();
-                bridge.set_clipboard_from_client(&origin, text);
+                bridge.set_clipboard_from_client(&origin, &buf, expected_epoch);
             }
         });
 }
@@ -5851,5 +5891,34 @@ mod tests {
         host_thread.join().unwrap();
         drop(bridge);
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_clipboard_utf8_clamp_and_stale_epoch_rejection() {
+        // Invalid single bytes (0xFF) expand 1B -> 3B (U+FFFD) under lossy conversion;
+        // clamp_utf8_clipboard must strictly enforce max_bytes on a char boundary.
+        let bad_bytes = vec![0xFFu8; 20];
+        let clamped = clamp_utf8_clipboard(&bad_bytes, 10);
+        assert!(clamped.len() <= 10);
+        assert_eq!(clamped.len(), 9); // 3 x 3-byte U+FFFD
+        let full_limit = vec![0xFFu8; MAX_GUI_CLIPBOARD_LEN];
+        let clamped_max = clamp_utf8_clipboard(&full_limit, MAX_GUI_CLIPBOARD_LEN);
+        assert!(clamped_max.len() <= MAX_GUI_CLIPBOARD_LEN);
+        assert!(
+            hsl_proto::gui::encode_guest_msg(&GuiGuestMsg::ClipboardSet { text: clamped_max })
+                .is_ok()
+        );
+
+        // Stale async clipboard epoch must not overwrite a newer host selection.
+        let stop = Arc::new(AtomicBool::new(false));
+        let bridge = SharedHostBridge::new(
+            GuiHostEndpoint::Unix(PathBuf::from("/nonexistent-clip-epoch.sock")),
+            stop,
+        );
+        let origin = Arc::new(ClientEventQueue::new().unwrap());
+        let stale_epoch = bridge.next_clipboard_epoch();
+        bridge.set_clipboard_from_host("Newer Haiku Copy".into());
+        assert!(!bridge.set_clipboard_from_client(&origin, b"Stale Linux Copy", stale_epoch));
+        assert_eq!(bridge.current_clipboard().1, "Newer Haiku Copy");
     }
 }
