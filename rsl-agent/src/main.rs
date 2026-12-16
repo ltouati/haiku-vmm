@@ -535,7 +535,19 @@ fn main() -> std::io::Result<()> {
         eprintln!("rsl-agent listening on {}", server.local_addr());
     }
 
+    #[cfg(target_os = "linux")]
+    let tunnel_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(target_os = "linux")]
+    rsl_agent::docker::vsock_tunnel::spawn_vsock_tunnel_server(
+        rsl_proto::DEFAULT_TUNNEL_PORT,
+        server.tunnel_targets(),
+        std::sync::Arc::clone(&tunnel_stop),
+    );
+
     let res = server.run_until_stopped();
+
+    #[cfg(target_os = "linux")]
+    tunnel_stop.store(true, std::sync::atomic::Ordering::Release);
 
     #[cfg(target_os = "linux")]
     if let Some(mut pa) = pulseaudio_child.take() {

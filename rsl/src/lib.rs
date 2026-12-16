@@ -7,6 +7,7 @@ pub mod distro;
 pub mod interop;
 pub mod launcher;
 pub mod provision;
+pub mod router;
 pub mod shortcuts;
 pub mod terminal;
 
@@ -27,6 +28,13 @@ pub const DEFAULT_SOCKET_PATH: &str = "/tmp/rsld.sock";
 /// Sink notified when the Linux guest opens or closes listening TCP ports.
 pub trait PortForwardSink: Send + Sync {
     fn update_ports(&self, added: &[u16], removed: &[u16]);
+}
+
+/// Sink notified when the Linux guest publishes a new snapshot of routable VM + container
+/// endpoints (`*.rsl.local`).
+pub trait RouteSink: Send + Sync {
+    fn update_routes(&self, distro_name: &str, routes: &[rsl_proto::RouteEntry]);
+    fn clear_routes(&self);
 }
 
 /// Transport endpoint used by `RslDaemon` to reach `rsl-agent` inside the Linux VM.
@@ -57,6 +65,9 @@ pub trait RunningVm: Send {
         Ok(())
     }
     fn port_sink(&self) -> Option<std::sync::Arc<dyn PortForwardSink>> {
+        None
+    }
+    fn route_sink(&self) -> Option<std::sync::Arc<dyn RouteSink>> {
         None
     }
 }

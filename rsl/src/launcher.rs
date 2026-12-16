@@ -16,7 +16,7 @@ use rsl_proto::VmConfigSnapshot;
 use crate::distro::DistroRegistry;
 use crate::interop::{InteropServer, RenkuHostExecutor, interop_vsock_socket_path};
 use crate::provision::ProvisionConfig;
-use crate::{AgentEndpoint, PortForwardSink, RunningVm, VmLauncher};
+use crate::{AgentEndpoint, PortForwardSink, RouteSink, RunningVm, VmLauncher};
 
 /// Derive the host Unix socket path `VirtioVsock` connects to when the guest
 /// opens `AF_VSOCK (VMADDR_CID_HOST, gui_port)`: `<vsock_socket>_<gui_port>`.
@@ -315,6 +315,7 @@ struct ChildRunningVm {
     addr: SocketAddr,
     endpoint: AgentEndpoint,
     sink: Option<Arc<dyn PortForwardSink>>,
+    route_sink: Option<Arc<dyn RouteSink>>,
 }
 
 impl ChildRunningVm {
@@ -383,6 +384,10 @@ impl RunningVm for ChildRunningVm {
 
     fn port_sink(&self) -> Option<Arc<dyn PortForwardSink>> {
         self.sink.clone()
+    }
+
+    fn route_sink(&self) -> Option<Arc<dyn RouteSink>> {
+        self.route_sink.clone()
     }
 }
 
@@ -658,13 +663,19 @@ impl VmLauncher for VmmCliLauncher {
         };
 
         let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, cfg.host_agent_port));
-        let endpoint = if let Some(vsock) = cfg.vsock_socket.as_ref() {
-            AgentEndpoint::VsockUnix {
-                socket_path: vsock.clone(),
-                guest_port: u32::from(cfg.guest_agent_port),
-            }
+        let (endpoint, route_sink) = if let Some(vsock) = cfg.vsock_socket.as_ref() {
+            (
+                AgentEndpoint::VsockUnix {
+                    socket_path: vsock.clone(),
+                    guest_port: u32::from(cfg.guest_agent_port),
+                },
+                Some(
+                    Arc::new(crate::router::RouteManager::for_vsock(vsock.clone()))
+                        as Arc<dyn RouteSink>,
+                ),
+            )
         } else {
-            AgentEndpoint::Tcp(addr)
+            (AgentEndpoint::Tcp(addr), None)
         };
 
         Ok(Box::new(ChildRunningVm {
@@ -673,6 +684,7 @@ impl VmLauncher for VmmCliLauncher {
             addr,
             endpoint,
             sink,
+            route_sink,
         }))
     }
 }

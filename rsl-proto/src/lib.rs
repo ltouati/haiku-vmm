@@ -8,11 +8,18 @@ use std::io::{self, ErrorKind, Read, Write};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const DEFAULT_AGENT_PORT: u16 = 19_999;
+pub const DEFAULT_TUNNEL_PORT: u16 = 20_003;
+pub const TUNNEL_PROTOCOL_VERSION: u8 = 1;
+pub const RSL_LOCAL_DOMAIN: &str = "rsl.local";
 pub const DEFAULT_HOST_MOUNT: &str = "/mnt/boot";
 pub const MAX_FRAME_LEN: usize = 256 * 1024;
 pub const MAX_ARGV_ITEMS: usize = 1024;
 pub const MAX_ENV_ITEMS: usize = 512;
 pub const MAX_PORT_LIST: usize = 1024;
+pub const MAX_ROUTES: usize = 128;
+pub const MAX_ROUTE_NAMES: usize = 8;
+pub const MAX_ROUTE_PORTS: usize = 64;
+pub const MAX_ROUTE_NAME_LEN: usize = 128;
 
 const TAG_HELLO: u8 = 0x01;
 const TAG_HELLO_ACK: u8 = 0x02;
@@ -32,7 +39,150 @@ const TAG_VM_CONTROL: u8 = 0x10;
 const TAG_VM_STATUS: u8 = 0x11;
 const TAG_VM_SET_CONFIG: u8 = 0x12;
 const TAG_SWITCH_DISTRO: u8 = 0x13;
+const TAG_ROUTES_UPDATE: u8 = 0x14;
 const MAX_DISTRO_LIST: usize = 64;
+
+/// A routable guest service endpoint (either `"vm"` for the Linux VM itself, or a
+/// running Docker container) exposed under `*.rsl.local` on RenkuOS and inside Linux.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouteEntry {
+    /// Stable identifier (`"vm"` or container ID prefix).
+    pub id: String,
+    /// Hostname labels without the `.rsl.local` suffix (e.g. `["angry_lehmann", "angry-lehmann"]`).
+    pub names: Vec<String>,
+    /// Guest-side IPv4 address reachable from `rsl-agent` (`127.0.0.1` for VM, or bridge IP e.g. `172.17.0.2`).
+    pub target_ip: [u8; 4],
+    /// Listening TCP ports at `target_ip` (1..=65535).
+    pub ports: Vec<u16>,
+}
+
+/// Validate a hostname (short label or FQDN) for safe inclusion in `/etc/hosts`
+/// and RenkuOS `/boot/system/settings/network/hosts`.
+#[must_use]
+pub fn is_valid_route_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > MAX_ROUTE_NAME_LEN {
+        return false;
+    }
+    if name.starts_with('.') || name.ends_with('.') || name.contains("..") {
+        return false;
+    }
+    for label in name.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return false;
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Encode the 7-byte TCP tunnel open header: `[version: u8][ip: 4][port: u16 LE]`.
+#[must_use]
+pub fn encode_tunnel_open(ip: [u8; 4], port: u16) -> [u8; 7] {
+    let p = port.to_le_bytes();
+    [
+        TUNNEL_PROTOCOL_VERSION,
+        ip[0],
+        ip[1],
+        ip[2],
+        ip[3],
+        p[0],
+        p[1],
+    ]
+}
+
+/// Decode and validate a 7-byte TCP tunnel open header.
+pub fn decode_tunnel_open(buf: &[u8; 7]) -> io::Result<([u8; 4], u16)> {
+    if buf[0] != TUNNEL_PROTOCOL_VERSION {
+        return Err(invalid_data(format!(
+            "unsupported tunnel version {}",
+            buf[0]
+        )));
+    }
+    let ip = [buf[1], buf[2], buf[3], buf[4]];
+    let port = u16::from_le_bytes([buf[5], buf[6]]);
+    if port == 0 {
+        return Err(invalid_data("tunnel target port cannot be 0"));
+    }
+    Ok((ip, port))
+}
+
+const HOSTS_BEGIN_MARKER: &str = "# BEGIN RSL CONTAINERS";
+const HOSTS_END_MARKER: &str = "# END RSL CONTAINERS";
+
+/// Return an updated hosts file body with a fenced `# BEGIN RSL CONTAINERS` .. `# END RSL CONTAINERS`
+/// section replacing any prior RSL-managed section while preserving all user/system lines verbatim.
+/// Passing an empty `entries` slice removes the managed section cleanly.
+#[must_use]
+pub fn update_managed_hosts(existing: &str, entries: &[([u8; 4], Vec<String>)]) -> String {
+    let mut kept_lines: Vec<&str> = Vec::new();
+    let mut in_block = false;
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if trimmed == HOSTS_BEGIN_MARKER {
+            in_block = true;
+            continue;
+        }
+        if in_block {
+            if trimmed == HOSTS_END_MARKER {
+                in_block = false;
+            }
+            continue;
+        }
+        kept_lines.push(line);
+    }
+    while kept_lines.last().is_some_and(|l| l.trim().is_empty()) {
+        kept_lines.pop();
+    }
+
+    let mut out = String::new();
+    for line in &kept_lines {
+        out.push_str(line);
+        out.push('\n');
+    }
+
+    let mut managed_lines: Vec<String> = Vec::new();
+    for (ip, fqdns) in entries {
+        let valid: Vec<&str> = fqdns
+            .iter()
+            .map(String::as_str)
+            .filter(|h| is_valid_route_name(h))
+            .collect();
+        if valid.is_empty() {
+            continue;
+        }
+        managed_lines.push(format!(
+            "{}.{}.{}.{} {}",
+            ip[0],
+            ip[1],
+            ip[2],
+            ip[3],
+            valid.join(" ")
+        ));
+    }
+
+    if !managed_lines.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(HOSTS_BEGIN_MARKER);
+        out.push('\n');
+        for line in managed_lines {
+            out.push_str(&line);
+            out.push('\n');
+        }
+        out.push_str(HOSTS_END_MARKER);
+        out.push('\n');
+    }
+    out
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -171,6 +321,10 @@ pub enum Frame {
     SwitchDistro {
         name: String,
         restart_if_running: bool,
+    },
+    /// Full snapshot of routable VM + Docker container endpoints for `*.rsl.local`.
+    RoutesUpdate {
+        routes: Vec<RouteEntry>,
     },
 }
 
@@ -348,6 +502,39 @@ pub fn encode_frame(frame: &Frame) -> io::Result<Vec<u8>> {
             out.push(TAG_SWITCH_DISTRO);
             out.push(u8::from(*restart_if_running));
             push_str(&mut out, name)?;
+        }
+        Frame::RoutesUpdate { routes } => {
+            if routes.len() > MAX_ROUTES {
+                return Err(invalid_data("routes exceeds MAX_ROUTES"));
+            }
+            out.push(TAG_ROUTES_UPDATE);
+            out.extend_from_slice(&(routes.len() as u16).to_le_bytes());
+            for route in routes {
+                if route.id.is_empty()
+                    || route.id.len() > 64
+                    || route.id.contains('\0')
+                    || route.names.len() > MAX_ROUTE_NAMES
+                    || route.ports.len() > MAX_ROUTE_PORTS
+                {
+                    return Err(invalid_data("invalid route entry bounds"));
+                }
+                push_str(&mut out, &route.id)?;
+                out.extend_from_slice(&(route.names.len() as u16).to_le_bytes());
+                for name in &route.names {
+                    if !is_valid_route_name(name) {
+                        return Err(invalid_data("invalid route hostname"));
+                    }
+                    push_str(&mut out, name)?;
+                }
+                out.extend_from_slice(&route.target_ip);
+                out.extend_from_slice(&(route.ports.len() as u16).to_le_bytes());
+                for &port in &route.ports {
+                    if port == 0 {
+                        return Err(invalid_data("route port cannot be 0"));
+                    }
+                    out.extend_from_slice(&port.to_le_bytes());
+                }
+            }
         }
     }
 
@@ -616,6 +803,52 @@ pub fn decode_frame(payload: &[u8]) -> io::Result<Frame> {
                 name,
                 restart_if_running,
             }
+        }
+        TAG_ROUTES_UPDATE => {
+            let count = usize::from(r.read_u16()?);
+            if count > MAX_ROUTES {
+                return Err(invalid_data("routes exceeds MAX_ROUTES"));
+            }
+            let mut routes = Vec::with_capacity(count);
+            for _ in 0..count {
+                let id = r.read_str()?;
+                if id.is_empty() || id.len() > 64 || id.contains('\0') {
+                    return Err(invalid_data("invalid route id"));
+                }
+                let name_count = usize::from(r.read_u16()?);
+                if name_count > MAX_ROUTE_NAMES {
+                    return Err(invalid_data("route names exceeds MAX_ROUTE_NAMES"));
+                }
+                let mut names = Vec::with_capacity(name_count);
+                for _ in 0..name_count {
+                    let name = r.read_str()?;
+                    if !is_valid_route_name(&name) {
+                        return Err(invalid_data("invalid route hostname"));
+                    }
+                    names.push(name);
+                }
+                let ip_slice = r.take(4)?;
+                let target_ip = [ip_slice[0], ip_slice[1], ip_slice[2], ip_slice[3]];
+                let port_count = usize::from(r.read_u16()?);
+                if port_count > MAX_ROUTE_PORTS {
+                    return Err(invalid_data("route ports exceeds MAX_ROUTE_PORTS"));
+                }
+                let mut ports = Vec::with_capacity(port_count);
+                for _ in 0..port_count {
+                    let p = r.read_u16()?;
+                    if p == 0 {
+                        return Err(invalid_data("route port cannot be 0"));
+                    }
+                    ports.push(p);
+                }
+                routes.push(RouteEntry {
+                    id,
+                    names,
+                    target_ip,
+                    ports,
+                });
+            }
+            Frame::RoutesUpdate { routes }
         }
         other => return Err(invalid_data(format!("unknown frame tag 0x{other:02x}"))),
     };
@@ -934,6 +1167,22 @@ mod tests {
                 name: "alpine".into(),
                 restart_if_running: true,
             },
+            Frame::RoutesUpdate {
+                routes: vec![
+                    RouteEntry {
+                        id: "vm".into(),
+                        names: vec![],
+                        target_ip: [127, 0, 0, 1],
+                        ports: vec![80, 3000],
+                    },
+                    RouteEntry {
+                        id: "04af9e58b800".into(),
+                        names: vec!["angry_lehmann".into(), "angry-lehmann".into()],
+                        target_ip: [172, 17, 0, 2],
+                        ports: vec![80, 443],
+                    },
+                ],
+            },
         ];
 
         let mut wire = Vec::new();
@@ -947,6 +1196,45 @@ mod tests {
             decoded.push(f);
         }
         assert_eq!(decoded, samples);
+    }
+
+    #[test]
+    fn test_tunnel_open_and_managed_hosts_and_route_validation() {
+        let hdr = encode_tunnel_open([172, 17, 0, 2], 80);
+        assert_eq!(decode_tunnel_open(&hdr).unwrap(), ([172, 17, 0, 2], 80));
+        assert!(decode_tunnel_open(&encode_tunnel_open([127, 0, 0, 1], 0)).is_err());
+        let mut bad_ver = hdr;
+        bad_ver[0] = 99;
+        assert!(decode_tunnel_open(&bad_ver).is_err());
+
+        assert!(is_valid_route_name("angry_lehmann.rsl.local"));
+        assert!(is_valid_route_name("web.myproj"));
+        assert!(!is_valid_route_name("bad name"));
+        assert!(!is_valid_route_name("evil\n127.0.0.1 google.com"));
+        assert!(!is_valid_route_name("-leading"));
+        assert!(!is_valid_route_name("a..b"));
+
+        let base = "127.0.0.1 localhost\n::1 localhost\n";
+        let updated = update_managed_hosts(
+            base,
+            &[
+                ([127, 17, 0, 1], vec!["ubuntu.rsl.local".into(), "rsl.local".into()]),
+                ([127, 17, 0, 2], vec!["nginx.rsl.local".into(), "bad host".into()]),
+            ],
+        );
+        assert!(updated.contains("127.0.0.1 localhost\n"));
+        assert!(updated.contains("127.17.0.1 ubuntu.rsl.local rsl.local\n"));
+        assert!(updated.contains("127.17.0.2 nginx.rsl.local\n"));
+        assert!(!updated.contains("bad host"));
+
+        // Re-applying replaces the block cleanly without duplication.
+        let replaced = update_managed_hosts(&updated, &[([127, 17, 0, 3], vec!["db.rsl.local".into()])]);
+        assert!(!replaced.contains("nginx.rsl.local"));
+        assert!(replaced.contains("127.17.0.3 db.rsl.local\n"));
+
+        // Clearing removes the entire managed block and restores original lines.
+        let cleared = update_managed_hosts(&replaced, &[]);
+        assert_eq!(cleared, base);
     }
 
     #[test]

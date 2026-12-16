@@ -16,7 +16,7 @@ use rsl_proto::{
     Frame, PROTOCOL_VERSION, VmConfigSnapshot, VmControlAction, VmRunState, read_frame, write_frame,
 };
 
-use crate::{AgentEndpoint, DaemonConfig, PortForwardSink, RunningVm, VmLauncher};
+use crate::{AgentEndpoint, DaemonConfig, PortForwardSink, RouteSink, RunningVm, VmLauncher};
 
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const AGENT_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(25);
@@ -174,10 +174,17 @@ impl DaemonInner {
                     let daemon_clone = Arc::clone(self);
                     let conn_clone = Arc::clone(&connected);
                     let sink = active.vm.port_sink();
+                    let route_sink = active.vm.route_sink();
                     let reader_join = thread::Builder::new()
                         .name("rsld-agent-rx".to_string())
                         .spawn(move || {
-                            run_agent_reader(reader_stream, daemon_clone, conn_clone, sink);
+                            run_agent_reader(
+                                reader_stream,
+                                daemon_clone,
+                                conn_clone,
+                                sink,
+                                route_sink,
+                            );
                         })?;
                     active.agent_writer = Arc::clone(&agent_writer);
                     active.agent_connected = connected;
@@ -211,11 +218,12 @@ impl DaemonInner {
         let daemon_clone = Arc::clone(self);
         let conn_clone = Arc::clone(&agent_connected);
         let sink = vm.port_sink();
+        let route_sink = vm.route_sink();
 
         let reader_join = thread::Builder::new()
             .name("rsld-agent-rx".to_string())
             .spawn(move || {
-                run_agent_reader(reader_stream, daemon_clone, conn_clone, sink);
+                run_agent_reader(reader_stream, daemon_clone, conn_clone, sink, route_sink);
             })?;
 
         *guard = Some(ActiveVm {
@@ -602,6 +610,7 @@ fn run_agent_reader(
     daemon: Arc<DaemonInner>,
     agent_connected: Arc<AtomicBool>,
     port_sink: Option<Arc<dyn PortForwardSink>>,
+    route_sink: Option<Arc<dyn RouteSink>>,
 ) {
     while let Ok(Some(frame)) = read_frame(&mut reader) {
         let (sid, rewritten, is_exit) = match frame {
@@ -628,6 +637,13 @@ fn run_agent_reader(
                 }
                 continue;
             }
+            Frame::RoutesUpdate { routes } => {
+                if let Some(rsink) = route_sink.as_ref() {
+                    let distro = daemon.launcher.config_snapshot().active_distro;
+                    rsink.update_routes(&distro, &routes);
+                }
+                continue;
+            }
             Frame::Pong => continue,
             _ => continue,
         };
@@ -650,6 +666,9 @@ fn run_agent_reader(
     }
 
     agent_connected.store(false, Ordering::Release);
+    if let Some(rsink) = route_sink.as_ref() {
+        rsink.clear_routes();
+    }
 
     // Agent disconnected: notify any still-attached clients with exit code 1.
     if let Ok(mut map) = daemon.router.lock() {

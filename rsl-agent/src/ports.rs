@@ -76,6 +76,70 @@ pub fn scan_system_listening_ports(exclude_port: u16) -> BTreeSet<u16> {
     ports
 }
 
+/// Parse Linux `/proc/net/tcp` or `/proc/net/tcp6` and return ALL listening TCP ports
+/// (including `127.0.0.1` and `::1`), excluding port `0` and any port in `exclude_ports`.
+/// Used for dedicated `*.rsl.local` routes (VM and Docker containers).
+#[must_use]
+pub fn parse_proc_net_tcp_all(contents: &str, exclude_ports: &[u16]) -> BTreeSet<u16> {
+    let mut ports = BTreeSet::new();
+    for line in contents.lines().skip(1) {
+        let mut fields = line.split_whitespace();
+        let _sl = fields.next();
+        let Some(local_addr) = fields.next() else {
+            continue;
+        };
+        let _rem_addr = fields.next();
+        let Some(state) = fields.next() else {
+            continue;
+        };
+        if !state.eq_ignore_ascii_case("0A") {
+            continue;
+        }
+        let Some((addr_hex, port_hex)) = local_addr.split_once(':') else {
+            continue;
+        };
+        // Skip systemd-resolved local stub (127.0.0.53:53 -> hex 3500007F:0035).
+        if addr_hex.eq_ignore_ascii_case("3500007F") && port_hex.eq_ignore_ascii_case("0035") {
+            continue;
+        }
+        if let Ok(port) = u16::from_str_radix(port_hex, 16)
+            && port != 0
+            && !exclude_ports.contains(&port)
+        {
+            ports.insert(port);
+        }
+    }
+    ports
+}
+
+/// Scan `/proc/net/tcp{,6}` for all VM-level listening TCP ports (including `< 1024`).
+#[must_use]
+pub fn scan_vm_route_ports(exclude_ports: &[u16]) -> BTreeSet<u16> {
+    let mut ports = BTreeSet::new();
+    for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            ports.extend(parse_proc_net_tcp_all(&text, exclude_ports));
+        }
+    }
+    ports
+}
+
+/// Scan `/proc/<pid>/net/tcp{,6}` for all listening TCP ports inside a container's netns.
+#[must_use]
+pub fn scan_pid_listening_ports(pid: u32, exclude_ports: &[u16]) -> BTreeSet<u16> {
+    let mut ports = BTreeSet::new();
+    if pid == 0 {
+        return ports;
+    }
+    for sub in ["tcp", "tcp6"] {
+        let path = format!("/proc/{pid}/net/{sub}");
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            ports.extend(parse_proc_net_tcp_all(&text, exclude_ports));
+        }
+    }
+    ports
+}
+
 /// Tracks active listening ports across polls and computes `(added, removed)` diffs.
 #[derive(Default)]
 pub struct PortWatcher {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Linux guest agent library for RSL (multiplexed PTY & piped command execution).
 
+pub mod docker;
 pub mod interop;
 pub mod ports;
 #[cfg(target_os = "linux")]
@@ -20,7 +21,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use rsl_proto::{Frame, MAX_PORT_LIST, PROTOCOL_VERSION, WinSize, read_frame, write_frame};
+use rsl_proto::{
+    DEFAULT_TUNNEL_PORT, Frame, MAX_PORT_LIST, PROTOCOL_VERSION, WinSize, read_frame, write_frame,
+};
 
 const MAX_SESSIONS_PER_CONN: usize = 64;
 const MAX_CONCURRENT_AGENT_CONNS: usize = 16;
@@ -252,6 +255,7 @@ pub struct AgentServer {
     shutdown: ShutdownHandle,
     watch_ports: bool,
     defaults: Arc<SessionDefaults>,
+    tunnel_targets: docker::AllowedTunnelTargets,
 }
 
 impl AgentServer {
@@ -275,6 +279,7 @@ impl AgentServer {
             },
             watch_ports: false,
             defaults: Arc::new(SessionDefaults::default()),
+            tunnel_targets: docker::AllowedTunnelTargets::new(),
         })
     }
 
@@ -296,6 +301,7 @@ impl AgentServer {
             },
             watch_ports: false,
             defaults: Arc::new(SessionDefaults::default()),
+            tunnel_targets: docker::AllowedTunnelTargets::new(),
         })
     }
 
@@ -331,6 +337,11 @@ impl AgentServer {
     #[must_use]
     pub fn vsock_port(&self) -> Option<u32> {
         self.vsock_port
+    }
+
+    #[must_use]
+    pub fn tunnel_targets(&self) -> docker::AllowedTunnelTargets {
+        self.tunnel_targets.clone()
     }
 
     /// Enable automatic `/proc/net/tcp{,6}` listening-port detection emitting `Frame::PortUpdate`.
@@ -442,6 +453,7 @@ impl AgentServer {
                             let watch_ports = self.watch_ports;
                             let exclude_port = self.addr.port();
                             let defaults = Arc::clone(&self.defaults);
+                            let tunnel_targets = self.tunnel_targets.clone();
                             let _ = thread::Builder::new()
                                 .name("rsl-agent-conn".to_string())
                                 .spawn(move || {
@@ -452,6 +464,7 @@ impl AgentServer {
                                         watch_ports,
                                         exclude_port,
                                         defaults,
+                                        tunnel_targets,
                                     );
                                 });
                         }
@@ -504,6 +517,7 @@ impl AgentServer {
                         let watch_ports = self.watch_ports;
                         let exclude_port = self.addr.port();
                         let defaults = Arc::clone(&self.defaults);
+                        let tunnel_targets = self.tunnel_targets.clone();
                         let _ = thread::Builder::new()
                             .name("rsl-agent-vsock".to_string())
                             .spawn(move || {
@@ -514,6 +528,7 @@ impl AgentServer {
                                     watch_ports,
                                     exclude_port,
                                     defaults,
+                                    tunnel_targets,
                                 );
                             });
                     } else {
@@ -561,6 +576,7 @@ pub fn handle_connection(reader: TcpStream, shutdown: ShutdownHandle) -> io::Res
         false,
         rsl_proto::DEFAULT_AGENT_PORT,
         Arc::new(SessionDefaults::default()),
+        docker::AllowedTunnelTargets::new(),
     )
 }
 
@@ -570,6 +586,7 @@ fn handle_connection_with_options(
     watch_ports: bool,
     exclude_port: u16,
     defaults: Arc<SessionDefaults>,
+    tunnel_targets: docker::AllowedTunnelTargets,
 ) -> io::Result<()> {
     let writer_stream = reader.try_clone()?;
     let writer: SharedWriter = Arc::new(Mutex::new(writer_stream));
@@ -607,7 +624,8 @@ fn handle_connection_with_options(
         }
     }
 
-    // 1b. Optional listening-port watcher thread emitting incremental Frame::PortUpdate diffs.
+    // 1b. Optional listening-port + Docker/VM route watcher thread emitting
+    //     incremental Frame::PortUpdate diffs and Frame::RoutesUpdate snapshots.
     let conn_alive = Arc::new(AtomicBool::new(true));
     let port_watcher_join = if watch_ports {
         let alive = Arc::clone(&conn_alive);
@@ -616,6 +634,8 @@ fn handle_connection_with_options(
             .name("rsl-port-watch".to_string())
             .spawn(move || {
                 let mut watcher = ports::PortWatcher::new();
+                let mut last_routes: Option<Vec<rsl_proto::RouteEntry>> = None;
+                let mut tick: u64 = 0;
                 while alive.load(Ordering::Acquire) {
                     let current = ports::scan_system_listening_ports(exclude_port);
                     if let Some((added, removed)) = watcher.diff(current) {
@@ -655,6 +675,30 @@ fn handle_connection_with_options(
                             break;
                         }
                     }
+
+                    // Poll VM + Docker container routes every 1s (and immediately on tick 0).
+                    if tick.is_multiple_of(4) {
+                        let routes = docker::scan_all_routes(
+                            Path::new(docker::DEFAULT_DOCKER_SOCK),
+                            &[exclude_port, DEFAULT_TUNNEL_PORT],
+                        );
+                        if last_routes.as_ref() != Some(&routes) {
+                            tunnel_targets.update_from_routes(&routes);
+                            docker::sync_guest_hosts(Path::new("/etc/hosts"), &routes);
+                            if send_frame(
+                                &w,
+                                &Frame::RoutesUpdate {
+                                    routes: routes.clone(),
+                                },
+                            )
+                            .is_err()
+                            {
+                                break;
+                            }
+                            last_routes = Some(routes);
+                        }
+                    }
+                    tick = tick.wrapping_add(1);
                     thread::sleep(PORT_WATCH_INTERVAL);
                 }
             })
