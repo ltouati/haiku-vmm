@@ -134,8 +134,36 @@ jobs:
           RENKU_SYSROOT: /system
         run: |
           set -euo pipefail
-          # Haiku's host `package` tool looks up B_SYSTEM_DATA_DIRECTORY at /boot/system/data
+          # Haiku's host `package` tool embeds HAIKU_BUILD_SYSTEM_DATA_DIRECTORY
+          # at build time (e.g. /work/.../generated/../data/system/data) for license
+          # validation. Mirror that path to /system/data so `package create` works
+          # inside the standalone cross-compiler container.
           mkdir -p /boot && ln -sfn /system /boot/system
+          if [ ! -e /system/data/licenses/MIT ]; then
+            mkdir -p /system/data/licenses && touch /system/data/licenses/MIT
+          fi
+          python3 - << 'PY'
+          import os, re, shutil, subprocess
+          pkg = shutil.which("package") or "/usr/bin/package"
+          bins = [pkg]
+          out = subprocess.check_output(["ldd", pkg], text=True, stderr=subprocess.DEVNULL)
+          for m in re.findall(r"=>\s+(/\S+)", out):
+              if os.path.isfile(m):
+                  bins.append(m)
+          paths = set()
+          for b in bins:
+              data = open(b, "rb").read()
+              for m in re.findall(rb'/[A-Za-z0-9_./-]+/system/data\x00', data):
+                  paths.add(m.rstrip(b'\x00').decode('utf-8', errors='ignore'))
+          for raw in sorted(paths):
+              print(f"Mapping HAIKU_BUILD_SYSTEM_DATA_DIRECTORY: {raw} -> /system/data")
+              if "/../" in raw:
+                  os.makedirs(raw.split("/../", 1)[0], exist_ok=True)
+              norm = os.path.normpath(raw)
+              if norm != "/system/data" and not os.path.exists(norm):
+                  os.makedirs(os.path.dirname(norm), exist_ok=True)
+                  os.symlink("/system/data", norm)
+          PY
           if ! python3 packaging/build_hpkg.py --no-kernel --output target/rsl-0.1.0-1-x86_64.hpkg 2>&1 | tee /tmp/ci-hpkg.log; then
             SUMMARY=$(tail -n 15 /tmp/ci-hpkg.log | tr '\n' ' ')
             echo "::error::build_hpkg.py failed: ${SUMMARY}"
