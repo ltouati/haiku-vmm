@@ -96,6 +96,7 @@ pub struct Qcow2Image {
     next_free_offset: u64,
     free_clusters: BTreeSet<u64>,
     reserved_meta: HashSet<u64>,
+    l2_clusters: HashSet<u64>,
     cluster_scratch: Vec<u8>,
     dirty_since_flush: bool,
 }
@@ -273,7 +274,8 @@ impl Qcow2Image {
             refcount_table.push(entry);
         }
 
-        // Also record all live L2 table clusters so free_clusters can never recycle metadata.
+        // Also record all live L2 table clusters so neither free_clusters nor data reads/writes
+        // can ever overlap or recycle L2 metadata.
         let mut live_l2_clusters = HashSet::new();
         for &entry in &l1_table {
             let l2_off = entry & QCOW2_OFFSET_MASK;
@@ -281,7 +283,9 @@ impl Qcow2Image {
                 if reserved_meta.contains(&l2_off) {
                     return Err(invalid_data("QCOW2 L2 table overlaps refcount block"));
                 }
-                live_l2_clusters.insert(l2_off);
+                if !live_l2_clusters.insert(l2_off) {
+                    return Err(invalid_data("duplicate QCOW2 L2 table offset"));
+                }
             }
         }
 
@@ -341,6 +345,7 @@ impl Qcow2Image {
             next_free_offset,
             free_clusters,
             reserved_meta,
+            l2_clusters: live_l2_clusters,
             cluster_scratch: Vec::new(),
             dirty_since_flush: false,
         })
@@ -515,7 +520,7 @@ impl Qcow2Image {
         self.cluster_size
     }
 
-    fn validate_data_cluster_offset(&self, offset: u64) -> io::Result<()> {
+    fn validate_cluster_offset(&self, offset: u64) -> io::Result<()> {
         if offset == 0
             || !offset.is_multiple_of(self.cluster_size)
             || offset >= self.next_free_offset
@@ -528,8 +533,18 @@ impl Qcow2Image {
         Ok(())
     }
 
+    fn validate_data_cluster_offset(&self, offset: u64) -> io::Result<()> {
+        self.validate_cluster_offset(offset)?;
+        if self.l2_clusters.contains(&offset) {
+            return Err(invalid_data(
+                "QCOW2 data cluster offset overlaps an L2 metadata table",
+            ));
+        }
+        Ok(())
+    }
+
     fn load_l2_table(&mut self, l2_offset: u64) -> io::Result<&Vec<u64>> {
-        self.validate_data_cluster_offset(l2_offset)?;
+        self.validate_cluster_offset(l2_offset)?;
         if !self.l2_cache.contains_key(&l2_offset) {
             if self.l2_cache.len() >= MAX_L2_CACHE_ENTRIES
                 && let Some(&evict_key) = self.l2_cache.keys().next()
@@ -617,6 +632,7 @@ impl Qcow2Image {
         self.file.write_all_at(&zeros, l2_offset)?;
         let entry = l2_offset | QCOW2_OFLAG_COPIED;
         self.l1_table[l1_idx] = entry;
+        self.l2_clusters.insert(l2_offset);
         self.file.write_all_at(
             &entry.to_be_bytes(),
             self.l1_table_offset + (l1_idx as u64) * 8,
@@ -747,6 +763,8 @@ impl Qcow2Image {
                     let old_flags = self.l1_table[l1_idx] & !QCOW2_OFFSET_MASK;
                     let new_entry = dst | old_flags | QCOW2_OFLAG_COPIED;
                     self.l1_table[l1_idx] = new_entry;
+                    self.l2_clusters.remove(&tail);
+                    self.l2_clusters.insert(dst);
                     self.file.write_all_at(
                         &new_entry.to_be_bytes(),
                         self.l1_table_offset + (l1_idx as u64) * 8,
@@ -1324,6 +1342,45 @@ mod tests {
         drop(img);
 
         assert_qemu_img_check(&path);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_qcow2_rejects_data_cluster_overlapping_l2_table_and_duplicate_l2() {
+        let path = tmp_path("l2overlap");
+        // 1 GiB virtual size with 64 KiB clusters has l1_size == 2 so L1[0] and L1[1] both exist.
+        let mut img = Qcow2Image::create_empty(&path, 1024 * 1024 * 1024).unwrap();
+        img.write_at(0, b"HELLO").unwrap();
+        img.flush().unwrap();
+        let l1_off = img.l1_table_offset;
+        let l2_off = img.l1_table[0] & QCOW2_OFFSET_MASK;
+        assert_ne!(l2_off, 0);
+        drop(img);
+
+        // 1. Corrupt L2[0] to point to the L2 table cluster itself.
+        let f = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let corrupt_entry = l2_off | QCOW2_OFLAG_COPIED;
+        f.write_all_at(&corrupt_entry.to_be_bytes(), l2_off).unwrap();
+        drop(f);
+
+        let f2 = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let mut opened = Qcow2Image::open(f2, false).unwrap();
+        let mut buf = [0u8; 16];
+        let err = opened.read_at(0, &mut buf).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        let err_w = opened.write_at(0, b"X").unwrap_err();
+        assert_eq!(err_w.kind(), ErrorKind::InvalidData);
+        drop(opened);
+
+        // 2. Duplicate L2 table offset in L1[1] must be rejected on open.
+        let f3 = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        f3.write_all_at(&corrupt_entry.to_be_bytes(), l1_off + 8).unwrap();
+        drop(f3);
+
+        let f4 = OpenOptions::new().read(true).open(&path).unwrap();
+        let open_err = Qcow2Image::open(f4, true).err().expect("duplicate L2 must fail open");
+        assert_eq!(open_err.kind(), ErrorKind::InvalidData);
+
         let _ = std::fs::remove_file(&path);
     }
 }

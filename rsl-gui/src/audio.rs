@@ -59,7 +59,16 @@ impl AudioBridge {
         })
     }
 
-    fn handle_stream(mut stream: UnixStream, sink: &dyn AudioSink, stop: &AtomicBool) {
+    fn handle_stream(stream: UnixStream, sink: &dyn AudioSink, stop: &AtomicBool) {
+        Self::handle_stream_with_timeout(stream, sink, stop, Duration::from_secs(2));
+    }
+
+    fn handle_stream_with_timeout(
+        mut stream: UnixStream,
+        sink: &dyn AudioSink,
+        stop: &AtomicBool,
+        idle_timeout: Duration,
+    ) {
         let _ = stream.set_nonblocking(false);
         let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
         let hdr = match read_audio_header(&mut stream) {
@@ -69,15 +78,21 @@ impl AudioBridge {
         sink.configure(hdr);
 
         let mut buf = Vec::with_capacity(MAX_AUDIO_CHUNK_LEN.min(16_384));
+        let mut last_data = std::time::Instant::now();
         while !stop.load(Ordering::Acquire) {
             match read_audio_chunk(&mut stream, &mut buf) {
-                Ok(Some(n)) => sink.write_pcm(&buf[..n]),
+                Ok(Some(n)) => {
+                    last_data = std::time::Instant::now();
+                    sink.write_pcm(&buf[..n]);
+                }
                 Ok(None) => break,
                 Err(e)
                     if e.kind() == io::ErrorKind::WouldBlock
                         || e.kind() == io::ErrorKind::TimedOut =>
                 {
-                    continue;
+                    if last_data.elapsed() >= idle_timeout {
+                        break;
+                    }
                 }
                 Err(_) => break,
             }
@@ -161,5 +176,25 @@ mod tests {
 
         bridge.stop();
         assert!(!sock.exists());
+    }
+
+    #[test]
+    fn test_audio_bridge_drops_stalled_client_on_idle_timeout() {
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let sink = RecordingSink::new();
+        let stop = AtomicBool::new(false);
+        let hdr = AudioStreamHeader::default();
+        write_audio_header(&mut client, &hdr).unwrap();
+        // Keep `client` open without sending any PCM chunks.
+        let started = std::time::Instant::now();
+        AudioBridge::handle_stream_with_timeout(
+            server,
+            sink.as_ref(),
+            &stop,
+            Duration::from_millis(300),
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(sink.flushed.load(Ordering::Acquire));
+        drop(client);
     }
 }

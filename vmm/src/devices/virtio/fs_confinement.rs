@@ -167,13 +167,24 @@ impl ConfinedRoot {
 
     /// Extract validated normal path components relative to `root_path`.
     fn relative_components<'a>(&self, abs_path: &'a Path) -> io::Result<Vec<&'a OsStr>> {
+        const MAX_PATH_DEPTH: usize = 64;
+        const MAX_REL_PATH_BYTES: usize = 4096;
+
         let rel = abs_path
             .strip_prefix(&self.root_path)
             .map_err(|_| io::Error::from_raw_os_error(libc::EPERM))?;
+        if rel.as_os_str().as_encoded_bytes().len() > MAX_REL_PATH_BYTES {
+            return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
+        }
         let mut comps = Vec::new();
         for c in rel.components() {
             match c {
-                Component::Normal(name) => comps.push(name),
+                Component::Normal(name) => {
+                    if comps.len() >= MAX_PATH_DEPTH {
+                        return Err(io::Error::from_raw_os_error(libc::ELOOP));
+                    }
+                    comps.push(name);
+                }
                 Component::CurDir => {}
                 Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                     return Err(io::Error::from_raw_os_error(libc::EPERM));
@@ -401,6 +412,22 @@ impl ConfinedRoot {
 
     pub fn hard_link(&self, src_path: &Path, dst_path: &Path) -> io::Result<()> {
         let (src_dir, src_leaf) = self.open_parent(src_path)?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe {
+            libc::fstatat(
+                src_dir.as_raw_fd(),
+                src_leaf.as_ptr(),
+                &raw mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let meta = StatMeta::from_libc(&st);
+        if !meta.is_file() || (meta.mode & 0o6000) != 0 {
+            return Err(io::Error::from_raw_os_error(libc::EPERM));
+        }
         let (dst_dir, dst_leaf) = self.open_parent(dst_path)?;
         // flags = 0: never follow symlinks on source path.
         if unsafe {
@@ -441,31 +468,17 @@ impl ConfinedRoot {
             return Ok(());
         }
         let m = (mode & SAFE_FILE_MODE_MASK) as libc::mode_t;
-        // Prefer fchmod on an O_NOFOLLOW-opened fd to eliminate symlink swap race.
-        if let Ok(file) = self.open_regular_file(abs_path, libc::O_RDONLY, None) {
-            if unsafe { libc::fchmod(file.as_raw_fd(), m) } != 0 {
-                return Err(io::Error::last_os_error());
+        // Strictly use fchmod on an O_NOFOLLOW-opened fd to eliminate symlink swap TOCTOU.
+        let file = match self.open_regular_file(abs_path, libc::O_RDONLY, None) {
+            Ok(f) => f,
+            Err(e) if e.raw_os_error() == Some(libc::EACCES) => {
+                // Retry with O_WRONLY for write-only (e.g. 0200) regular files;
+                // never fall back to symlink-following fchmodat(..., 0).
+                self.open_regular_file(abs_path, libc::O_WRONLY, None)?
             }
-            return Ok(());
-        }
-        // Fallback for write-only (e.g. 0200) files where O_RDONLY fails with EACCES.
-        let (parent_fd, leaf) = self.open_parent(abs_path)?;
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe {
-            libc::fstatat(
-                parent_fd.as_raw_fd(),
-                leaf.as_ptr(),
-                &raw mut st,
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        } != 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        if StatMeta::from_libc(&st).is_symlink() {
-            return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
-        }
-        if unsafe { libc::fchmodat(parent_fd.as_raw_fd(), leaf.as_ptr(), m, 0) } != 0 {
+            Err(e) => return Err(e),
+        };
+        if unsafe { libc::fchmod(file.as_raw_fd(), m) } != 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
@@ -550,5 +563,54 @@ impl ConfinedRoot {
             return Err(io::Error::last_os_error());
         }
         Ok(st)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn test_relative_components_rejects_excessive_depth() {
+        let tmp = std::env::temp_dir().join(format!("rsl-fsconf-depth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let root = ConfinedRoot::open(tmp.clone()).unwrap();
+
+        let mut deep = root.root_path().to_path_buf();
+        for i in 0..65 {
+            deep.push(format!("d{i}"));
+        }
+        let err = root.lstat(&deep).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_hard_link_rejects_symlink_and_chmod_handles_write_only() {
+        let tmp = std::env::temp_dir().join(format!("rsl-fsconf-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let root = ConfinedRoot::open(tmp.clone()).unwrap();
+
+        let target = root.root_path().join("target.txt");
+        std::fs::write(&target, b"hello").unwrap();
+        let link = root.root_path().join("sym");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        // Hard-linking a symlink must be rejected.
+        let dst = root.root_path().join("hard");
+        let err = root.hard_link(&link, &dst).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EPERM));
+        assert!(!dst.exists());
+
+        // chmod on a write-only regular file (0200) must succeed via O_WRONLY without fchmodat.
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o200)).unwrap();
+        root.chmod(&target, 0o644).unwrap();
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

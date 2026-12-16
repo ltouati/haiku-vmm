@@ -338,6 +338,21 @@ impl Drop for UserNetBackend {
     }
 }
 
+fn is_restricted_destination(ip: Ipv4Addr) -> bool {
+    if ip.is_private() {
+        return true;
+    }
+    let o = ip.octets();
+    // CGNAT 100.64.0.0/10 (RFC 6598)
+    (o[0] == 100 && (o[1] & 0xC0) == 64)
+        // IETF protocol assignments 192.0.0.0/24
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        // Benchmarking 198.18.0.0/15
+        || (o[0] == 198 && (o[1] & 0xFE) == 18)
+        // Reserved 240.0.0.0/4
+        || o[0] >= 240
+}
+
 impl UserNetBackend {
     pub fn new(cfg: UserNetConfig) -> anyhow::Result<Self> {
         let dns_state = DnsResolverState::new(cfg.upstream_dns);
@@ -535,7 +550,11 @@ impl UserNetBackend {
             if done {
                 let client = self.pending_net_ctl.swap_remove(idx);
                 if let Ok(text) = String::from_utf8(client.buf) {
-                    cmds.push(text);
+                    // Only process complete newline-terminated lines so timed-out or
+                    // buffer-capped partial commands cannot be parsed as truncated ports.
+                    if let Some(last_nl) = text.rfind('\n') {
+                        cmds.push(text[..=last_nl].to_string());
+                    }
                 }
             } else {
                 idx += 1;
@@ -618,7 +637,7 @@ impl UserNetBackend {
             }
             return Some(Ipv4Addr::LOCALHOST);
         }
-        if self.cfg.restrict && dst_ip.is_private() {
+        if self.cfg.restrict && is_restricted_destination(dst_ip) {
             return None;
         }
         Some(dst_ip)
@@ -2005,5 +2024,40 @@ mod tests {
 
         drop(backend);
         assert!(!ctl_sock.exists(), "net_ctl socket should be unlinked on Drop");
+    }
+
+    #[test]
+    fn test_net_ctl_ignores_unterminated_partial_line_and_restrict_blocks_cgnat() {
+        assert!(is_restricted_destination(Ipv4Addr::new(10, 0, 0, 1)));
+        assert!(is_restricted_destination(Ipv4Addr::new(192, 168, 1, 1)));
+        assert!(is_restricted_destination(Ipv4Addr::new(100, 64, 0, 1)));
+        assert!(is_restricted_destination(Ipv4Addr::new(100, 127, 255, 254)));
+        assert!(is_restricted_destination(Ipv4Addr::new(198, 18, 0, 1)));
+        assert!(is_restricted_destination(Ipv4Addr::new(240, 0, 0, 1)));
+        assert!(!is_restricted_destination(Ipv4Addr::new(1, 1, 1, 1)));
+        assert!(!is_restricted_destination(Ipv4Addr::new(100, 63, 255, 255)));
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctl_sock = dir.path().join("netctl-partial.sock");
+        let t = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = t.local_addr().unwrap().port();
+        drop(t);
+
+        let cfg = UserNetConfig {
+            net_ctl_socket: Some(ctl_sock.clone()),
+            ..UserNetConfig::default()
+        };
+        let mut backend = UserNetBackend::new(cfg).unwrap();
+
+        // Write without trailing newline — must NOT be executed as a truncated command.
+        {
+            let mut s = std::os::unix::net::UnixStream::connect(&ctl_sock).unwrap();
+            write!(s, "ADD {port}").unwrap();
+        }
+        backend.poll_now().unwrap();
+        assert!(
+            TcpStream::connect(("127.0.0.1", port)).is_err(),
+            "unterminated net-ctl line must be ignored"
+        );
     }
 }

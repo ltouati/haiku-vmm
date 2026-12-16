@@ -81,10 +81,36 @@ fn wait_with_timeout(
     }
 }
 
+fn validate_safe_renku_open_path(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        // Non-existent paths are left to `/boot/system/bin/open` to report cleanly.
+        return Ok(());
+    };
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing to open symlink target '{}'",
+            path.display()
+        ));
+    }
+    if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
+        return Err(format!(
+            "refusing to open executable file '{}' via renku-open (use renku-run explicitly)",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 impl HostInteropExecutor for RenkuHostExecutor {
     fn open_target(&self, target: &ValidatedOpenTarget) -> Result<(), String> {
         let arg = match target {
-            ValidatedOpenTarget::Url(u) | ValidatedOpenTarget::RenkuPath(u) => u.as_str(),
+            ValidatedOpenTarget::Url(u) => u.as_str(),
+            ValidatedOpenTarget::RenkuPath(p) => {
+                validate_safe_renku_open_path(Path::new(p))?;
+                p.as_str()
+            }
         };
         let open_bin = if Path::new("/boot/system/bin/open").exists() {
             "/boot/system/bin/open"
@@ -528,5 +554,33 @@ mod tests {
             .run_host_command("/bin/sh", &["-c".into(), "sleep 5".into()], None)
             .unwrap_err();
         assert!(err.contains("timed out"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_validate_safe_renku_open_path_blocks_symlinks_and_executables() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("rsl-open-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let doc = dir.join("report.pdf");
+        std::fs::write(&doc, b"%PDF-1.7").unwrap();
+        std::fs::set_permissions(&doc, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(validate_safe_renku_open_path(&doc).is_ok());
+        assert!(validate_safe_renku_open_path(&dir).is_ok());
+
+        let script = dir.join("evil.sh");
+        std::fs::write(&script, b"#!/bin/sh\necho pwned\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = validate_safe_renku_open_path(&script).unwrap_err();
+        assert!(err.contains("executable"), "unexpected err: {err}");
+
+        let sym = dir.join("link.pdf");
+        std::os::unix::fs::symlink(&doc, &sym).unwrap();
+        let err2 = validate_safe_renku_open_path(&sym).unwrap_err();
+        assert!(err2.contains("symlink"), "unexpected err: {err2}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

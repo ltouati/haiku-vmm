@@ -203,15 +203,30 @@ fn encode_chmap_info() -> [u8; CHMAP_INFO_SIZE] {
     buf
 }
 
+const MAX_SND_INFO_RESP_SIZE: usize = 4096;
+const MAX_DESCS_PER_CHAIN: usize = 256;
+const MAX_WRITABLE_DESCS: usize = 64;
+
 fn read_chain_readable(
     chain: &mut DescriptorChain<&GuestMemoryMmap>,
     mem: &GuestMemoryMmap,
     max_bytes: usize,
-) -> (Vec<u8>, Vec<(GuestAddress, u32)>) {
+) -> (Vec<u8>, Vec<(GuestAddress, u32)>, bool) {
     let mut req = Vec::new();
     let mut writable = Vec::new();
+    let mut desc_count = 0usize;
+    let mut truncated = false;
     for desc in chain {
+        desc_count += 1;
+        if desc_count > MAX_DESCS_PER_CHAIN {
+            truncated = true;
+            break;
+        }
         if (desc.flags() & VRING_DESC_F_WRITE as u16) != 0 {
+            if writable.len() >= MAX_WRITABLE_DESCS {
+                truncated = true;
+                break;
+            }
             writable.push((desc.addr(), desc.len()));
         } else if req.len() < max_bytes {
             let take = (desc.len() as usize).min(max_bytes - req.len());
@@ -224,7 +239,7 @@ fn read_chain_readable(
             }
         }
     }
-    (req, writable)
+    (req, writable, truncated)
 }
 
 fn write_to_writable_descs(
@@ -278,11 +293,13 @@ fn pop_next_tx<B: HypervisorBackend>(
     let q = state.config.queues.get_mut(SND_TX_Q)?;
     let mut chain = q.pop_descriptor_chain(mem)?;
     let head_index = chain.head_index();
-    let (raw, writable) = read_chain_readable(&mut chain, mem, 4 + MAX_TX_PAYLOAD_BYTES);
+    let (raw, writable, truncated) = read_chain_readable(&mut chain, mem, 4 + MAX_TX_PAYLOAD_BYTES);
     let (status_addr, status_len) = writable
         .first()
         .map_or((None, 0), |&(addr, len)| (Some(addr), len));
-    let valid_stream = raw.len() >= 4 && u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) == 0;
+    let valid_stream = !truncated
+        && raw.len() >= 4
+        && u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) == 0;
     let pcm = if valid_stream && raw.len() > 4 {
         raw[4..].to_vec()
     } else {
@@ -450,6 +467,7 @@ impl<B: HypervisorBackend + 'static> VirtioSndDevice<B> {
                 };
                 loop {
                     if stop.load(Ordering::Acquire) {
+                        drop(guard);
                         if let Some(mut s) = sink.take() {
                             let _ = write_audio_chunk(s.as_mut(), &[]);
                         }
@@ -601,18 +619,23 @@ impl<B: HypervisorBackend + 'static> VirtioSndDevice<B> {
         let mut completed_any = false;
 
         for _ in 0..budget {
-            let Some((head_index, req, writable)) =
+            let Some((head_index, req, writable, truncated)) =
                 guard.config.queues.get_mut(SND_CONTROL_Q).and_then(|q| {
                     let mut chain = q.pop_descriptor_chain(&mem)?;
                     let head = chain.head_index();
-                    let (req, writable) = read_chain_readable(&mut chain, &mem, MAX_CTL_REQ_BYTES);
-                    Some((head, req, writable))
+                    let (req, writable, truncated) =
+                        read_chain_readable(&mut chain, &mem, MAX_CTL_REQ_BYTES);
+                    Some((head, req, writable, truncated))
                 })
             else {
                 break;
             };
 
-            let (next_guard, resp) = self.handle_control_req(guard, &mem, &req);
+            let (next_guard, resp) = if truncated {
+                (guard, VIRTIO_SND_S_BAD_MSG.to_le_bytes().to_vec())
+            } else {
+                self.handle_control_req(guard, &mem, &req)
+            };
             guard = next_guard;
             let written = write_to_writable_descs(&mem, &writable, &resp);
             if let Some(q) = guard.config.queues.get_mut(SND_CONTROL_Q) {
@@ -656,14 +679,18 @@ impl<B: HypervisorBackend + 'static> VirtioSndDevice<B> {
                     let start_id = u32::from_le_bytes([req[4], req[5], req[6], req[7]]);
                     let count = u32::from_le_bytes([req[8], req[9], req[10], req[11]]);
                     let size = u32::from_le_bytes([req[12], req[13], req[14], req[15]]) as usize;
-                    if start_id != 0 || count != 1 || size < PCM_INFO_SIZE {
-                        VIRTIO_SND_S_BAD_MSG.to_le_bytes().to_vec()
-                    } else {
-                        let mut out = Vec::with_capacity(4 + size);
+                    if start_id == 0
+                        && count == 1
+                        && (PCM_INFO_SIZE..=MAX_SND_INFO_RESP_SIZE).contains(&size)
+                        && let Some(total) = size.checked_add(4)
+                    {
+                        let mut out = Vec::with_capacity(total);
                         out.extend_from_slice(&VIRTIO_SND_S_OK.to_le_bytes());
                         out.extend_from_slice(&encode_pcm_info());
-                        out.resize(4 + size, 0);
+                        out.resize(total, 0);
                         out
+                    } else {
+                        VIRTIO_SND_S_BAD_MSG.to_le_bytes().to_vec()
                     }
                 }
             }
@@ -674,14 +701,18 @@ impl<B: HypervisorBackend + 'static> VirtioSndDevice<B> {
                     let start_id = u32::from_le_bytes([req[4], req[5], req[6], req[7]]);
                     let count = u32::from_le_bytes([req[8], req[9], req[10], req[11]]);
                     let size = u32::from_le_bytes([req[12], req[13], req[14], req[15]]) as usize;
-                    if start_id != 0 || count != 1 || size < CHMAP_INFO_SIZE {
-                        VIRTIO_SND_S_BAD_MSG.to_le_bytes().to_vec()
-                    } else {
-                        let mut out = Vec::with_capacity(4 + size);
+                    if start_id == 0
+                        && count == 1
+                        && (CHMAP_INFO_SIZE..=MAX_SND_INFO_RESP_SIZE).contains(&size)
+                        && let Some(total) = size.checked_add(4)
+                    {
+                        let mut out = Vec::with_capacity(total);
                         out.extend_from_slice(&VIRTIO_SND_S_OK.to_le_bytes());
                         out.extend_from_slice(&encode_chmap_info());
-                        out.resize(4 + size, 0);
+                        out.resize(total, 0);
                         out
+                    } else {
+                        VIRTIO_SND_S_BAD_MSG.to_le_bytes().to_vec()
                     }
                 }
             }
@@ -1129,6 +1160,37 @@ mod tests {
         assert_eq!(
             u32::from_le_bytes(wire[16 + 1920..20 + 1920].try_into().unwrap()),
             0
+        );
+    }
+
+    #[test]
+    fn test_virtio_snd_rejects_oversized_info_query() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 64 * 1024)]).unwrap();
+        let mut dev = VirtioSndDevice::<MockBackend>::new(tmp.path().join("unused.sock")).unwrap();
+        dev.set_memory(mem.clone());
+
+        // Oversized PCM_INFO (size = u32::MAX) must not OOM or wrap; must return BAD_MSG.
+        let mut bad_pcm = [0u8; 16];
+        bad_pcm[0..4].copy_from_slice(&VIRTIO_SND_R_PCM_INFO.to_le_bytes());
+        bad_pcm[8..12].copy_from_slice(&1u32.to_le_bytes());
+        bad_pcm[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        let guard = dev.state.lock().unwrap();
+        let (guard, resp) = dev.handle_control_req(guard, &mem, &bad_pcm);
+        assert_eq!(
+            u32::from_le_bytes(resp[0..4].try_into().unwrap()),
+            VIRTIO_SND_S_BAD_MSG
+        );
+
+        // Oversized CHMAP_INFO (size = 100_000) must also return BAD_MSG.
+        let mut bad_chmap = [0u8; 16];
+        bad_chmap[0..4].copy_from_slice(&VIRTIO_SND_R_CHMAP_INFO.to_le_bytes());
+        bad_chmap[8..12].copy_from_slice(&1u32.to_le_bytes());
+        bad_chmap[12..16].copy_from_slice(&100_000u32.to_le_bytes());
+        let (_guard, resp2) = dev.handle_control_req(guard, &mem, &bad_chmap);
+        assert_eq!(
+            u32::from_le_bytes(resp2[0..4].try_into().unwrap()),
+            VIRTIO_SND_S_BAD_MSG
         );
     }
 }
