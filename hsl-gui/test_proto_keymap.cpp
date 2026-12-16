@@ -193,6 +193,32 @@ int main() {
     assert(body[0] == kTagHelloAck);
     assert(body[5] == 1);
 
+    // ClipboardSet / ClipboardUpdate roundtrip (including >64 KiB payload & 1 MiB limit)
+    {
+        std::string big_clip(128u * 1024u, 'C');
+        std::vector<uint8_t> cbuf;
+        cbuf.push_back(kTagClipboardSet);
+        PushU32(cbuf, static_cast<uint32_t>(big_clip.size()));
+        cbuf.insert(cbuf.end(), big_clip.begin(), big_clip.end());
+        GuestMsg decoded{};
+        assert(DecodeGuestPayload(cbuf.data(), cbuf.size(), decoded));
+        assert(decoded.tag == kTagClipboardSet);
+        assert(decoded.title == big_clip);
+
+        HostMsg upd{};
+        upd.tag = kTagClipboardUpdate;
+        upd.text = big_clip;
+        std::vector<uint8_t> enc;
+        assert(EncodeHostPayload(upd, enc));
+        assert(enc.size() == 1 + 4 + big_clip.size());
+
+        HostMsg too_big{};
+        too_big.tag = kTagClipboardUpdate;
+        too_big.text.assign(kMaxGuiClipboardLen + 1, 'X');
+        enc.clear();
+        assert(!EncodeHostPayload(too_big, enc));
+    }
+
     ::close(sv[0]);
     ::close(sv[1]);
 

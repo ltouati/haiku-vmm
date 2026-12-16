@@ -18,8 +18,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use hsl_proto::gui::{
-    GUI_PROTOCOL_VERSION, GuiGuestMsg, GuiHostMsg, MAX_GUI_DIM, read_gui_host_msg,
-    write_gui_guest_msg,
+    GUI_PROTOCOL_VERSION, GuiGuestMsg, GuiHostMsg, MAX_GUI_CLIPBOARD_LEN, MAX_GUI_DIM,
+    read_gui_host_msg, write_gui_guest_msg,
 };
 
 pub const DEFAULT_XDG_RUNTIME_DIR: &str = "/run/user/0";
@@ -36,6 +36,33 @@ const MFD_NOEXEC_SEAL: libc::c_uint = 0x0008;
 const MAX_WL_MSG_SIZE: usize = 4096;
 const MAX_PENDING_FDS: usize = 64;
 const MAX_WL_OBJECTS: usize = 16_384;
+const WL_SERVER_ID_START: u32 = 0xFF00_0000;
+const MAX_LIVE_DATA_OFFERS: usize = 64;
+const MAX_DATA_SOURCE_MIMES: usize = 32;
+const MAX_CONCURRENT_CLIPBOARD_IO: usize = 8;
+const CLIPBOARD_IO_TIMEOUT: Duration = Duration::from_secs(2);
+
+static ACTIVE_CLIPBOARD_IO: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+struct ClipboardIoGuard;
+
+impl ClipboardIoGuard {
+    fn try_acquire() -> Option<Self> {
+        ACTIVE_CLIPBOARD_IO
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < MAX_CONCURRENT_CLIPBOARD_IO).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for ClipboardIoGuard {
+    fn drop(&mut self) {
+        ACTIVE_CLIPBOARD_IO.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 // Wayland SHM pixel formats
 const WL_SHM_FORMAT_ARGB8888: u32 = 0;
@@ -456,6 +483,7 @@ struct SharedHostBridge {
     tx_space_cv: Condvar,
     screen_size: Mutex<(u32, u32)>,
     keymap: Mutex<String>,
+    clipboard: Mutex<(u64, String)>,
     ivshmem: Mutex<Option<IvshmemRing>>,
     host_shm_size: AtomicU32,
     host_supports_ack: AtomicBool,
@@ -489,6 +517,7 @@ impl SharedHostBridge {
             tx_space_cv: Condvar::new(),
             screen_size: Mutex::new((1920, 1080)),
             keymap: Mutex::new(MINIMAL_XKB_KEYMAP.to_owned()),
+            clipboard: Mutex::new((0, String::new())),
             ivshmem: Mutex::new(ivshmem),
             host_shm_size: AtomicU32::new(0),
             host_supports_ack: AtomicBool::new(false),
@@ -613,6 +642,55 @@ impl SharedHostBridge {
             .lock()
             .map(|k| k.clone())
             .unwrap_or_else(|_| MINIMAL_XKB_KEYMAP.to_owned())
+    }
+
+    fn current_clipboard(&self) -> (u64, String) {
+        self.clipboard
+            .lock()
+            .map(|c| c.clone())
+            .unwrap_or_else(|_| (0, String::new()))
+    }
+
+    fn broadcast_clipboard(&self, text: &str, skip_origin: Option<&Arc<ClientEventQueue>>) {
+        let targets: Vec<Arc<ClientEventQueue>> = self
+            .client_queues
+            .lock()
+            .map(|mut list| {
+                list.retain(|w| w.strong_count() > 0);
+                list.iter().filter_map(Weak::upgrade).collect()
+            })
+            .unwrap_or_default();
+        for q in targets {
+            if let Some(orig) = skip_origin
+                && Arc::ptr_eq(&q, orig)
+            {
+                continue;
+            }
+            q.push(GuiHostMsg::ClipboardUpdate {
+                text: text.to_owned(),
+            });
+        }
+    }
+
+    fn set_clipboard_from_host(&self, text: String) {
+        if let Ok(mut cb) = self.clipboard.lock() {
+            cb.0 = cb.0.wrapping_add(1).max(1);
+            cb.1 = text.clone();
+        }
+        self.broadcast_clipboard(&text, None);
+    }
+
+    fn set_clipboard_from_client(
+        self: &Arc<Self>,
+        origin: &Arc<ClientEventQueue>,
+        text: String,
+    ) {
+        if let Ok(mut cb) = self.clipboard.lock() {
+            cb.0 = cb.0.wrapping_add(1).max(1);
+            cb.1 = text.clone();
+        }
+        self.broadcast_clipboard(&text, Some(origin));
+        let _ = self.send(GuiGuestMsg::ClipboardSet { text });
     }
 
     fn notify_stop(&self) {
@@ -767,6 +845,9 @@ impl SharedHostBridge {
                             });
                         }
                     }
+                }
+                Ok(GuiHostMsg::ClipboardUpdate { text }) => {
+                    self.set_clipboard_from_host(text);
                 }
                 Ok(GuiHostMsg::FrameAck { window_id: 0, seq }) => {
                     // Capability announcement from host: FrameAck pacing enabled + cloned SHM size.
@@ -1087,6 +1168,7 @@ enum ObjKind {
     DataDeviceMgr,
     DataSource,
     DataDevice,
+    DataOffer,
 }
 
 /// Wayland wire-format message encoder/decoder helpers.
@@ -1389,6 +1471,13 @@ struct WaylandClient {
     outputs: Vec<u32>,
     pointers: Vec<u32>,
     keyboards: Vec<u32>,
+    data_devices: Vec<u32>,
+    data_sources: HashMap<u32, Vec<String>>,
+    active_selection_source: Option<u32>,
+    data_offers: HashMap<u32, String>,
+    data_offer_order: VecDeque<u32>,
+    next_server_obj_id: u32,
+    last_offered_clipboard_gen: u64,
     focused_kb_surface: Option<u32>,
     focused_ptr_surface: Option<u32>,
     last_ptr_pos: (f32, f32),
@@ -1422,10 +1511,77 @@ impl WaylandClient {
             outputs: Vec::new(),
             pointers: Vec::new(),
             keyboards: Vec::new(),
+            data_devices: Vec::new(),
+            data_sources: HashMap::new(),
+            active_selection_source: None,
+            data_offers: HashMap::new(),
+            data_offer_order: VecDeque::new(),
+            next_server_obj_id: WL_SERVER_ID_START,
+            last_offered_clipboard_gen: 0,
             focused_kb_surface: None,
             focused_ptr_surface: None,
             last_ptr_pos: (0.0, 0.0),
         })
+    }
+
+    fn alloc_server_obj_id(&mut self) -> u32 {
+        let id = self.next_server_obj_id;
+        self.next_server_obj_id = if id >= 0xFFFF_FFFE {
+            WL_SERVER_ID_START
+        } else {
+            id + 1
+        };
+        id
+    }
+
+    fn announce_clipboard_selection(&mut self, text: &str) -> io::Result<()> {
+        for &dd_id in &self.data_devices.clone() {
+            if text.is_empty() {
+                let mut sel = WlMsgWriter::new(dd_id, 5); // wl_data_device.selection(NULL)
+                sel.u32(0);
+                self.send_wl(sel.finish())?;
+                continue;
+            }
+            while self.data_offers.len() >= MAX_LIVE_DATA_OFFERS {
+                if let Some(old_id) = self.data_offer_order.pop_front() {
+                    self.data_offers.remove(&old_id);
+                    self.objects.remove(&old_id);
+                } else {
+                    break;
+                }
+            }
+            let offer_id = self.alloc_server_obj_id();
+            self.objects.insert(offer_id, ObjKind::DataOffer);
+            self.data_offers.insert(offer_id, text.to_owned());
+            self.data_offer_order.push_back(offer_id);
+
+            let mut doff = WlMsgWriter::new(dd_id, 0); // wl_data_device.data_offer(offer_id)
+            doff.u32(offer_id);
+            self.send_wl(doff.finish())?;
+
+            for mime in ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"] {
+                let mut offer = WlMsgWriter::new(offer_id, 0); // wl_data_offer.offer(mime)
+                offer.string(mime);
+                self.send_wl(offer.finish())?;
+            }
+
+            let mut sel = WlMsgWriter::new(dd_id, 5); // wl_data_device.selection(offer_id)
+            sel.u32(offer_id);
+            self.send_wl(sel.finish())?;
+        }
+        Ok(())
+    }
+
+    fn sync_clipboard_offer_if_needed(&mut self) -> io::Result<()> {
+        if self.data_devices.is_empty() || self.active_selection_source.is_some() {
+            return Ok(());
+        }
+        let (clip_gen, text) = self.bridge.current_clipboard();
+        if clip_gen != 0 && clip_gen != self.last_offered_clipboard_gen {
+            self.last_offered_clipboard_gen = clip_gen;
+            self.announce_clipboard_selection(&text)?;
+        }
+        Ok(())
     }
 
     fn next_serial(&mut self) -> u32 {
@@ -2302,17 +2458,101 @@ impl WaylandClient {
                     }
                 }
             }
+            // wl_data_device_manager
             (ObjKind::DataDeviceMgr, 0) => {
+                // create_data_source(id)
                 let ds_id = r.u32()?;
                 self.insert_obj(ds_id, ObjKind::DataSource)?;
+                self.data_sources.insert(ds_id, Vec::new());
             }
             (ObjKind::DataDeviceMgr, 1) => {
+                // get_data_device(id, seat)
                 let dd_id = r.u32()?;
+                let _seat_id = r.u32()?;
                 self.insert_obj(dd_id, ObjKind::DataDevice)?;
+                self.data_devices.push(dd_id);
+                let _ = self.bridge.ensure_connected();
+                let (clip_gen, text) = self.bridge.current_clipboard();
+                if clip_gen != 0 && !text.is_empty() && self.active_selection_source.is_none() {
+                    self.last_offered_clipboard_gen = clip_gen;
+                    self.announce_clipboard_selection(&text)?;
+                }
             }
-            (ObjKind::DataSource, 1) | (ObjKind::DataDevice, 2) => {
+            // wl_data_source
+            (ObjKind::DataSource, 0) => {
+                // offer(mime_type)
+                let mime = r.string()?;
+                if let Some(mimes) = self.data_sources.get_mut(&obj_id)
+                    && mimes.len() < MAX_DATA_SOURCE_MIMES
+                    && !mimes.iter().any(|m| m == &mime)
+                {
+                    mimes.push(mime);
+                }
+            }
+            (ObjKind::DataSource, 1) => {
+                // destroy
+                if self.active_selection_source == Some(obj_id) {
+                    self.active_selection_source = None;
+                }
+                self.data_sources.remove(&obj_id);
                 self.objects.remove(&obj_id);
                 self.send_delete_id(obj_id)?;
+            }
+            // wl_data_device
+            (ObjKind::DataDevice, 1) => {
+                // set_selection(source, serial)
+                let source_id = r.u32()?;
+                let _serial = r.u32()?;
+                if let Some(old_src) = self.active_selection_source
+                    && old_src != source_id
+                {
+                    let cancel = WlMsgWriter::new(old_src, 2); // wl_data_source.cancelled
+                    self.send_wl(cancel.finish())?;
+                }
+                if source_id == 0 {
+                    self.active_selection_source = None;
+                } else if let Some(mimes) = self.data_sources.get(&source_id) {
+                    self.active_selection_source = Some(source_id);
+                    if let Some(mime) = choose_text_mime(mimes).map(str::to_owned) {
+                        let mut pipe_fds = [-1i32; 2];
+                        let rc = unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) };
+                        if rc == 0 {
+                            let read_fd = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
+                            let write_fd = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
+                            let mut send_ev = WlMsgWriter::new(source_id, 1); // wl_data_source.send(mime, fd)
+                            send_ev.string(&mime);
+                            self.send_wl_with_fd(send_ev.finish(), write_fd.as_raw_fd())?;
+                            drop(write_fd);
+                            spawn_clipboard_pipe_reader(
+                                read_fd,
+                                Arc::clone(&self.bridge),
+                                Arc::clone(&self.host_events),
+                            );
+                        }
+                    }
+                }
+            }
+            (ObjKind::DataDevice, 2) => {
+                // release
+                self.data_devices.retain(|&id| id != obj_id);
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+            // wl_data_offer
+            (ObjKind::DataOffer, 1) => {
+                // receive(mime_type, fd)
+                let _mime = r.string()?;
+                if let Some(fd) = fds.pop_front()
+                    && let Some(text) = self.data_offers.get(&obj_id)
+                {
+                    write_bytes_to_fd_async(fd, text.as_bytes().to_vec());
+                }
+            }
+            (ObjKind::DataOffer, 2) => {
+                // destroy (server-allocated ID >= 0xFF00_0000: must NOT emit wl_display.delete_id!)
+                self.data_offers.remove(&obj_id);
+                self.data_offer_order.retain(|&id| id != obj_id);
+                self.objects.remove(&obj_id);
             }
             _ => {}
         }
@@ -3100,6 +3340,8 @@ impl WaylandClient {
                             self.send_wl(lv.finish())?;
                         }
                     }
+                    // Per Wayland spec, announce selection offer immediately before keyboard enter.
+                    self.sync_clipboard_offer_if_needed()?;
                     let s = self.next_serial();
                     for &kb in &self.keyboards.clone() {
                         let mut ent = WlMsgWriter::new(kb, 1);
@@ -3231,6 +3473,7 @@ impl WaylandClient {
                     .map(|t| t.surface_id)
                     && self.focused_kb_surface != Some(surf_id)
                 {
+                    self.sync_clipboard_offer_if_needed()?;
                     let s = self.next_serial();
                     for &kb in &self.keyboards.clone() {
                         let mut ent = WlMsgWriter::new(kb, 1);
@@ -3277,10 +3520,189 @@ impl WaylandClient {
                     }
                 }
             }
-            GuiHostMsg::HelloAck { .. } | GuiHostMsg::ClipboardUpdate { .. } => {}
+            GuiHostMsg::ClipboardUpdate { text } => {
+                if let Some(src_id) = self.active_selection_source.take() {
+                    let cancel = WlMsgWriter::new(src_id, 2); // wl_data_source.cancelled
+                    self.send_wl(cancel.finish())?;
+                }
+                let (clip_gen, _) = self.bridge.current_clipboard();
+                self.last_offered_clipboard_gen = clip_gen;
+                self.announce_clipboard_selection(&text)?;
+            }
+            GuiHostMsg::HelloAck { .. } => {}
         }
         Ok(())
     }
+}
+
+/// Choose the best UTF-8 text MIME type offered by a Wayland `wl_data_source`.
+fn choose_text_mime(mimes: &[String]) -> Option<&str> {
+    const PREFERRED: &[&str] = &[
+        "text/plain;charset=utf-8",
+        "UTF8_STRING",
+        "text/plain",
+        "STRING",
+    ];
+    for &want in PREFERRED {
+        if let Some(found) = mimes.iter().find(|m| m.eq_ignore_ascii_case(want)) {
+            return Some(found.as_str());
+        }
+    }
+    None
+}
+
+/// Write clipboard bytes to a client-supplied paste pipe without risking compositor deadlock.
+/// Small pastes (<= 64 KiB) complete inline with `O_NONBLOCK` and zero thread overhead;
+/// larger pastes continue on a short-lived bounded writer thread (`CLIPBOARD_IO_TIMEOUT`).
+fn write_bytes_to_fd_async(fd: OwnedFd, data: Vec<u8>) {
+    if data.is_empty() {
+        return;
+    }
+    unsafe {
+        let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+        if flags >= 0 {
+            let _ = libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+    let mut written = 0usize;
+    while written < data.len() {
+        let n = unsafe {
+            libc::write(
+                fd.as_raw_fd(),
+                data[written..].as_ptr().cast(),
+                data.len() - written,
+            )
+        };
+        if n > 0 {
+            written += n as usize;
+        } else if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() == ErrorKind::WouldBlock {
+                let Some(io_guard) = ClipboardIoGuard::try_acquire() else {
+                    return;
+                };
+                let _ = thread::Builder::new().name("hsl-clip-tx".into()).spawn(move || {
+                    let _guard = io_guard;
+                    let deadline = Instant::now() + CLIPBOARD_IO_TIMEOUT;
+                    let mut pos = written;
+                    while pos < data.len() {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        let mut pfd = libc::pollfd {
+                            fd: fd.as_raw_fd(),
+                            events: libc::POLLOUT,
+                            revents: 0,
+                        };
+                        let prc = unsafe { libc::poll(&mut pfd, 1, rem.as_millis().min(200) as i32) };
+                        if prc < 0 {
+                            if io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                                continue;
+                            }
+                            break;
+                        }
+                        if prc == 0 {
+                            continue;
+                        }
+                        if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                            break;
+                        }
+                        let w = unsafe {
+                            libc::write(
+                                fd.as_raw_fd(),
+                                data[pos..].as_ptr().cast(),
+                                data.len() - pos,
+                            )
+                        };
+                        if w > 0 {
+                            pos += w as usize;
+                        } else if w < 0 {
+                            let e = io::Error::last_os_error();
+                            if e.kind() == ErrorKind::Interrupted || e.kind() == ErrorKind::WouldBlock {
+                                continue;
+                            }
+                            break;
+                        } else {
+                            break;
+                        }
+                    }
+                });
+                return;
+            }
+            break;
+        } else {
+            break;
+        }
+    }
+}
+
+/// Read copied UTF-8 text from a client's `wl_data_source.send` pipe on a bounded background
+/// thread so slow or stalled clients can never block the Wayland event loop.
+fn spawn_clipboard_pipe_reader(
+    read_fd: OwnedFd,
+    bridge: Arc<SharedHostBridge>,
+    origin: Arc<ClientEventQueue>,
+) {
+    let Some(io_guard) = ClipboardIoGuard::try_acquire() else {
+        return;
+    };
+    let _ = thread::Builder::new()
+        .name("hsl-clip-rx".into())
+        .spawn(move || {
+            let _guard = io_guard;
+            unsafe {
+                let flags = libc::fcntl(read_fd.as_raw_fd(), libc::F_GETFL);
+                if flags >= 0 {
+                    let _ =
+                        libc::fcntl(read_fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
+            }
+            let deadline = Instant::now() + CLIPBOARD_IO_TIMEOUT;
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            while buf.len() < MAX_GUI_CLIPBOARD_LEN {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let mut pfd = libc::pollfd {
+                    fd: read_fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let prc = unsafe { libc::poll(&mut pfd, 1, rem.as_millis().min(200) as i32) };
+                if prc < 0 {
+                    if io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                if prc == 0 {
+                    continue;
+                }
+                let max_read = chunk.len().min(MAX_GUI_CLIPBOARD_LEN - buf.len());
+                let n = unsafe { libc::read(read_fd.as_raw_fd(), chunk.as_mut_ptr().cast(), max_read) };
+                if n > 0 {
+                    buf.extend_from_slice(&chunk[..n as usize]);
+                } else if n == 0 {
+                    break;
+                } else {
+                    let e = io::Error::last_os_error();
+                    if e.kind() == ErrorKind::Interrupted || e.kind() == ErrorKind::WouldBlock {
+                        continue;
+                    }
+                    break;
+                }
+            }
+            if !buf.is_empty() {
+                let text = String::from_utf8_lossy(&buf).into_owned();
+                bridge.set_clipboard_from_client(&origin, text);
+            }
+        });
 }
 
 /// Blit a BGRA32 surface frame onto a destination canvas at `(ox, oy)` with optional
@@ -5247,6 +5669,187 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         bridge.notify_stop();
         host_thread.join().unwrap();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_wayland_clipboard_bidirectional_and_cross_client() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "hsl-wl-clip-test-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let host_sock = tmp_dir.join("host-gui.sock");
+        let wl_sock = tmp_dir.join("wayland-0");
+
+        let host_listener = UnixListener::bind(&host_sock).unwrap();
+        let bridge =
+            WaylandBridge::start(wl_sock.clone(), GuiHostEndpoint::Unix(host_sock.clone()))
+                .expect("start WaylandBridge");
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let host_thread = thread::spawn(move || {
+            let (mut conn, _) = host_listener.accept().unwrap();
+            let _ = read_gui_guest_msg(&mut conn).unwrap();
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::HelloAck {
+                    version: GUI_PROTOCOL_VERSION,
+                    ok: true,
+                    screen_width: 1280,
+                    screen_height: 720,
+                },
+            )
+            .unwrap();
+            // 1) Host pushes initial clipboard text ("Hello from RenkuOS 🚀")
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::ClipboardUpdate {
+                    text: "Hello from RenkuOS 🚀".into(),
+                },
+            )
+            .unwrap();
+
+            // 2) Wait for guest Linux client to copy text back to host!
+            let copied = read_gui_guest_msg(&mut conn).unwrap();
+            assert_eq!(
+                copied,
+                GuiGuestMsg::ClipboardSet {
+                    text: "Copied from Linux Chrome!".into(),
+                }
+            );
+
+            // 3) Host overwrites clipboard -> must cancel guest's active wl_data_source
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::ClipboardUpdate {
+                    text: "Back from Haiku".into(),
+                },
+            )
+            .unwrap();
+
+            let _ = done_rx.recv();
+        });
+
+        let bind_data_device = |cfd: RawFd| {
+            let mut gr = WlMsgWriter::new(1, 1);
+            gr.u32(2);
+            send_with_opt_fd(cfd, &gr.finish(), None).unwrap();
+            for (g, iface, ver, id) in [
+                (GLOBAL_SEAT, "wl_seat", 5u32, 13u32),
+                (GLOBAL_DATA_DEVICE_MGR, "wl_data_device_manager", 3, 14),
+            ] {
+                let mut b = WlMsgWriter::new(2, 0);
+                b.u32(g).string(iface).u32(ver).u32(id);
+                send_with_opt_fd(cfd, &b.finish(), None).unwrap();
+            }
+            let mut gdd = WlMsgWriter::new(14, 1); // get_data_device(15, seat=13)
+            gdd.u32(15).u32(13);
+            send_with_opt_fd(cfd, &gdd.finish(), None).unwrap();
+            let mut sync = WlMsgWriter::new(1, 0);
+            sync.u32(3);
+            send_with_opt_fd(cfd, &sync.finish(), None).unwrap();
+        };
+
+        let recv_selection_offer = |cfd: RawFd| -> (u32, Vec<String>) {
+            let mut offer_id = 0u32;
+            let mut mimes = Vec::new();
+            loop {
+                let (oid, op, pl, _) = wl_recv_one(cfd);
+                if oid == 15 && op == 0 {
+                    offer_id = u32::from_le_bytes(pl[0..4].try_into().unwrap());
+                    assert!(offer_id >= WL_SERVER_ID_START);
+                } else if oid == offer_id && offer_id != 0 && op == 0 {
+                    let mut r = WlArgReader::new(&pl);
+                    mimes.push(r.string().unwrap());
+                } else if oid == 15 && op == 5 {
+                    let sel = u32::from_le_bytes(pl[0..4].try_into().unwrap());
+                    assert_eq!(sel, offer_id);
+                    return (offer_id, mimes);
+                }
+            }
+        };
+
+        let paste_from_offer = |cfd: RawFd, offer_id: u32| -> String {
+            let mut fds = [-1i32; 2];
+            assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+            let mut rfile = unsafe { fs::File::from_raw_fd(fds[0]) };
+            let wfd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+            let mut rec = WlMsgWriter::new(offer_id, 1); // wl_data_offer.receive
+            rec.string("text/plain;charset=utf-8");
+            send_with_opt_fd(cfd, &rec.finish(), Some(wfd.as_raw_fd())).unwrap();
+            drop(wfd);
+            let mut out = String::new();
+            rfile.read_to_string(&mut out).unwrap();
+            // Destroy server-allocated offer (must NOT trigger delete_id)
+            send_with_opt_fd(cfd, &WlMsgWriter::new(offer_id, 2).finish(), None).unwrap();
+            out
+        };
+
+        // Client A connects & pastes initial RenkuOS clipboard!
+        let client_a = UnixStream::connect(&wl_sock).unwrap();
+        let fd_a = client_a.as_raw_fd();
+        bind_data_device(fd_a);
+        let (offer_a, mimes_a) = recv_selection_offer(fd_a);
+        assert!(mimes_a.iter().any(|m| m == "text/plain;charset=utf-8"));
+        assert_eq!(paste_from_offer(fd_a, offer_a), "Hello from RenkuOS 🚀");
+
+        // Connect Client B before Client A copies so Client B receives cross-client selection!
+        let client_b = UnixStream::connect(&wl_sock).unwrap();
+        let fd_b = client_b.as_raw_fd();
+        bind_data_device(fd_b);
+        let (offer_b0, _) = recv_selection_offer(fd_b);
+        assert_eq!(paste_from_offer(fd_b, offer_b0), "Hello from RenkuOS 🚀");
+
+        // Client A creates wl_data_source(20), offers UTF-8 text, and calls set_selection(20, 1)
+        let mut cds = WlMsgWriter::new(14, 0);
+        cds.u32(20);
+        send_with_opt_fd(fd_a, &cds.finish(), None).unwrap();
+        let mut off = WlMsgWriter::new(20, 0);
+        off.string("text/plain;charset=utf-8");
+        send_with_opt_fd(fd_a, &off.finish(), None).unwrap();
+        let mut ss = WlMsgWriter::new(15, 1);
+        ss.u32(20).u32(1);
+        send_with_opt_fd(fd_a, &ss.finish(), None).unwrap();
+
+        // Client A receives wl_data_source#20.send("text/plain;charset=utf-8", fd)
+        loop {
+            let (oid, op, pl, recv_fds) = wl_recv_one(fd_a);
+            if oid == 20 && op == 1 {
+                let mut r = WlArgReader::new(&pl);
+                assert_eq!(r.string().unwrap(), "text/plain;charset=utf-8");
+                let mut wfile = fs::File::from(recv_fds.into_iter().next().unwrap());
+                wfile.write_all(b"Copied from Linux Chrome!").unwrap();
+                drop(wfile);
+                break;
+            }
+        }
+
+        // Client B receives Client A's copied text!
+        let (offer_b1, _) = recv_selection_offer(fd_b);
+        assert_eq!(paste_from_offer(fd_b, offer_b1), "Copied from Linux Chrome!");
+
+        // Client A must receive wl_data_source#20.cancelled AND new host selection ("Back from Haiku")!
+        let mut saw_cancelled = false;
+        let mut new_offer = 0u32;
+        loop {
+            let (oid, op, pl, _) = wl_recv_one(fd_a);
+            if oid == 20 && op == 2 {
+                saw_cancelled = true;
+            } else if oid == 15 && op == 0 {
+                new_offer = u32::from_le_bytes(pl[0..4].try_into().unwrap());
+            } else if oid == 15 && op == 5 && saw_cancelled && new_offer != 0 {
+                break;
+            }
+        }
+        assert_eq!(paste_from_offer(fd_a, new_offer), "Back from Haiku");
+
+        done_tx.send(()).unwrap();
+        drop(client_a);
+        drop(client_b);
+        host_thread.join().unwrap();
+        drop(bridge);
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

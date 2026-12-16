@@ -15,6 +15,7 @@ pub const DEFAULT_GUI_PORT: u16 = 20_000;
 pub const MAX_GUI_DIM: u32 = 8192;
 pub const MAX_GUI_STRING_LEN: usize = 4096;
 pub const MAX_GUI_KEYMAP_LEN: usize = 256 * 1024;
+pub const MAX_GUI_CLIPBOARD_LEN: usize = 1024 * 1024;
 pub const MAX_GUI_FRAME_LEN: usize = 32 * 1024 * 1024 + 64;
 
 pub const TAG_GUI_HELLO: u8 = 0x01;
@@ -361,7 +362,7 @@ pub fn encode_guest_msg(msg: &GuiGuestMsg) -> io::Result<Vec<u8>> {
         }
         GuiGuestMsg::ClipboardSet { text } => {
             out.push(TAG_GUI_CLIPBOARD_SET);
-            push_str(&mut out, text, MAX_GUI_STRING_LEN * 16)?;
+            push_str(&mut out, text, MAX_GUI_CLIPBOARD_LEN)?;
         }
         GuiGuestMsg::WindowFrameShm {
             window_id,
@@ -475,7 +476,7 @@ pub fn decode_guest_msg(payload: &[u8]) -> io::Result<GuiGuestMsg> {
             window_id: r.read_u32()?,
         },
         TAG_GUI_CLIPBOARD_SET => GuiGuestMsg::ClipboardSet {
-            text: r.read_str(MAX_GUI_STRING_LEN * 16)?,
+            text: r.read_str(MAX_GUI_CLIPBOARD_LEN)?,
         },
         TAG_GUI_WINDOW_FRAME_SHM => {
             let window_id = r.read_u32()?;
@@ -602,7 +603,7 @@ pub fn encode_host_msg(msg: &GuiHostMsg) -> io::Result<Vec<u8>> {
         }
         GuiHostMsg::ClipboardUpdate { text } => {
             out.push(TAG_GUI_CLIPBOARD_UPDATE);
-            push_str(&mut out, text, MAX_GUI_STRING_LEN * 16)?;
+            push_str(&mut out, text, MAX_GUI_CLIPBOARD_LEN)?;
         }
         GuiHostMsg::Keymap { xkb_keymap } => {
             out.push(TAG_GUI_KEYMAP);
@@ -674,7 +675,7 @@ pub fn decode_host_msg(payload: &[u8]) -> io::Result<GuiHostMsg> {
             mods_locked: r.read_u32()?,
         },
         TAG_GUI_CLIPBOARD_UPDATE => GuiHostMsg::ClipboardUpdate {
-            text: r.read_str(MAX_GUI_STRING_LEN * 16)?,
+            text: r.read_str(MAX_GUI_CLIPBOARD_LEN)?,
         },
         TAG_GUI_KEYMAP => GuiHostMsg::Keymap {
             xkb_keymap: r.read_str(MAX_GUI_KEYMAP_LEN)?,

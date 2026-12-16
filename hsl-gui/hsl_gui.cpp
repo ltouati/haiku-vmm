@@ -495,6 +495,9 @@ public:
 
     ~HslGuiApp() override {
         gAppInstance.store(nullptr);
+        if (be_clipboard != nullptr) {
+            be_clipboard->StopWatching(BMessenger(this));
+        }
         StopServer();
         DetachShmArea();
     }
@@ -507,6 +510,10 @@ public:
             screen_h_ = static_cast<uint32_t>(std::max(480.0f, f.Height() + 1.0f));
         }
 
+        if (be_clipboard != nullptr) {
+            be_clipboard->StartWatching(BMessenger(this));
+        }
+
         if (!BindListener()) {
             std::fprintf(stderr, "hsl-gui: failed to bind listener\n");
             PostMessage(B_QUIT_REQUESTED);
@@ -516,6 +523,9 @@ public:
     }
 
     bool QuitRequested() override {
+        if (be_clipboard != nullptr) {
+            be_clipboard->StopWatching(BMessenger(this));
+        }
         StopServer();
         DestroyAllWindows();
         return true;
@@ -606,16 +616,34 @@ public:
                 return;
             }
             case kMsgClipboardSet: {
-                const char* text = msg->GetString("text", "");
+                const void* raw = nullptr;
+                ssize_t raw_len = 0;
+                std::string text;
+                if (msg->FindData("text", B_RAW_TYPE, &raw, &raw_len) == B_OK
+                    && raw != nullptr && raw_len >= 0
+                    && static_cast<size_t>(raw_len) <= kMaxGuiClipboardLen) {
+                    text.assign(static_cast<const char*>(raw), static_cast<size_t>(raw_len));
+                } else {
+                    const char* s = msg->GetString("text", "");
+                    text.assign(s);
+                }
+                {
+                    std::lock_guard<std::mutex> lock(clipboard_mu_);
+                    last_clipboard_ = text;
+                }
                 if (be_clipboard != nullptr && be_clipboard->Lock()) {
                     be_clipboard->Clear();
                     BMessage* clip = be_clipboard->Data();
                     if (clip != nullptr) {
-                        clip->AddData("text/plain", B_MIME_TYPE, text, std::strlen(text));
+                        clip->AddData("text/plain", B_MIME_TYPE, text.data(), text.size());
                         be_clipboard->Commit();
                     }
                     be_clipboard->Unlock();
                 }
+                return;
+            }
+            case B_CLIPBOARD_CHANGED: {
+                SyncHostClipboard(false);
                 return;
             }
             case B_KEY_MAP_LOADED:
@@ -730,6 +758,7 @@ private:
         }
         sender_->SetFd(fd);
         SyncHostKeymap(true);
+        SyncHostClipboard(true);
         size_t attached_shm = TryAttachShmArea();
         HostMsg cap;
         cap.tag = kTagFrameAck;
@@ -800,7 +829,7 @@ private:
                 }
                 case kTagClipboardSet: {
                     BMessage m(kMsgClipboardSet);
-                    m.AddString("text", msg.title.c_str());
+                    m.AddData("text", B_RAW_TYPE, msg.title.data(), msg.title.size());
                     self.SendMessage(&m);
                     break;
                 }
@@ -886,6 +915,37 @@ private:
         DetachShmAreaLocked();
     }
 
+    void SyncHostClipboard(bool force) {
+        if (be_clipboard == nullptr) return;
+        std::string text;
+        bool has_text = false;
+        if (be_clipboard->Lock()) {
+            BMessage* clip = be_clipboard->Data();
+            const void* raw = nullptr;
+            ssize_t raw_len = 0;
+            if (clip != nullptr
+                && clip->FindData("text/plain", B_MIME_TYPE, &raw, &raw_len) == B_OK
+                && raw != nullptr && raw_len >= 0) {
+                size_t len = static_cast<size_t>(raw_len);
+                if (len <= kMaxGuiClipboardLen) {
+                    text.assign(static_cast<const char*>(raw), len);
+                    has_text = true;
+                }
+            }
+            be_clipboard->Unlock();
+        }
+        if (!has_text) return;
+        {
+            std::lock_guard<std::mutex> lock(clipboard_mu_);
+            if (!force && text == last_clipboard_) return;
+            last_clipboard_ = text;
+        }
+        HostMsg cm;
+        cm.tag = kTagClipboardUpdate;
+        cm.text = std::move(text);
+        sender_->Send(cm);
+    }
+
     void SyncHostKeymap(bool force) {
         std::string xkb = BuildCurrentHaikuXkbKeymap();
         if (xkb.empty() || xkb.size() > kMaxGuiKeymapLen) return;
@@ -916,6 +976,8 @@ private:
     std::unordered_map<uint32_t, HslGuestWindow*> windows_;
     std::mutex keymap_mu_;
     std::string last_keymap_;
+    std::mutex clipboard_mu_;
+    std::string last_clipboard_;
 };
 
 }  // namespace
