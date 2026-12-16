@@ -1,0 +1,9 @@
+[package]
+name = "vmm-bench"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Self-contained static stress & performance benchmark suite for RenkuOS VMM (CPU, IO, Disk, FS, Net, Vsock)"
+
+[dependencies]
+libc = "1.0.0-alpha.1"

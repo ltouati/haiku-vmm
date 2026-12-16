@@ -605,6 +605,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "hsl-gui"
+version = "0.1.0"
+dependencies = [
+ "hsl-proto",
+ "libc 0.2.182",
+]
+
+[[package]]
 name = "hsl-proto"
 version = "0.1.0"
 
@@ -1332,6 +1340,13 @@ dependencies = [
  "vm-memory",
  "vm-superio",
  "zerocopy 0.7.35",
+]
+
+[[package]]
+name = "vmm-bench"
+version = "0.1.0"
+dependencies = [
+ "libc 1.0.0-alpha.3",
 ]
 
 [[package]]

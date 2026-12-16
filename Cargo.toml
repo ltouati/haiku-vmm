@@ -3,6 +3,7 @@ members = [
     "qcow2",
     "vmm",
     "vmm-cli",
+    "vmm-bench",
     "linux-loader",
     "hsl-proto",
     "hsl-agent",
