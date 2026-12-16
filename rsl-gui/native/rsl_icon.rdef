@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 resource(1, "BEOS:APP_SIG") #'MIMS' "application/x-vnd.RSL-GuiBridge";
 
-resource app_flags B_SINGLE_LAUNCH;
+resource app_flags B_SINGLE_LAUNCH | B_BACKGROUND_APP;
 
 resource app_version {
 	major  = 0,
