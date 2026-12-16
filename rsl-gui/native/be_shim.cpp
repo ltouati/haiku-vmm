@@ -1508,6 +1508,18 @@ public:
         if (erased) SyncDeskbarTaskbar();
     }
 
+    void NoteWindowFocused(uint32_t wid) {
+        bool changed = false;
+        {
+            std::lock_guard<std::mutex> lock(win_mu_);
+            if (windows_.find(wid) != windows_.end() && focused_wid_ != wid) {
+                focused_wid_ = wid;
+                changed = true;
+            }
+        }
+        if (changed) SyncDeskbarTaskbar();
+    }
+
     void SetWindowTitle(uint32_t wid, const char* title) {
         const char* safe_title = (title != nullptr && title[0] != '\0') ? title : "Linux App";
         BMessenger msgr;
@@ -1632,18 +1644,6 @@ private:
         if (label.empty()) return "Linux Apps";
         if (label.size() > 48) label.resize(48);
         return label;
-    }
-
-    void NoteWindowFocused(uint32_t wid) {
-        bool changed = false;
-        {
-            std::lock_guard<std::mutex> lock(win_mu_);
-            if (windows_.find(wid) != windows_.end() && focused_wid_ != wid) {
-                focused_wid_ = wid;
-                changed = true;
-            }
-        }
-        if (changed) SyncDeskbarTaskbar();
     }
 
     void SyncDeskbarTaskbar() {
