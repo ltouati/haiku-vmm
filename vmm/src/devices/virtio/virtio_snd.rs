@@ -7,7 +7,7 @@
 //! PCM chunks) straight to RenkuOS's `BSoundPlayer`.
 
 use std::borrow::{Borrow, BorrowMut};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -51,6 +51,7 @@ const VIRTIO_SND_S_NOT_SUPP: u32 = 0x8002;
 
 // Dataflow direction & PCM format/rate/chmap constants
 const VIRTIO_SND_D_OUTPUT: u8 = 0;
+const VIRTIO_SND_D_INPUT: u8 = 1;
 const VIRTIO_SND_PCM_FMT_S16: u8 = 5;
 
 const VIRTIO_SND_PCM_RATE_8000: u8 = 1;
@@ -85,6 +86,7 @@ const SINK_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 const RELEASE_WAIT_CAP: Duration = Duration::from_millis(250);
 
 type SinkFactory = Arc<dyn Fn() -> std::io::Result<Box<dyn Write + Send>> + Send + Sync>;
+type SourceFactory = Arc<dyn Fn() -> std::io::Result<Box<dyn Read + Send>> + Send + Sync>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StreamPhase {
@@ -121,6 +123,15 @@ struct PendingTx {
     pcm: Vec<u8>,
 }
 
+struct PendingRx {
+    head_index: u16,
+    pcm_descs: Vec<(GuestAddress, u32)>,
+    status_addr: Option<GuestAddress>,
+    status_len: u32,
+    valid_stream: bool,
+    pcm_bytes: usize,
+}
+
 struct SharedState<B: HypervisorBackend> {
     config: VirtioConfig<Queue>,
     pic: Option<Arc<Mutex<Pic<B>>>>,
@@ -131,20 +142,29 @@ struct SharedState<B: HypervisorBackend> {
     guest_mem: Option<GuestMemoryMmap>,
     phase: StreamPhase,
     params: StreamParams,
-    /// True while the worker thread owns a popped TX descriptor not yet returned to `used`.
+    /// True while the TX worker thread owns a popped TX descriptor not yet returned to `used`.
     tx_in_flight: bool,
     /// Set by `RELEASE`/`STOP`/reset so the worker flushes and closes the host audio socket.
     flush_sink: bool,
     /// Incremented on every `START`/`SET_PARAMS` so the worker resets pacing deadline & header.
     stream_epoch: u64,
+    // Stream 1: Capture (VIRTIO_SND_D_INPUT / SND_RX_Q)
+    rx_phase: StreamPhase,
+    rx_params: StreamParams,
+    rx_in_flight: bool,
+    rx_flush: bool,
+    rx_epoch: u64,
 }
 
 pub struct VirtioSndDevice<B: HypervisorBackend + 'static> {
     state: Arc<Mutex<SharedState<B>>>,
     cvar: Arc<Condvar>,
+    rx_cvar: Arc<Condvar>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+    rx_worker: Option<JoinHandle<()>>,
     sink_factory: SinkFactory,
+    source_factory: SourceFactory,
 }
 
 fn rate_enum_to_hz(rate: u8) -> Option<u32> {
@@ -182,21 +202,21 @@ fn write_audio_chunk(w: &mut dyn Write, pcm: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-fn encode_pcm_info() -> [u8; PCM_INFO_SIZE] {
+fn encode_pcm_info(direction: u8) -> [u8; PCM_INFO_SIZE] {
     let mut buf = [0u8; PCM_INFO_SIZE];
     // hda_fn_nid (0..4) = 0, features (4..8) = 0
     buf[8..16].copy_from_slice(&(1u64 << VIRTIO_SND_PCM_FMT_S16).to_le_bytes());
     buf[16..24].copy_from_slice(&SUPPORTED_RATES_MASK.to_le_bytes());
-    buf[24] = VIRTIO_SND_D_OUTPUT;
+    buf[24] = direction;
     buf[25] = 1; // channels_min
     buf[26] = 2; // channels_max
     buf
 }
 
-fn encode_chmap_info() -> [u8; CHMAP_INFO_SIZE] {
+fn encode_chmap_info(direction: u8) -> [u8; CHMAP_INFO_SIZE] {
     let mut buf = [0u8; CHMAP_INFO_SIZE];
     // hda_fn_nid (0..4) = 0
-    buf[4] = VIRTIO_SND_D_OUTPUT;
+    buf[4] = direction;
     buf[5] = 2;
     buf[6] = VIRTIO_SND_CHMAP_FL;
     buf[7] = VIRTIO_SND_CHMAP_FR;
@@ -314,6 +334,56 @@ fn pop_next_tx<B: HypervisorBackend>(
     })
 }
 
+fn pop_next_rx<B: HypervisorBackend>(
+    state: &mut SharedState<B>,
+    mem: &GuestMemoryMmap,
+) -> Option<PendingRx> {
+    let q = state.config.queues.get_mut(SND_RX_Q)?;
+    let mut chain = q.pop_descriptor_chain(mem)?;
+    let head_index = chain.head_index();
+    let (raw, mut writable, truncated) = read_chain_readable(&mut chain, mem, 16);
+    let valid_stream = !truncated
+        && raw.len() >= 4
+        && u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) == 1;
+    let (status_addr, status_len) = writable
+        .pop()
+        .map_or((None, 0), |(addr, len)| (Some(addr), len));
+    let pcm_bytes: usize = writable
+        .iter()
+        .map(|&(_, len)| len as usize)
+        .sum::<usize>()
+        .min(MAX_TX_PAYLOAD_BYTES);
+    Some(PendingRx {
+        head_index,
+        pcm_descs: writable,
+        status_addr,
+        status_len,
+        valid_stream,
+        pcm_bytes,
+    })
+}
+
+fn complete_rx_desc<B: HypervisorBackend>(
+    state: &mut SharedState<B>,
+    mem: &GuestMemoryMmap,
+    rx: &PendingRx,
+    pcm: &[u8],
+    status: u32,
+) {
+    let mut written = write_to_writable_descs(mem, &rx.pcm_descs, pcm);
+    let mut st = [0u8; 8];
+    st[0..4].copy_from_slice(&status.to_le_bytes());
+    if let Some(addr) = rx.status_addr {
+        let n = (rx.status_len as usize).min(st.len());
+        if n > 0 && mem.write_slice(&st[..n], addr).is_ok() {
+            written = written.saturating_add(n as u32);
+        }
+    }
+    if let Some(q) = state.config.queues.get_mut(SND_RX_Q) {
+        let _ = q.add_used(mem, rx.head_index, written);
+    }
+}
+
 fn signal_queue<B: HypervisorBackend>(
     state: &mut SharedState<B>,
     mem: &GuestMemoryMmap,
@@ -346,17 +416,30 @@ fn signal_queue<B: HypervisorBackend>(
 }
 
 impl<B: HypervisorBackend + 'static> VirtioSndDevice<B> {
-    /// Create a VirtIO Sound device that streams PCM to the RenkuOS `rsl-gui` audio Unix socket.
+    /// Create a VirtIO Sound device that streams playback PCM to `audio_socket` and
+    /// captures optional microphone PCM from `<audio_socket>.in`.
     pub fn new(audio_socket: PathBuf) -> anyhow::Result<Self> {
+        let tx_sock = audio_socket.clone();
         let factory: SinkFactory = Arc::new(move || {
-            let stream = UnixStream::connect(&audio_socket)?;
+            let stream = UnixStream::connect(&tx_sock)?;
             let _ = stream.set_write_timeout(Some(SINK_WRITE_TIMEOUT));
             Ok(Box::new(stream) as Box<dyn Write + Send>)
         });
-        Self::with_sink_factory(factory)
+        let mut rx_os = audio_socket.into_os_string();
+        rx_os.push(".in");
+        let rx_sock = PathBuf::from(rx_os);
+        let source_factory: SourceFactory = Arc::new(move || {
+            let stream = UnixStream::connect(&rx_sock)?;
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+            Ok(Box::new(stream) as Box<dyn Read + Send>)
+        });
+        Self::with_factories(factory, source_factory)
     }
 
-    fn with_sink_factory(sink_factory: SinkFactory) -> anyhow::Result<Self> {
+    fn with_factories(
+        sink_factory: SinkFactory,
+        source_factory: SourceFactory,
+    ) -> anyhow::Result<Self> {
         let queues = vec![
             Queue::new(SND_QUEUE_SIZE)
                 .map_err(|e| anyhow::anyhow!("Failed to create snd controlq: {e:?}"))?,
@@ -373,8 +456,8 @@ impl<B: HypervisorBackend + 'static> VirtioSndDevice<B> {
         // struct virtio_snd_config { __le32 jacks; __le32 streams; __le32 chmaps; }
         let mut config_space = vec![0u8; 12];
         config_space[0..4].copy_from_slice(&0u32.to_le_bytes()); // jacks = 0
-        config_space[4..8].copy_from_slice(&1u32.to_le_bytes()); // streams = 1 (playback)
-        config_space[8..12].copy_from_slice(&1u32.to_le_bytes()); // chmaps = 1
+        config_space[4..8].copy_from_slice(&2u32.to_le_bytes()); // streams = 2 (0=playback, 1=capture)
+        config_space[8..12].copy_from_slice(&2u32.to_le_bytes()); // chmaps = 2
 
         let state = SharedState {
             config: VirtioConfig::new(device_features, queues, config_space),
@@ -389,14 +472,22 @@ impl<B: HypervisorBackend + 'static> VirtioSndDevice<B> {
             tx_in_flight: false,
             flush_sink: false,
             stream_epoch: 0,
+            rx_phase: StreamPhase::Idle,
+            rx_params: StreamParams::default(),
+            rx_in_flight: false,
+            rx_flush: false,
+            rx_epoch: 0,
         };
 
         Ok(Self {
             state: Arc::new(Mutex::new(state)),
             cvar: Arc::new(Condvar::new()),
+            rx_cvar: Arc::new(Condvar::new()),
             stop: Arc::new(AtomicBool::new(false)),
             worker: None,
+            rx_worker: None,
             sink_factory,
+            source_factory,
         })
     }
 
@@ -420,19 +511,31 @@ impl<B: HypervisorBackend + 'static> VirtioSndDevice<B> {
     }
 
     fn ensure_worker_started(&mut self) {
-        if self.worker.is_some() {
-            return;
+        if self.worker.is_none() {
+            self.stop.store(false, Ordering::Release);
+            let state = Arc::clone(&self.state);
+            let cvar = Arc::clone(&self.cvar);
+            let stop = Arc::clone(&self.stop);
+            let factory = Arc::clone(&self.sink_factory);
+            if let Ok(handle) = thread::Builder::new()
+                .name("vmm-virtio-snd".into())
+                .spawn(move || Self::tx_worker_loop(state, cvar, stop, factory))
+            {
+                self.worker = Some(handle);
+            }
         }
-        self.stop.store(false, Ordering::Release);
-        let state = Arc::clone(&self.state);
-        let cvar = Arc::clone(&self.cvar);
-        let stop = Arc::clone(&self.stop);
-        let factory = Arc::clone(&self.sink_factory);
-        if let Ok(handle) = thread::Builder::new()
-            .name("vmm-virtio-snd".into())
-            .spawn(move || Self::tx_worker_loop(state, cvar, stop, factory))
-        {
-            self.worker = Some(handle);
+        if self.rx_worker.is_none() {
+            self.stop.store(false, Ordering::Release);
+            let state = Arc::clone(&self.state);
+            let rx_cvar = Arc::clone(&self.rx_cvar);
+            let stop = Arc::clone(&self.stop);
+            let source_factory = Arc::clone(&self.source_factory);
+            if let Ok(handle) = thread::Builder::new()
+                .name("vmm-virtio-snd-rx".into())
+                .spawn(move || Self::rx_worker_loop(state, rx_cvar, stop, source_factory))
+            {
+                self.rx_worker = Some(handle);
+            }
         }
     }
 
@@ -441,10 +544,129 @@ impl<B: HypervisorBackend + 'static> VirtioSndDevice<B> {
         if let Ok(mut guard) = self.state.lock() {
             guard.phase = StreamPhase::Idle;
             guard.flush_sink = true;
+            guard.rx_phase = StreamPhase::Idle;
+            guard.rx_flush = true;
             self.cvar.notify_all();
+            self.rx_cvar.notify_all();
         }
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
+        }
+        if let Some(handle) = self.rx_worker.take() {
+            let _ = handle.join();
+        }
+    }
+
+    fn rx_worker_loop(
+        state: Arc<Mutex<SharedState<B>>>,
+        rx_cvar: Arc<Condvar>,
+        stop: Arc<AtomicBool>,
+        source_factory: SourceFactory,
+    ) {
+        let mut source: Option<Box<dyn Read + Send>> = None;
+        let mut last_connect_fail: Option<Instant> = None;
+        let mut active_epoch: u64 = 0;
+        let mut next_deadline: Option<Instant> = None;
+
+        while !stop.load(Ordering::Acquire) {
+            let (rx, mem, params, epoch) = {
+                let mut guard = match state.lock() {
+                    Ok(g) => g,
+                    Err(_) => break,
+                };
+                loop {
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if guard.rx_flush {
+                        guard.rx_flush = false;
+                        next_deadline = None;
+                        source = None;
+                    }
+                    if guard.rx_phase == StreamPhase::Running
+                        && let Some(mem) = guard.guest_mem.clone()
+                        && let Some(rx) = pop_next_rx(&mut guard, &mem)
+                    {
+                        guard.rx_in_flight = true;
+                        break (rx, mem, guard.rx_params, guard.rx_epoch);
+                    }
+                    guard = match rx_cvar.wait(guard) {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
+                }
+            };
+
+            if epoch != active_epoch {
+                source = None;
+                next_deadline = None;
+                active_epoch = epoch;
+            }
+
+            let mut pcm = vec![0u8; rx.pcm_bytes];
+            let status = if rx.valid_stream {
+                if !pcm.is_empty() {
+                    if source.is_none()
+                        && last_connect_fail
+                            .is_none_or(|t| t.elapsed() >= CONNECT_RETRY_BACKOFF)
+                    {
+                        match source_factory() {
+                            Ok(s) => {
+                                source = Some(s);
+                                last_connect_fail = None;
+                            }
+                            Err(_) => {
+                                last_connect_fail = Some(Instant::now());
+                            }
+                        }
+                    }
+
+                    let mut filled = 0usize;
+                    if let Some(ref mut src) = source {
+                        match src.read(&mut pcm) {
+                            Ok(0) => {
+                                source = None;
+                            }
+                            Ok(n) => filled = n,
+                            Err(e)
+                                if e.kind() == std::io::ErrorKind::WouldBlock
+                                    || e.kind() == std::io::ErrorKind::TimedOut => {}
+                            Err(_) => {
+                                source = None;
+                            }
+                        }
+                    }
+
+                    if filled < pcm.len() {
+                        let bps =
+                            u64::from(params.sample_rate) * u64::from(params.channels.max(1)) * 2;
+                        let rem_bytes = (pcm.len() - filled) as u64;
+                        if let Some(nanos) =
+                            rem_bytes.saturating_mul(1_000_000_000).checked_div(bps)
+                        {
+                            let dur = Duration::from_nanos(nanos);
+                            let now = Instant::now();
+                            let target = next_deadline.map_or(now + dur, |d| d + dur);
+                            if target > now {
+                                thread::sleep((target - now).min(Duration::from_millis(50)));
+                            }
+                            next_deadline = Some(target);
+                        }
+                    }
+                }
+                VIRTIO_SND_S_OK
+            } else {
+                VIRTIO_SND_S_BAD_MSG
+            };
+
+            let mut guard = match state.lock() {
+                Ok(g) => g,
+                Err(_) => break,
+            };
+            complete_rx_desc(&mut guard, &mem, &rx, &pcm, status);
+            guard.rx_in_flight = false;
+            signal_queue(&mut guard, &mem, SND_RX_Q);
+            rx_cvar.notify_all();
         }
     }
 
@@ -679,15 +901,25 @@ impl<B: HypervisorBackend + 'static> VirtioSndDevice<B> {
                     let start_id = u32::from_le_bytes([req[4], req[5], req[6], req[7]]);
                     let count = u32::from_le_bytes([req[8], req[9], req[10], req[11]]);
                     let size = u32::from_le_bytes([req[12], req[13], req[14], req[15]]) as usize;
-                    if start_id == 0
-                        && count == 1
+                    if count > 0
+                        && start_id.saturating_add(count) <= 2
                         && (PCM_INFO_SIZE..=MAX_SND_INFO_RESP_SIZE).contains(&size)
-                        && let Some(total) = size.checked_add(4)
+                        && let Some(payload_bytes) = size.checked_mul(count as usize)
+                        && payload_bytes <= MAX_SND_INFO_RESP_SIZE
+                        && let Some(total) = payload_bytes.checked_add(4)
                     {
                         let mut out = Vec::with_capacity(total);
                         out.extend_from_slice(&VIRTIO_SND_S_OK.to_le_bytes());
-                        out.extend_from_slice(&encode_pcm_info());
-                        out.resize(total, 0);
+                        for sid in start_id..(start_id + count) {
+                            let dir = if sid == 0 {
+                                VIRTIO_SND_D_OUTPUT
+                            } else {
+                                VIRTIO_SND_D_INPUT
+                            };
+                            let base = out.len();
+                            out.extend_from_slice(&encode_pcm_info(dir));
+                            out.resize(base + size, 0);
+                        }
                         out
                     } else {
                         VIRTIO_SND_S_BAD_MSG.to_le_bytes().to_vec()
@@ -701,15 +933,25 @@ impl<B: HypervisorBackend + 'static> VirtioSndDevice<B> {
                     let start_id = u32::from_le_bytes([req[4], req[5], req[6], req[7]]);
                     let count = u32::from_le_bytes([req[8], req[9], req[10], req[11]]);
                     let size = u32::from_le_bytes([req[12], req[13], req[14], req[15]]) as usize;
-                    if start_id == 0
-                        && count == 1
+                    if count > 0
+                        && start_id.saturating_add(count) <= 2
                         && (CHMAP_INFO_SIZE..=MAX_SND_INFO_RESP_SIZE).contains(&size)
-                        && let Some(total) = size.checked_add(4)
+                        && let Some(payload_bytes) = size.checked_mul(count as usize)
+                        && payload_bytes <= MAX_SND_INFO_RESP_SIZE
+                        && let Some(total) = payload_bytes.checked_add(4)
                     {
                         let mut out = Vec::with_capacity(total);
                         out.extend_from_slice(&VIRTIO_SND_S_OK.to_le_bytes());
-                        out.extend_from_slice(&encode_chmap_info());
-                        out.resize(total, 0);
+                        for sid in start_id..(start_id + count) {
+                            let dir = if sid == 0 {
+                                VIRTIO_SND_D_OUTPUT
+                            } else {
+                                VIRTIO_SND_D_INPUT
+                            };
+                            let base = out.len();
+                            out.extend_from_slice(&encode_chmap_info(dir));
+                            out.resize(base + size, 0);
+                        }
                         out
                     } else {
                         VIRTIO_SND_S_BAD_MSG.to_le_bytes().to_vec()
@@ -717,9 +959,6 @@ impl<B: HypervisorBackend + 'static> VirtioSndDevice<B> {
                 }
             }
             VIRTIO_SND_R_PCM_SET_PARAMS => {
-                // struct virtio_snd_pcm_set_params (24 bytes):
-                // [0..4] code, [4..8] stream_id, [8..12] buffer_bytes, [12..16] period_bytes,
-                // [16..20] features, [20] channels, [21] format, [22] rate, [23] padding
                 if req.len() < 24 {
                     VIRTIO_SND_S_BAD_MSG.to_le_bytes().to_vec()
                 } else {
@@ -731,7 +970,7 @@ impl<B: HypervisorBackend + 'static> VirtioSndDevice<B> {
                     let rate = req[22];
 
                     if let Some(hz) = rate_enum_to_hz(rate) {
-                        if stream_id != 0
+                        if stream_id > 1
                             || format != VIRTIO_SND_PCM_FMT_S16
                             || !(1..=2).contains(&channels)
                             || period_bytes == 0
@@ -739,13 +978,19 @@ impl<B: HypervisorBackend + 'static> VirtioSndDevice<B> {
                         {
                             VIRTIO_SND_S_BAD_MSG.to_le_bytes().to_vec()
                         } else {
-                            guard.params = StreamParams {
+                            let params = StreamParams {
                                 sample_rate: hz,
                                 channels: u16::from(channels),
                                 period_bytes,
                                 buffer_bytes,
                             };
-                            guard.stream_epoch = guard.stream_epoch.wrapping_add(1);
+                            if stream_id == 0 {
+                                guard.params = params;
+                                guard.stream_epoch = guard.stream_epoch.wrapping_add(1);
+                            } else {
+                                guard.rx_params = params;
+                                guard.rx_epoch = guard.rx_epoch.wrapping_add(1);
+                            }
                             VIRTIO_SND_S_OK.to_le_bytes().to_vec()
                         }
                     } else {
@@ -754,82 +999,150 @@ impl<B: HypervisorBackend + 'static> VirtioSndDevice<B> {
                 }
             }
             VIRTIO_SND_R_PCM_PREPARE => {
-                if req.len() < 8 || u32::from_le_bytes([req[4], req[5], req[6], req[7]]) != 0 {
+                if req.len() < 8 {
                     VIRTIO_SND_S_BAD_MSG.to_le_bytes().to_vec()
                 } else {
-                    guard.phase = StreamPhase::Prepared;
-                    VIRTIO_SND_S_OK.to_le_bytes().to_vec()
+                    match u32::from_le_bytes([req[4], req[5], req[6], req[7]]) {
+                        0 => {
+                            guard.phase = StreamPhase::Prepared;
+                            VIRTIO_SND_S_OK.to_le_bytes().to_vec()
+                        }
+                        1 => {
+                            guard.rx_phase = StreamPhase::Prepared;
+                            VIRTIO_SND_S_OK.to_le_bytes().to_vec()
+                        }
+                        _ => VIRTIO_SND_S_BAD_MSG.to_le_bytes().to_vec(),
+                    }
                 }
             }
             VIRTIO_SND_R_PCM_START => {
-                if req.len() < 8 || u32::from_le_bytes([req[4], req[5], req[6], req[7]]) != 0 {
+                if req.len() < 8 {
                     VIRTIO_SND_S_BAD_MSG.to_le_bytes().to_vec()
                 } else {
-                    guard.phase = StreamPhase::Running;
-                    guard.flush_sink = false;
-                    self.cvar.notify_all();
-                    VIRTIO_SND_S_OK.to_le_bytes().to_vec()
+                    match u32::from_le_bytes([req[4], req[5], req[6], req[7]]) {
+                        0 => {
+                            guard.phase = StreamPhase::Running;
+                            guard.flush_sink = false;
+                            self.cvar.notify_all();
+                            VIRTIO_SND_S_OK.to_le_bytes().to_vec()
+                        }
+                        1 => {
+                            guard.rx_phase = StreamPhase::Running;
+                            guard.rx_flush = false;
+                            self.rx_cvar.notify_all();
+                            VIRTIO_SND_S_OK.to_le_bytes().to_vec()
+                        }
+                        _ => VIRTIO_SND_S_BAD_MSG.to_le_bytes().to_vec(),
+                    }
                 }
             }
             VIRTIO_SND_R_PCM_STOP => {
-                if req.len() < 8 || u32::from_le_bytes([req[4], req[5], req[6], req[7]]) != 0 {
+                if req.len() < 8 {
                     VIRTIO_SND_S_BAD_MSG.to_le_bytes().to_vec()
                 } else {
-                    guard.phase = StreamPhase::Stopped;
-                    guard.flush_sink = true;
-                    self.cvar.notify_all();
-                    VIRTIO_SND_S_OK.to_le_bytes().to_vec()
+                    match u32::from_le_bytes([req[4], req[5], req[6], req[7]]) {
+                        0 => {
+                            guard.phase = StreamPhase::Stopped;
+                            guard.flush_sink = true;
+                            self.cvar.notify_all();
+                            VIRTIO_SND_S_OK.to_le_bytes().to_vec()
+                        }
+                        1 => {
+                            guard.rx_phase = StreamPhase::Stopped;
+                            guard.rx_flush = true;
+                            self.rx_cvar.notify_all();
+                            VIRTIO_SND_S_OK.to_le_bytes().to_vec()
+                        }
+                        _ => VIRTIO_SND_S_BAD_MSG.to_le_bytes().to_vec(),
+                    }
                 }
             }
             VIRTIO_SND_R_PCM_RELEASE => {
-                if req.len() < 8 || u32::from_le_bytes([req[4], req[5], req[6], req[7]]) != 0 {
+                if req.len() < 8 {
                     VIRTIO_SND_S_BAD_MSG.to_le_bytes().to_vec()
                 } else {
-                    // Per VirtIO 1.2 §5.14.6.6.4: MUST complete all pending TX I/O messages
-                    // before completing RELEASE so Linux `virtsnd_pcm_sync_stop` returns cleanly.
-                    guard.phase = StreamPhase::Idle;
-                    guard.flush_sink = true;
-                    self.cvar.notify_all();
+                    match u32::from_le_bytes([req[4], req[5], req[6], req[7]]) {
+                        0 => {
+                            guard.phase = StreamPhase::Idle;
+                            guard.flush_sink = true;
+                            self.cvar.notify_all();
 
-                    // Wait for any single in-flight TX descriptor owned by the worker to finish.
-                    let deadline = Instant::now() + RELEASE_WAIT_CAP;
-                    while guard.tx_in_flight {
-                        let rem = deadline.saturating_duration_since(Instant::now());
-                        if rem.is_zero() {
-                            break;
+                            let deadline = Instant::now() + RELEASE_WAIT_CAP;
+                            while guard.tx_in_flight {
+                                let rem = deadline.saturating_duration_since(Instant::now());
+                                if rem.is_zero() {
+                                    break;
+                                }
+                                guard = match self.cvar.wait_timeout(guard, rem) {
+                                    Ok((g, _)) => g,
+                                    Err(e) => e.into_inner().0,
+                                };
+                            }
+
+                            let mut drained = false;
+                            let tx_budget = guard
+                                .config
+                                .queues
+                                .get(SND_TX_Q)
+                                .map(|q| usize::from(q.size()).max(1))
+                                .unwrap_or(0);
+                            for _ in 0..tx_budget {
+                                let Some(tx) = pop_next_tx(&mut guard, mem) else {
+                                    break;
+                                };
+                                complete_tx_desc(
+                                    &mut guard,
+                                    mem,
+                                    tx.head_index,
+                                    tx.status_addr,
+                                    tx.status_len,
+                                    VIRTIO_SND_S_OK,
+                                );
+                                drained = true;
+                            }
+                            if drained {
+                                signal_queue(&mut guard, mem, SND_TX_Q);
+                            }
+                            VIRTIO_SND_S_OK.to_le_bytes().to_vec()
                         }
-                        guard = match self.cvar.wait_timeout(guard, rem) {
-                            Ok((g, _)) => g,
-                            Err(e) => e.into_inner().0,
-                        };
-                    }
+                        1 => {
+                            guard.rx_phase = StreamPhase::Idle;
+                            guard.rx_flush = true;
+                            self.rx_cvar.notify_all();
 
-                    // Drain all still-queued TX descriptors synchronously.
-                    let mut drained = false;
-                    let tx_budget = guard
-                        .config
-                        .queues
-                        .get(SND_TX_Q)
-                        .map(|q| usize::from(q.size()).max(1))
-                        .unwrap_or(0);
-                    for _ in 0..tx_budget {
-                        let Some(tx) = pop_next_tx(&mut guard, mem) else {
-                            break;
-                        };
-                        complete_tx_desc(
-                            &mut guard,
-                            mem,
-                            tx.head_index,
-                            tx.status_addr,
-                            tx.status_len,
-                            VIRTIO_SND_S_OK,
-                        );
-                        drained = true;
+                            let deadline = Instant::now() + RELEASE_WAIT_CAP;
+                            while guard.rx_in_flight {
+                                let rem = deadline.saturating_duration_since(Instant::now());
+                                if rem.is_zero() {
+                                    break;
+                                }
+                                guard = match self.rx_cvar.wait_timeout(guard, rem) {
+                                    Ok((g, _)) => g,
+                                    Err(e) => e.into_inner().0,
+                                };
+                            }
+
+                            let mut drained = false;
+                            let rx_budget = guard
+                                .config
+                                .queues
+                                .get(SND_RX_Q)
+                                .map(|q| usize::from(q.size()).max(1))
+                                .unwrap_or(0);
+                            for _ in 0..rx_budget {
+                                let Some(rx) = pop_next_rx(&mut guard, mem) else {
+                                    break;
+                                };
+                                complete_rx_desc(&mut guard, mem, &rx, &[], VIRTIO_SND_S_OK);
+                                drained = true;
+                            }
+                            if drained {
+                                signal_queue(&mut guard, mem, SND_RX_Q);
+                            }
+                            VIRTIO_SND_S_OK.to_le_bytes().to_vec()
+                        }
+                        _ => VIRTIO_SND_S_BAD_MSG.to_le_bytes().to_vec(),
                     }
-                    if drained {
-                        signal_queue(&mut guard, mem, SND_TX_Q);
-                    }
-                    VIRTIO_SND_S_OK.to_le_bytes().to_vec()
                 }
             }
             _ => VIRTIO_SND_S_NOT_SUPP.to_le_bytes().to_vec(),
@@ -896,7 +1209,11 @@ impl<B: HypervisorBackend + 'static> VirtioMmioDevice for VirtioSndDevice<B> {
                 self.ensure_worker_started();
                 self.cvar.notify_all();
             }
-            SND_EVENT_Q | SND_RX_Q => {}
+            SND_RX_Q => {
+                self.ensure_worker_started();
+                self.rx_cvar.notify_all();
+            }
+            SND_EVENT_Q => {}
             _ => {}
         }
     }
@@ -982,12 +1299,12 @@ mod tests {
         let mut dev = VirtioSndDevice::<MockBackend>::new(sock_path).unwrap();
         dev.set_memory(mem.clone());
 
-        // Verify config space: jacks=0, streams=1, chmaps=1
+        // Verify config space: jacks=0, streams=2 (playback+capture), chmaps=2
         dev.with_config(|cfg| {
             assert_eq!(cfg.config_space.len(), 12);
             assert_eq!(u32::from_le_bytes(cfg.config_space[0..4].try_into().unwrap()), 0);
-            assert_eq!(u32::from_le_bytes(cfg.config_space[4..8].try_into().unwrap()), 1);
-            assert_eq!(u32::from_le_bytes(cfg.config_space[8..12].try_into().unwrap()), 1);
+            assert_eq!(u32::from_le_bytes(cfg.config_space[4..8].try_into().unwrap()), 2);
+            assert_eq!(u32::from_le_bytes(cfg.config_space[8..12].try_into().unwrap()), 2);
             setup_queue(&mem, &mut cfg.queues[SND_CONTROL_Q], 0x1000, 0x2000, 0x3000);
             setup_queue(&mem, &mut cfg.queues[SND_TX_Q], 0x4000, 0x5000, 0x6000);
         });
@@ -1192,5 +1509,120 @@ mod tests {
             u32::from_le_bytes(resp2[0..4].try_into().unwrap()),
             VIRTIO_SND_S_BAD_MSG
         );
+    }
+
+    #[test]
+    fn test_virtio_snd_capture_rx_stream_and_release_flush() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("rsl-audio-cap.sock");
+        let rx_sock_path = tmp.path().join("rsl-audio-cap.sock.in");
+        let rx_listener = UnixListener::bind(&rx_sock_path).unwrap();
+
+        let producer = thread::spawn(move || {
+            let (mut conn, _) = rx_listener.accept().unwrap();
+            let sample_block = vec![0x3Cu8; 1024];
+            let _ = conn.write_all(&sample_block);
+        });
+
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 256 * 1024)]).unwrap();
+        let mut dev = VirtioSndDevice::<MockBackend>::new(sock_path).unwrap();
+        dev.set_memory(mem.clone());
+
+        dev.with_config(|cfg| {
+            setup_queue(&mem, &mut cfg.queues[SND_CONTROL_Q], 0x1000, 0x2000, 0x3000);
+            setup_queue(&mem, &mut cfg.queues[SND_RX_Q], 0x7000, 0x8000, 0x9000);
+        });
+        dev.activate().unwrap();
+
+        let send_ctl = |dev: &mut VirtioSndDevice<MockBackend>, req: &[u8], resp_len: u32| -> Vec<u8> {
+            mem.write_slice(req, GuestAddress(0x10000)).unwrap();
+            write_desc(&mem, 0x1000, 0, 0x10000, req.len() as u32, 0x1, 1);
+            write_desc(&mem, 0x1000, 1, 0x11000, resp_len, VRING_DESC_F_WRITE as u16, 0);
+            push_avail(&mem, 0x2000, 0);
+            dev.queue_notify(SND_CONTROL_Q as u32);
+            let mut out = vec![0u8; resp_len as usize];
+            mem.read_slice(&mut out, GuestAddress(0x11000)).unwrap();
+            out
+        };
+
+        let mut info_req = [0u8; 16];
+        info_req[0..4].copy_from_slice(&VIRTIO_SND_R_PCM_INFO.to_le_bytes());
+        info_req[4..8].copy_from_slice(&0u32.to_le_bytes());
+        info_req[8..12].copy_from_slice(&2u32.to_le_bytes());
+        info_req[12..16].copy_from_slice(&(PCM_INFO_SIZE as u32).to_le_bytes());
+        let info_resp = send_ctl(&mut dev, &info_req, 4 + (PCM_INFO_SIZE as u32) * 2);
+        assert_eq!(u32::from_le_bytes(info_resp[0..4].try_into().unwrap()), VIRTIO_SND_S_OK);
+        assert_eq!(info_resp[4 + 24], VIRTIO_SND_D_OUTPUT);
+        assert_eq!(info_resp[4 + PCM_INFO_SIZE + 24], VIRTIO_SND_D_INPUT);
+
+        let mut setp = [0u8; 24];
+        setp[0..4].copy_from_slice(&VIRTIO_SND_R_PCM_SET_PARAMS.to_le_bytes());
+        setp[4..8].copy_from_slice(&1u32.to_le_bytes());
+        setp[8..12].copy_from_slice(&4096u32.to_le_bytes());
+        setp[12..16].copy_from_slice(&1024u32.to_le_bytes());
+        setp[20] = 1;
+        setp[21] = VIRTIO_SND_PCM_FMT_S16;
+        setp[22] = VIRTIO_SND_PCM_RATE_48000;
+        assert_eq!(
+            u32::from_le_bytes(send_ctl(&mut dev, &setp, 4)[0..4].try_into().unwrap()),
+            VIRTIO_SND_S_OK
+        );
+
+        let mut prep = [0u8; 8];
+        prep[0..4].copy_from_slice(&VIRTIO_SND_R_PCM_PREPARE.to_le_bytes());
+        prep[4..8].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            u32::from_le_bytes(send_ctl(&mut dev, &prep, 4)[0..4].try_into().unwrap()),
+            VIRTIO_SND_S_OK
+        );
+
+        mem.write_slice(&1u32.to_le_bytes(), GuestAddress(0x20000)).unwrap();
+        write_desc(&mem, 0x7000, 0, 0x20000, 4, 0x1, 1);
+        write_desc(&mem, 0x7000, 1, 0x21000, 1024, (VRING_DESC_F_WRITE as u16) | 0x1, 2);
+        write_desc(&mem, 0x7000, 2, 0x22000, 8, VRING_DESC_F_WRITE as u16, 0);
+        push_avail(&mem, 0x8000, 0);
+        dev.queue_notify(SND_RX_Q as u32);
+
+        let mut start = [0u8; 8];
+        start[0..4].copy_from_slice(&VIRTIO_SND_R_PCM_START.to_le_bytes());
+        start[4..8].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            u32::from_le_bytes(send_ctl(&mut dev, &start, 4)[0..4].try_into().unwrap()),
+            VIRTIO_SND_S_OK
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while read_used_idx(&mem, 0x9000) < 1 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(read_used_idx(&mem, 0x9000), 1);
+
+        let mut captured = vec![0u8; 1024];
+        mem.read_slice(&mut captured, GuestAddress(0x21000)).unwrap();
+        assert!(captured.iter().all(|&b| b == 0x3C));
+
+        let mut rx_st = [0u8; 8];
+        mem.read_slice(&mut rx_st, GuestAddress(0x22000)).unwrap();
+        assert_eq!(u32::from_le_bytes(rx_st[0..4].try_into().unwrap()), VIRTIO_SND_S_OK);
+
+        let mut stop_cmd = [0u8; 8];
+        stop_cmd[0..4].copy_from_slice(&VIRTIO_SND_R_PCM_STOP.to_le_bytes());
+        stop_cmd[4..8].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            u32::from_le_bytes(send_ctl(&mut dev, &stop_cmd, 4)[0..4].try_into().unwrap()),
+            VIRTIO_SND_S_OK
+        );
+        push_avail(&mem, 0x8000, 0);
+        let mut rel = [0u8; 8];
+        rel[0..4].copy_from_slice(&VIRTIO_SND_R_PCM_RELEASE.to_le_bytes());
+        rel[4..8].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            u32::from_le_bytes(send_ctl(&mut dev, &rel, 4)[0..4].try_into().unwrap()),
+            VIRTIO_SND_S_OK
+        );
+        assert_eq!(read_used_idx(&mem, 0x9000), 2);
+
+        drop(dev);
+        producer.join().unwrap();
     }
 }
