@@ -1,4 +1,5 @@
 #![allow(clippy::cast_possible_truncation)]
+use crate::devices::ivshmem::IvshmemHostBacking;
 use crate::system::backend::HypervisorBackend;
 use crate::system::vmachine::vcpu::Vcpu;
 use anyhow::{Result, anyhow};
@@ -16,6 +17,7 @@ pub struct Machine<B: HypervisorBackend> {
     pub(crate) raw: UnsafeCell<B::MachineHandle>,
     pub device_mgr: Arc<Mutex<IoManager>>,
     pub(crate) backend: Arc<B>,
+    ivshmem_backings: Vec<IvshmemHostBacking>,
 }
 
 impl<B: HypervisorBackend> Drop for Machine<B> {
@@ -34,6 +36,7 @@ impl<B: HypervisorBackend> Machine<B> {
             raw: UnsafeCell::new(raw),
             device_mgr: Arc::new(Mutex::new(IoManager::new())),
             backend,
+            ivshmem_backings: Vec::new(),
         }
     }
 
@@ -76,7 +79,11 @@ impl<B: HypervisorBackend> Machine<B> {
 
             // Register HVA
             debug!("Calling nvmm_hva_map...");
-            if unsafe { self.backend.hva_map(self.raw.get_mut(), host_ptr as usize, size) } != 0 {
+            if unsafe {
+                self.backend
+                    .hva_map(self.raw.get_mut(), host_ptr as usize, size)
+            } != 0
+            {
                 return Err(io::Error::last_os_error().into());
             }
             // Map to GPA
@@ -90,5 +97,30 @@ impl<B: HypervisorBackend> Machine<B> {
             }
         }
         Ok(())
+    }
+
+    /// Maps an arbitrary host virtual address range into guest GPA space (`nvmm_hva_map` +
+    /// `nvmm_gpa_map`), e.g. for IVSHMEM PCI BARs.
+    pub fn map_raw_memory(&mut self, hva: usize, gpa: u64, size: usize, prot: i32) -> Result<()> {
+        if unsafe { self.backend.hva_map(self.raw.get_mut(), hva, size) } != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        if unsafe {
+            self.backend
+                .gpa_map(self.raw.get_mut(), hva, gpa, size, prot)
+        } != 0
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(())
+    }
+
+    /// Allocate and map an IVSHMEM host backing region at `gpa`, keeping ownership for the
+    /// lifetime of `Machine`. Returns the Haiku `area_id` on Haiku hosts (`None` elsewhere).
+    pub fn map_ivshmem(&mut self, gpa: u64, size: usize) -> Result<Option<i32>> {
+        let mut backing = IvshmemHostBacking::new(size)?;
+        let area_id = backing.map_into_machine(self, gpa)?;
+        self.ivshmem_backings.push(backing);
+        Ok(area_id)
     }
 }

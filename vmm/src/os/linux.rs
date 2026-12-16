@@ -125,6 +125,7 @@ pub struct Linux64Guest {
     pub enable_balloon: bool,
     pub balloon_ctl_socket: Option<PathBuf>,
     pub vsock_uds_path: Option<PathBuf>,
+    pub gui_shm_info: Option<PathBuf>,
 }
 
 impl Linux64Guest {
@@ -151,6 +152,7 @@ impl Linux64Guest {
             enable_balloon: false,
             balloon_ctl_socket: None,
             vsock_uds_path: None,
+            gui_shm_info: None,
         }
     }
 
@@ -209,6 +211,12 @@ impl Linux64Guest {
         self
     }
 
+    #[must_use]
+    pub fn with_gui_shm_info(mut self, info_path: PathBuf) -> Self {
+        self.gui_shm_info = Some(info_path);
+        self
+    }
+
     pub fn load<'a, B: HypervisorBackend>(
         &self,
         machine: &'a mut Machine<B>,
@@ -258,6 +266,32 @@ impl Linux64Guest {
         let guest_mem = GuestMemoryMmap::from_regions(vec![guest_region])
             .map_err(|e| io::Error::other(format!("{e:?}")))?;
         machine.map_guest_memory(&guest_mem)?;
+
+        // Optional 32 MiB IVSHMEM shared-memory framebuffer at GPA 0xE400_0000.
+        if let Some(info_path) = self.gui_shm_info.as_ref() {
+            use crate::devices::ivshmem::{IVSHMEM_BAR2_GPA, IVSHMEM_SIZE_BYTES};
+            anyhow::ensure!(
+                mem_size <= u64::from(VIRTIO_BALLOON_MMIO_BAR0),
+                "Guest RAM ({} MiB) overlaps PCI MMIO/IVSHMEM window",
+                self.memory_size_mib
+            );
+            let area_id = machine.map_ivshmem(IVSHMEM_BAR2_GPA, IVSHMEM_SIZE_BYTES)?;
+            if let Some(aid) = area_id {
+                let tmp_path = PathBuf::from(format!("{}.tmp", info_path.display()));
+                std::fs::write(&tmp_path, format!("{aid} {IVSHMEM_SIZE_BYTES}\n"))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+                }
+                std::fs::rename(&tmp_path, info_path)?;
+                info!(
+                    "IVSHMEM GUI framebuffer mapped at GPA {IVSHMEM_BAR2_GPA:#x} ({IVSHMEM_SIZE_BYTES} B, area_id={aid}) -> '{}'",
+                    info_path.display()
+                );
+            }
+        }
         Ok(guest_mem)
     }
 
@@ -1097,6 +1131,24 @@ impl Linux64Guest {
                         virtio_pci_fs,
                     )
                     .context("VirtIO-FS Modern PCI MMIO")?;
+            }
+
+            // Initialize IVSHMEM shared framebuffer PCI device (Slot 11, BAR2 0xE400_0000, 32 MiB)
+            if self.gui_shm_info.is_some() {
+                use crate::devices::ivshmem::{
+                    IVSHMEM_BAR2_GPA, IVSHMEM_PCI_SLOT, IVSHMEM_SIZE_BYTES, IvshmemPciDevice,
+                };
+                info!(
+                    "Initializing IVSHMEM GUI framebuffer PCI device (Slot {IVSHMEM_PCI_SLOT}, BAR2 {IVSHMEM_BAR2_GPA:#x}, size {IVSHMEM_SIZE_BYTES})"
+                );
+                let ivshmem_dev = Arc::new(Mutex::new(IvshmemPciDevice::new(
+                    IVSHMEM_BAR2_GPA as u32,
+                    IVSHMEM_SIZE_BYTES as u32,
+                )));
+                pci_host
+                    .lock()
+                    .map_err(|_| anyhow!("Poisoned PCI host lock"))?
+                    .add_device(IVSHMEM_PCI_SLOT, ivshmem_dev);
             }
 
             // Add IOAPIC (Always)

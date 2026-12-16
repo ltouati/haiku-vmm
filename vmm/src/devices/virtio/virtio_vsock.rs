@@ -51,11 +51,11 @@ pub const VIRTIO_VSOCK_SHUTDOWN_RCV: u32 = 1;
 pub const VIRTIO_VSOCK_SHUTDOWN_SEND: u32 = 2;
 
 const VSOCK_HDR_LEN: usize = 44;
-const VSOCK_QUEUE_SIZE: u16 = 128;
-const HOST_BUF_ALLOC: u32 = 262_144;
+const VSOCK_QUEUE_SIZE: u16 = 256;
+const HOST_BUF_ALLOC: u32 = 1_048_576;
 const MAX_RX_PAYLOAD: usize = 4096;
 const MAX_TX_PACKET_BYTES: usize = VSOCK_HDR_LEN + 65536;
-const MAX_PENDING_TX_PKTS: usize = 256;
+const MAX_PENDING_TX_PKTS: usize = 512;
 const MAX_PENDING_RX_DATA_PKTS: usize = 128;
 const MAX_VSOCK_CONNS: usize = 64;
 const MAX_PENDING_HANDSHAKES: usize = 16;

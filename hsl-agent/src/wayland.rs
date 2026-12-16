@@ -28,8 +28,10 @@ pub const DEFAULT_WAYLAND_DISPLAY: &str = "wayland-0";
 const AF_VSOCK: libc::c_int = 40;
 const VMADDR_CID_HOST: u32 = 2;
 const MAX_SHM_POOL_SIZE: usize = 256 * 1024 * 1024;
-const MAX_FRAME_STRIP_BYTES: usize = 4 * 1024 * 1024;
+const MAX_FRAME_STRIP_BYTES: usize = 8 * 1024 * 1024;
 const MAX_QUEUED_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const IVSHMEM_SLOT_BYTES: usize = 8 * 1024 * 1024;
+const FRAME_ACK_TIMEOUT: Duration = Duration::from_millis(50);
 const MFD_NOEXEC_SEAL: libc::c_uint = 0x0008;
 const MAX_WL_MSG_SIZE: usize = 4096;
 const MAX_PENDING_FDS: usize = 64;
@@ -329,6 +331,107 @@ impl ClientEventQueue {
     }
 }
 
+/// Mapped IVSHMEM PCI BAR2 ring buffer (`4 x 8 MiB = 32 MiB`) shared directly with Haiku
+/// `hsl-gui` for zero-copy, zero-VM-exit framebuffer transfers.
+struct IvshmemRing {
+    _file: fs::File,
+    ptr: *mut u8,
+    len: usize,
+    slot_bytes: usize,
+    num_slots: usize,
+    next_slot: usize,
+    next_seq: u32,
+}
+
+// SAFETY: Access to `IvshmemRing` is serialized through `Mutex<Option<IvshmemRing>>`.
+unsafe impl Send for IvshmemRing {}
+
+impl IvshmemRing {
+    /// Discover the `ivshmem-plain` PCI device (`1af4:1110`) via Linux sysfs, enable memory
+    /// space, and `mmap` its prefetchable BAR2 (`resource2`).
+    fn open_pci() -> Option<Self> {
+        let entries = fs::read_dir("/sys/bus/pci/devices").ok()?;
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            let Ok(vendor) = fs::read_to_string(dir.join("vendor")) else {
+                continue;
+            };
+            let Ok(device) = fs::read_to_string(dir.join("device")) else {
+                continue;
+            };
+            if vendor.trim().eq_ignore_ascii_case("0x1af4")
+                && device.trim().eq_ignore_ascii_case("0x1110")
+            {
+                let _ = fs::write(dir.join("enable"), b"1");
+                if let Ok(ring) = Self::from_path(&dir.join("resource2"), IVSHMEM_SLOT_BYTES) {
+                    return Some(ring);
+                }
+            }
+        }
+        None
+    }
+
+    fn from_path(path: &Path, slot_bytes: usize) -> io::Result<Self> {
+        let file = fs::OpenOptions::new().read(true).write(true).open(path)?;
+        let len = file.metadata()?.len() as usize;
+        if len < slot_bytes || slot_bytes < 4096 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "ivshmem region smaller than one slot",
+            ));
+        }
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let num_slots = (len / slot_bytes).clamp(1, 8);
+        Ok(Self {
+            _file: file,
+            ptr: ptr.cast::<u8>(),
+            len,
+            slot_bytes,
+            num_slots,
+            next_slot: 0,
+            next_seq: 1,
+        })
+    }
+
+    fn alloc_slot(&mut self, needed_bytes: usize) -> Option<(u32, u32, &mut [u8])> {
+        if needed_bytes == 0 || needed_bytes > self.slot_bytes {
+            return None;
+        }
+        let slot_off = self.next_slot * self.slot_bytes;
+        if slot_off + needed_bytes > self.len {
+            return None;
+        }
+        self.next_slot = (self.next_slot + 1) % self.num_slots;
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        let slice = unsafe { std::slice::from_raw_parts_mut(self.ptr.add(slot_off), needed_bytes) };
+        Some((slot_off as u32, seq, slice))
+    }
+}
+
+impl Drop for IvshmemRing {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                libc::munmap(self.ptr.cast(), self.len);
+            }
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
 struct OutboundQueue {
     msgs: VecDeque<GuiGuestMsg>,
     queued_frame_bytes: usize,
@@ -353,6 +456,9 @@ struct SharedHostBridge {
     tx_space_cv: Condvar,
     screen_size: Mutex<(u32, u32)>,
     keymap: Mutex<String>,
+    ivshmem: Mutex<Option<IvshmemRing>>,
+    host_shm_size: AtomicU32,
+    host_supports_ack: AtomicBool,
     next_window_id: AtomicU32,
     window_routes: Mutex<HashMap<u32, Arc<ClientEventQueue>>>,
     client_queues: Mutex<Vec<Weak<ClientEventQueue>>>,
@@ -360,7 +466,16 @@ struct SharedHostBridge {
 }
 
 impl SharedHostBridge {
+    #[cfg(test)]
     fn new(endpoint: GuiHostEndpoint, stop: Arc<AtomicBool>) -> Arc<Self> {
+        Self::new_with_ivshmem(endpoint, stop, None)
+    }
+
+    fn new_with_ivshmem(
+        endpoint: GuiHostEndpoint,
+        stop: Arc<AtomicBool>,
+        ivshmem: Option<IvshmemRing>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             endpoint,
             connect_lock: Mutex::new(()),
@@ -373,11 +488,106 @@ impl SharedHostBridge {
             tx_space_cv: Condvar::new(),
             screen_size: Mutex::new((1920, 1080)),
             keymap: Mutex::new(MINIMAL_XKB_KEYMAP.to_owned()),
+            ivshmem: Mutex::new(ivshmem),
+            host_shm_size: AtomicU32::new(0),
+            host_supports_ack: AtomicBool::new(false),
             next_window_id: AtomicU32::new(1),
             window_routes: Mutex::new(HashMap::new()),
             client_queues: Mutex::new(Vec::new()),
             stop,
         })
+    }
+
+    fn host_supports_ack(&self) -> bool {
+        self.host_supports_ack.load(Ordering::Acquire)
+    }
+
+    /// Attempt zero-copy frame transmission through the IVSHMEM PCI BAR ring.
+    /// Returns `true` if all strips were written to IVSHMEM and queued as 45-byte
+    /// `WindowFrameShm` descriptors; returns `false` if SHM is unavailable.
+    fn try_send_frame_shm(
+        self: &Arc<Self>,
+        wid: u32,
+        buf_size: (u32, u32),
+        damage: (u32, u32, u32, u32),
+        src_origin: (u32, u32),
+        src_pixels: &[u8],
+        src_stride: usize,
+    ) -> bool {
+        let host_sz = self.host_shm_size.load(Ordering::Acquire) as usize;
+        if host_sz == 0 {
+            return false;
+        }
+        let (buf_w, buf_h) = buf_size;
+        let (dx, dy, dw, dh) = damage;
+        let (src_x, src_y) = src_origin;
+        if dw == 0 || dh == 0 {
+            return true;
+        }
+        let row_bytes = (dw as usize) * 4;
+        let mut guard = match self.ivshmem.lock() {
+            Ok(g) => g,
+            Err(_) => return false,
+        };
+        let Some(ring) = guard.as_mut() else {
+            return false;
+        };
+        let effective_len = ring.len.min(host_sz);
+        if effective_len < ring.slot_bytes || row_bytes > ring.slot_bytes {
+            return false;
+        }
+        let max_rows = (ring.slot_bytes / row_bytes).max(1) as u32;
+        // Refuse to wrap around the ring within a single multi-strip frame; fall back to vsock.
+        if (dh.div_ceil(max_rows) as usize) > ring.num_slots {
+            return false;
+        }
+        let mut msgs = Vec::new();
+        let mut y_off = 0u32;
+        while y_off < dh {
+            let strip_h = (dh - y_off).min(max_rows);
+            let needed = row_bytes * (strip_h as usize);
+            let Some((shm_off, seq, dst)) = ring.alloc_slot(needed) else {
+                return false;
+            };
+            if (shm_off as usize) + needed > effective_len {
+                return false;
+            }
+            if src_x == 0 && src_stride == row_bytes {
+                let src_off = ((src_y + y_off) as usize) * src_stride;
+                if src_off + needed <= src_pixels.len() {
+                    dst[..needed].copy_from_slice(&src_pixels[src_off..src_off + needed]);
+                }
+            } else {
+                for row in 0..(strip_h as usize) {
+                    let src_off =
+                        ((src_y + y_off) as usize + row) * src_stride + (src_x as usize) * 4;
+                    let dst_off = row * row_bytes;
+                    if src_off + row_bytes <= src_pixels.len() {
+                        dst[dst_off..dst_off + row_bytes]
+                            .copy_from_slice(&src_pixels[src_off..src_off + row_bytes]);
+                    }
+                }
+            }
+            msgs.push(GuiGuestMsg::WindowFrameShm {
+                window_id: wid,
+                buf_width: buf_w,
+                buf_height: buf_h,
+                damage_x: dx,
+                damage_y: dy + y_off,
+                damage_w: dw,
+                damage_h: strip_h,
+                stride: row_bytes as u32,
+                shm_offset: shm_off,
+                seq,
+            });
+            y_off += strip_h;
+        }
+        std::sync::atomic::fence(Ordering::Release);
+        drop(guard);
+        for m in msgs {
+            let _ = self.send(m);
+        }
+        true
     }
 
     fn register_client(&self, queue: &Arc<ClientEventQueue>) {
@@ -547,6 +757,11 @@ impl SharedHostBridge {
                         }
                     }
                 }
+                Ok(GuiHostMsg::FrameAck { window_id: 0, seq }) => {
+                    // Capability announcement from host: FrameAck pacing enabled + cloned SHM size.
+                    self.host_supports_ack.store(true, Ordering::Release);
+                    self.host_shm_size.store(seq, Ordering::Release);
+                }
                 Ok(msg) => {
                     let target_id = match &msg {
                         GuiHostMsg::WindowConfigure { window_id, .. }
@@ -556,7 +771,8 @@ impl SharedHostBridge {
                         | GuiHostMsg::PointerMotion { window_id, .. }
                         | GuiHostMsg::PointerButton { window_id, .. }
                         | GuiHostMsg::PointerWheel { window_id, .. }
-                        | GuiHostMsg::KeyEvent { window_id, .. } => Some(*window_id),
+                        | GuiHostMsg::KeyEvent { window_id, .. }
+                        | GuiHostMsg::FrameAck { window_id, .. } => Some(*window_id),
                         GuiHostMsg::HelloAck { .. }
                         | GuiHostMsg::ClipboardUpdate { .. }
                         | GuiHostMsg::Keymap { .. } => None,
@@ -808,6 +1024,8 @@ struct XdgToplevelState {
     created_on_host: bool,
     last_sent_size: (u32, u32),
     last_crop: (i32, i32),
+    pending_frame_cbs: Vec<u32>,
+    awaiting_ack: Option<Instant>,
     title: String,
     app_id: String,
 }
@@ -1230,12 +1448,21 @@ impl WaylandClient {
                 },
             ];
 
-            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 100) };
+            let poll_ms = if self.toplevels.values().any(|t| t.awaiting_ack.is_some()) {
+                16
+            } else {
+                100
+            };
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, poll_ms) };
             if rc < 0 {
                 if io::Error::last_os_error().kind() == ErrorKind::Interrupted {
                     continue;
                 }
                 break;
+            }
+            if self.flush_timed_out_frame_cbs().is_err() {
+                self.cleanup_windows();
+                return;
             }
             if rc == 0 {
                 continue;
@@ -1266,6 +1493,34 @@ impl WaylandClient {
         }
 
         self.cleanup_windows();
+    }
+
+    fn fire_frame_callbacks(&self, cbs: Vec<u32>) -> io::Result<()> {
+        if cbs.is_empty() {
+            return Ok(());
+        }
+        let ts = self.timestamp_ms();
+        for cb_id in cbs {
+            let mut done = WlMsgWriter::new(cb_id, 0);
+            done.u32(ts);
+            self.send_wl(done.finish())?;
+            self.send_delete_id(cb_id)?;
+        }
+        Ok(())
+    }
+
+    fn flush_timed_out_frame_cbs(&mut self) -> io::Result<()> {
+        let now = Instant::now();
+        let mut to_fire = Vec::new();
+        for tl in self.toplevels.values_mut() {
+            if let Some(sent_at) = tl.awaiting_ack
+                && now.duration_since(sent_at) >= FRAME_ACK_TIMEOUT
+            {
+                tl.awaiting_ack = None;
+                to_fire.append(&mut tl.pending_frame_cbs);
+            }
+        }
+        self.fire_frame_callbacks(to_fire)
     }
 
     fn cleanup_windows(&mut self) {
@@ -1698,6 +1953,8 @@ impl WaylandClient {
                         created_on_host: false,
                         last_sent_size: (0, 0),
                         last_crop: (0, 0),
+                        pending_frame_cbs: Vec::new(),
+                        awaiting_ack: None,
                         title: String::from("Linux App"),
                         app_id: String::new(),
                     },
@@ -2235,6 +2492,12 @@ impl WaylandClient {
         if dw == 0 || dh == 0 {
             return;
         }
+        if self
+            .bridge
+            .try_send_frame_shm(wid, buf_size, damage, src_origin, src_pixels, src_stride)
+        {
+            return;
+        }
         let row_bytes = (dw as usize) * 4;
         let max_rows_per_strip = (MAX_FRAME_STRIP_BYTES / row_bytes).max(1) as u32;
         let mut y_off = 0u32;
@@ -2268,7 +2531,7 @@ impl WaylandClient {
         &mut self,
         tl_id: u32,
         window_damage: Option<&[(i32, i32, i32, i32)]>,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         let Some((root_surf_id, root_xs_id, wid, created, last_size, last_crop)) =
             self.toplevels.get(&tl_id).map(|t| {
                 (
@@ -2281,7 +2544,7 @@ impl WaylandClient {
                 )
             })
         else {
-            return Ok(());
+            return Ok(false);
         };
 
         let mut sub_layers: Vec<(u32, i32, i32)> = Vec::new();
@@ -2312,7 +2575,7 @@ impl WaylandClient {
         base_w = base_w.min(MAX_GUI_DIM);
         base_h = base_h.min(MAX_GUI_DIM);
         if base_w <= 1 || base_h <= 1 {
-            return Ok(());
+            return Ok(false);
         }
 
         let has_popup_frames = popup_layers.iter().any(|(sid, _, _)| {
@@ -2349,7 +2612,7 @@ impl WaylandClient {
             (0, 0, out_w, out_h)
         };
         if dw == 0 || dh == 0 {
-            return Ok(());
+            return Ok(false);
         }
 
         self.ensure_host_window_created(tl_id, out_w, out_h);
@@ -2375,8 +2638,9 @@ impl WaylandClient {
                     &frame.pixels,
                     (frame.width as usize) * 4,
                 );
+                return Ok(true);
             }
-            return Ok(());
+            return Ok(false);
         }
 
         // Composite ONLY the dirty rectangle `(dx, dy, dw, dh)` into a minimal region buffer.
@@ -2442,7 +2706,7 @@ impl WaylandClient {
             &region,
             region_stride,
         );
-        Ok(())
+        Ok(true)
     }
 
     fn window_geometry_offset(&self, window_id: u32) -> (f32, f32) {
@@ -2642,6 +2906,7 @@ impl WaylandClient {
         }
 
         // Present owning toplevel using ONLY the translated dirty rectangle for sub-ms updates!
+        let mut presented_tl: Option<u32> = None;
         if (committed_new_frame || !damage_rects.is_empty() || subsurface_moved)
             && let Some(tl_id) = self.find_owning_toplevel(surf_id)
         {
@@ -2659,16 +2924,23 @@ impl WaylandClient {
             } else {
                 self.translate_surface_damage(tl_id, surf_id, &damage_rects)
             };
-            self.present_toplevel(tl_id, translated_damage.as_deref())?;
+            if self.present_toplevel(tl_id, translated_damage.as_deref())? {
+                presented_tl = Some(tl_id);
+            }
         }
 
-        // Fire any pending wl_surface.frame callbacks so smooth animations continue.
-        let ts = self.timestamp_ms();
-        for cb_id in frame_cbs {
-            let mut done = WlMsgWriter::new(cb_id, 0);
-            done.u32(ts);
-            self.send_wl(done.finish())?;
-            self.send_delete_id(cb_id)?;
+        // Pace wl_surface.frame callbacks to host FrameAck when supported so video players
+        // (e.g. YouTube) render at display cadence instead of queueing redundant frames.
+        if !frame_cbs.is_empty() {
+            if self.bridge.host_supports_ack()
+                && let Some(tl_id) = presented_tl
+                && let Some(tl) = self.toplevels.get_mut(&tl_id)
+            {
+                tl.pending_frame_cbs.extend(frame_cbs);
+                tl.awaiting_ack = Some(Instant::now());
+            } else {
+                self.fire_frame_callbacks(frame_cbs)?;
+            }
         }
         Ok(())
     }
@@ -2954,6 +3226,15 @@ impl WaylandClient {
                     }
                 }
             }
+            GuiHostMsg::FrameAck { window_id, .. } => {
+                if let Some(&tl_id) = self.window_to_toplevel.get(&window_id)
+                    && let Some(tl) = self.toplevels.get_mut(&tl_id)
+                {
+                    tl.awaiting_ack = None;
+                    let cbs = std::mem::take(&mut tl.pending_frame_cbs);
+                    self.fire_frame_callbacks(cbs)?;
+                }
+            }
             GuiHostMsg::HelloAck { .. } | GuiHostMsg::ClipboardUpdate { .. } => {}
         }
         Ok(())
@@ -3073,6 +3354,14 @@ pub struct WaylandBridge {
 impl WaylandBridge {
     /// Start the Wayland compositor on `socket_path`, bridging GUI traffic to `host_endpoint`.
     pub fn start(socket_path: PathBuf, host_endpoint: GuiHostEndpoint) -> io::Result<Self> {
+        Self::start_with_ivshmem(socket_path, host_endpoint, IvshmemRing::open_pci())
+    }
+
+    fn start_with_ivshmem(
+        socket_path: PathBuf,
+        host_endpoint: GuiHostEndpoint,
+        ivshmem: Option<IvshmemRing>,
+    ) -> io::Result<Self> {
         if let Some(parent) = socket_path.parent() {
             fs::create_dir_all(parent)?;
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
@@ -3085,7 +3374,7 @@ impl WaylandBridge {
         listener.set_nonblocking(true)?;
 
         let stop = Arc::new(AtomicBool::new(false));
-        let bridge = SharedHostBridge::new(host_endpoint, Arc::clone(&stop));
+        let bridge = SharedHostBridge::new_with_ivshmem(host_endpoint, Arc::clone(&stop), ivshmem);
         let bridge_bg = Arc::clone(&bridge);
         let stop_bg = Arc::clone(&stop);
 
@@ -4593,6 +4882,198 @@ mod tests {
             saw_popup_done,
             "expected xdg_popup.popup_done on outside click"
         );
+
+        drop(client);
+        host_thread.join().unwrap();
+        drop(bridge);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_wayland_ivshmem_zero_copy_and_frame_ack_pacing() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "hsl-wl-ivshmem-test-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let host_sock = tmp_dir.join("host-gui.sock");
+        let wl_sock = tmp_dir.join("wayland-0");
+        let shm_file_path = tmp_dir.join("ivshmem.bin");
+        let shm_size = 64 * 1024usize;
+        fs::write(&shm_file_path, vec![0u8; shm_size]).unwrap();
+        let ring = IvshmemRing::from_path(&shm_file_path, 16 * 1024).unwrap();
+
+        let host_listener = UnixListener::bind(&host_sock).unwrap();
+        let bridge = WaylandBridge::start_with_ivshmem(
+            wl_sock.clone(),
+            GuiHostEndpoint::Unix(host_sock.clone()),
+            Some(ring),
+        )
+        .expect("start WaylandBridge with IVSHMEM");
+
+        let shm_host_path = shm_file_path.clone();
+        let host_thread = thread::spawn(move || {
+            let (mut conn, _) = host_listener.accept().unwrap();
+            let _ = read_gui_guest_msg(&mut conn).unwrap();
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::HelloAck {
+                    version: GUI_PROTOCOL_VERSION,
+                    ok: true,
+                    screen_width: 1920,
+                    screen_height: 1080,
+                },
+            )
+            .unwrap();
+            // Advertise FrameAck pacing + cloned IVSHMEM size (64 KiB)
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::FrameAck {
+                    window_id: 0,
+                    seq: shm_size as u32,
+                },
+            )
+            .unwrap();
+
+            let wid = match read_gui_guest_msg(&mut conn).unwrap() {
+                GuiGuestMsg::WindowCreate { window_id, .. } => window_id,
+                other => panic!("expected WindowCreate, got {other:?}"),
+            };
+
+            // Must receive zero-copy 45-byte WindowFrameShm (NOT WindowFrame!)
+            let (shm_off, seq) = match read_gui_guest_msg(&mut conn).unwrap() {
+                GuiGuestMsg::WindowFrameShm {
+                    window_id,
+                    buf_width,
+                    buf_height,
+                    damage_x,
+                    damage_y,
+                    damage_w,
+                    damage_h,
+                    stride,
+                    shm_offset,
+                    seq,
+                } => {
+                    assert_eq!(window_id, wid);
+                    assert_eq!((buf_width, buf_height), (4, 4));
+                    assert_eq!((damage_x, damage_y, damage_w, damage_h), (0, 0, 4, 4));
+                    assert_eq!(stride, 16);
+                    (shm_offset as usize, seq)
+                }
+                other => panic!("expected WindowFrameShm, got {other:?}"),
+            };
+
+            // Verify pixels landed directly in the shared IVSHMEM file!
+            let shm_bytes = fs::read(&shm_host_path).unwrap();
+            assert_eq!(
+                &shm_bytes[shm_off..shm_off + 64],
+                &[0x12u8, 0x34, 0x56, 0xFF].repeat(16)[..]
+            );
+
+            // Send FrameAck to release wl_callback.done!
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::FrameAck {
+                    window_id: wid,
+                    seq,
+                },
+            )
+            .unwrap();
+
+            let _ = read_gui_guest_msg(&mut conn);
+        });
+
+        let client = UnixStream::connect(&wl_sock).unwrap();
+        let cfd = client.as_raw_fd();
+
+        // Bind compositor(10), shm(11), xdg_wm_base(12), seat(13) -> get_keyboard(15) connects host eagerly.
+        let mut gr = WlMsgWriter::new(1, 1);
+        gr.u32(2);
+        send_with_opt_fd(cfd, &gr.finish(), None).unwrap();
+        for (g, iface, ver, id) in [
+            (GLOBAL_COMPOSITOR, "wl_compositor", 4u32, 10u32),
+            (GLOBAL_SHM, "wl_shm", 1, 11),
+            (GLOBAL_XDG_WM_BASE, "xdg_wm_base", 2, 12),
+            (GLOBAL_SEAT, "wl_seat", 5, 13),
+        ] {
+            let mut b = WlMsgWriter::new(2, 0);
+            b.u32(g).string(iface).u32(ver).u32(id);
+            send_with_opt_fd(cfd, &b.finish(), None).unwrap();
+        }
+        let mut gk = WlMsgWriter::new(13, 1);
+        gk.u32(15);
+        send_with_opt_fd(cfd, &gk.finish(), None).unwrap();
+        let mut sync = WlMsgWriter::new(1, 0);
+        sync.u32(3);
+        send_with_opt_fd(cfd, &sync.finish(), None).unwrap();
+        loop {
+            if wl_recv_one(cfd).0 == 3 {
+                break;
+            }
+        }
+        // Brief pause so host_reader_loop processes FrameAck(0, 64 KiB) capability before commit.
+        thread::sleep(Duration::from_millis(20));
+
+        let mut cs = WlMsgWriter::new(10, 0);
+        cs.u32(20);
+        send_with_opt_fd(cfd, &cs.finish(), None).unwrap();
+        let mut gxs = WlMsgWriter::new(12, 2);
+        gxs.u32(21).u32(20);
+        send_with_opt_fd(cfd, &gxs.finish(), None).unwrap();
+        let mut gtl = WlMsgWriter::new(21, 1);
+        gtl.u32(22);
+        send_with_opt_fd(cfd, &gtl.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(20, 6).finish(), None).unwrap();
+        loop {
+            let (oid, op, _, _) = wl_recv_one(cfd);
+            if oid == 21 && op == 0 {
+                break;
+            }
+        }
+
+        let img = [0x12u8, 0x34, 0x56, 0x00].repeat(16);
+        let memfd_raw = unsafe {
+            libc::syscall(
+                libc::SYS_memfd_create,
+                c"wl-ivshmem-buf".as_ptr(),
+                libc::MFD_CLOEXEC,
+            ) as RawFd
+        };
+        let memfd = unsafe { OwnedFd::from_raw_fd(memfd_raw) };
+        unsafe { libc::write(memfd.as_raw_fd(), img.as_ptr().cast(), img.len()) };
+        let mut cp = WlMsgWriter::new(11, 0);
+        cp.u32(30).i32(img.len() as i32);
+        send_with_opt_fd(cfd, &cp.finish(), Some(memfd.as_raw_fd())).unwrap();
+        let mut cb = WlMsgWriter::new(30, 0);
+        cb.u32(31)
+            .i32(0)
+            .i32(4)
+            .i32(4)
+            .i32(16)
+            .u32(WL_SHM_FORMAT_XRGB8888);
+        send_with_opt_fd(cfd, &cb.finish(), None).unwrap();
+
+        let mut att = WlMsgWriter::new(20, 1);
+        att.u32(31).i32(0).i32(0);
+        send_with_opt_fd(cfd, &att.finish(), None).unwrap();
+        let mut frm = WlMsgWriter::new(20, 3);
+        frm.u32(32);
+        send_with_opt_fd(cfd, &frm.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(20, 6).finish(), None).unwrap();
+
+        // Must receive both wl_buffer#31.release and paced wl_callback#32.done!
+        let mut saw_rel = false;
+        let mut saw_done = false;
+        while !(saw_rel && saw_done) {
+            let (oid, op, _, _) = wl_recv_one(cfd);
+            if oid == 31 && op == 0 {
+                saw_rel = true;
+            }
+            if oid == 32 && op == 0 {
+                saw_done = true;
+            }
+        }
 
         drop(client);
         host_thread.join().unwrap();

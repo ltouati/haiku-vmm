@@ -23,6 +23,7 @@ pub const TAG_GUI_WINDOW_TITLE: u8 = 0x03;
 pub const TAG_GUI_WINDOW_FRAME: u8 = 0x04;
 pub const TAG_GUI_WINDOW_DESTROY: u8 = 0x05;
 pub const TAG_GUI_CLIPBOARD_SET: u8 = 0x06;
+pub const TAG_GUI_WINDOW_FRAME_SHM: u8 = 0x07;
 
 pub const TAG_GUI_HELLO_ACK: u8 = 0x81;
 pub const TAG_GUI_WINDOW_CONFIGURE: u8 = 0x82;
@@ -35,6 +36,7 @@ pub const TAG_GUI_POINTER_WHEEL: u8 = 0x88;
 pub const TAG_GUI_KEY_EVENT: u8 = 0x89;
 pub const TAG_GUI_CLIPBOARD_UPDATE: u8 = 0x8A;
 pub const TAG_GUI_KEYMAP: u8 = 0x8B;
+pub const TAG_GUI_FRAME_ACK: u8 = 0x8C;
 
 /// Linux input-event-codes button constants used in `PointerButton`.
 pub const BTN_LEFT: u32 = 0x110;
@@ -76,6 +78,19 @@ pub enum GuiGuestMsg {
     },
     ClipboardSet {
         text: String,
+    },
+    /// Zero-copy BGRA32 damaged rectangle stored at `shm_offset` in the shared IVSHMEM PCI BAR.
+    WindowFrameShm {
+        window_id: u32,
+        buf_width: u32,
+        buf_height: u32,
+        damage_x: u32,
+        damage_y: u32,
+        damage_w: u32,
+        damage_h: u32,
+        stride: u32,
+        shm_offset: u32,
+        seq: u32,
     },
 }
 
@@ -133,6 +148,12 @@ pub enum GuiHostMsg {
     },
     Keymap {
         xkb_keymap: String,
+    },
+    /// Host completed blitting frame `seq` for `window_id` (or `window_id == 0` on connect
+    /// to advertise FrameAck pacing + cloned IVSHMEM size `seq` in bytes).
+    FrameAck {
+        window_id: u32,
+        seq: u32,
     },
 }
 
@@ -342,6 +363,43 @@ pub fn encode_guest_msg(msg: &GuiGuestMsg) -> io::Result<Vec<u8>> {
             out.push(TAG_GUI_CLIPBOARD_SET);
             push_str(&mut out, text, MAX_GUI_STRING_LEN * 16)?;
         }
+        GuiGuestMsg::WindowFrameShm {
+            window_id,
+            buf_width,
+            buf_height,
+            damage_x,
+            damage_y,
+            damage_w,
+            damage_h,
+            stride,
+            shm_offset,
+            seq,
+        } => {
+            let expected_bytes = (*stride as usize)
+                .checked_mul(*damage_h as usize)
+                .ok_or_else(|| invalid_data("shm frame byte count overflow"))?;
+            validate_frame_geometry(FrameGeometry {
+                buf_width: *buf_width,
+                buf_height: *buf_height,
+                damage_x: *damage_x,
+                damage_y: *damage_y,
+                damage_w: *damage_w,
+                damage_h: *damage_h,
+                stride: *stride,
+                pixel_len: expected_bytes,
+            })?;
+            out.push(TAG_GUI_WINDOW_FRAME_SHM);
+            push_u32(&mut out, *window_id);
+            push_u32(&mut out, *buf_width);
+            push_u32(&mut out, *buf_height);
+            push_u32(&mut out, *damage_x);
+            push_u32(&mut out, *damage_y);
+            push_u32(&mut out, *damage_w);
+            push_u32(&mut out, *damage_h);
+            push_u32(&mut out, *stride);
+            push_u32(&mut out, *shm_offset);
+            push_u32(&mut out, *seq);
+        }
     }
     if out.len() > MAX_GUI_FRAME_LEN {
         return Err(invalid_data(
@@ -419,6 +477,43 @@ pub fn decode_guest_msg(payload: &[u8]) -> io::Result<GuiGuestMsg> {
         TAG_GUI_CLIPBOARD_SET => GuiGuestMsg::ClipboardSet {
             text: r.read_str(MAX_GUI_STRING_LEN * 16)?,
         },
+        TAG_GUI_WINDOW_FRAME_SHM => {
+            let window_id = r.read_u32()?;
+            let buf_width = r.read_u32()?;
+            let buf_height = r.read_u32()?;
+            let damage_x = r.read_u32()?;
+            let damage_y = r.read_u32()?;
+            let damage_w = r.read_u32()?;
+            let damage_h = r.read_u32()?;
+            let stride = r.read_u32()?;
+            let shm_offset = r.read_u32()?;
+            let seq = r.read_u32()?;
+            let expected_bytes = (stride as usize)
+                .checked_mul(damage_h as usize)
+                .ok_or_else(|| invalid_data("shm frame byte count overflow"))?;
+            validate_frame_geometry(FrameGeometry {
+                buf_width,
+                buf_height,
+                damage_x,
+                damage_y,
+                damage_w,
+                damage_h,
+                stride,
+                pixel_len: expected_bytes,
+            })?;
+            GuiGuestMsg::WindowFrameShm {
+                window_id,
+                buf_width,
+                buf_height,
+                damage_x,
+                damage_y,
+                damage_w,
+                damage_h,
+                stride,
+                shm_offset,
+                seq,
+            }
+        }
         _ => return Err(invalid_data(format!("unknown gui guest tag {tag:#x}"))),
     };
     r.ensure_eof()?;
@@ -513,6 +608,11 @@ pub fn encode_host_msg(msg: &GuiHostMsg) -> io::Result<Vec<u8>> {
             out.push(TAG_GUI_KEYMAP);
             push_str(&mut out, xkb_keymap, MAX_GUI_KEYMAP_LEN)?;
         }
+        GuiHostMsg::FrameAck { window_id, seq } => {
+            out.push(TAG_GUI_FRAME_ACK);
+            push_u32(&mut out, *window_id);
+            push_u32(&mut out, *seq);
+        }
     }
     if out.len() > MAX_GUI_FRAME_LEN {
         return Err(invalid_data(
@@ -579,6 +679,10 @@ pub fn decode_host_msg(payload: &[u8]) -> io::Result<GuiHostMsg> {
         TAG_GUI_KEYMAP => GuiHostMsg::Keymap {
             xkb_keymap: r.read_str(MAX_GUI_KEYMAP_LEN)?,
         },
+        TAG_GUI_FRAME_ACK => GuiHostMsg::FrameAck {
+            window_id: r.read_u32()?,
+            seq: r.read_u32()?,
+        },
         _ => return Err(invalid_data(format!("unknown gui host tag {tag:#x}"))),
     };
     r.ensure_eof()?;
@@ -606,6 +710,53 @@ fn read_framed<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
 }
 
 pub fn write_gui_guest_msg<W: Write>(w: &mut W, msg: &GuiGuestMsg) -> io::Result<()> {
+    // Stream WindowFrame header + pixel slice directly to avoid a redundant multi-MiB copy.
+    if let GuiGuestMsg::WindowFrame {
+        window_id,
+        buf_width,
+        buf_height,
+        damage_x,
+        damage_y,
+        damage_w,
+        damage_h,
+        stride,
+        pixels,
+    } = msg
+    {
+        validate_frame_geometry(FrameGeometry {
+            buf_width: *buf_width,
+            buf_height: *buf_height,
+            damage_x: *damage_x,
+            damage_y: *damage_y,
+            damage_w: *damage_w,
+            damage_h: *damage_h,
+            stride: *stride,
+            pixel_len: pixels.len(),
+        })?;
+        let payload_len = 37usize
+            .checked_add(pixels.len())
+            .ok_or_else(|| invalid_data("gui frame length overflow"))?;
+        if payload_len > MAX_GUI_FRAME_LEN {
+            return Err(invalid_data(
+                "encoded gui guest frame exceeds MAX_GUI_FRAME_LEN",
+            ));
+        }
+        let mut hdr = [0u8; 41];
+        hdr[0..4].copy_from_slice(&(payload_len as u32).to_le_bytes());
+        hdr[4] = TAG_GUI_WINDOW_FRAME;
+        hdr[5..9].copy_from_slice(&window_id.to_le_bytes());
+        hdr[9..13].copy_from_slice(&buf_width.to_le_bytes());
+        hdr[13..17].copy_from_slice(&buf_height.to_le_bytes());
+        hdr[17..21].copy_from_slice(&damage_x.to_le_bytes());
+        hdr[21..25].copy_from_slice(&damage_y.to_le_bytes());
+        hdr[25..29].copy_from_slice(&damage_w.to_le_bytes());
+        hdr[29..33].copy_from_slice(&damage_h.to_le_bytes());
+        hdr[33..37].copy_from_slice(&stride.to_le_bytes());
+        hdr[37..41].copy_from_slice(&(pixels.len() as u32).to_le_bytes());
+        w.write_all(&hdr)?;
+        w.write_all(pixels)?;
+        return w.flush();
+    }
     let payload = encode_guest_msg(msg)?;
     write_framed(w, &payload)
 }
@@ -797,5 +948,34 @@ mod tests {
             xkb_keymap: "a".repeat(MAX_GUI_KEYMAP_LEN + 1),
         };
         assert!(encode_host_msg(&too_big).is_err());
+
+        // WindowFrameShm & FrameAck roundtrip
+        let shm_msg = GuiGuestMsg::WindowFrameShm {
+            window_id: 7,
+            buf_width: 1920,
+            buf_height: 1080,
+            damage_x: 10,
+            damage_y: 20,
+            damage_w: 640,
+            damage_h: 360,
+            stride: 640 * 4,
+            shm_offset: 8 * 1024 * 1024,
+            seq: 42,
+        };
+        let mut gbuf = Vec::new();
+        write_gui_guest_msg(&mut gbuf, &shm_msg).unwrap();
+        assert_eq!(gbuf.len(), 4 + 41);
+        let mut gcur = Cursor::new(gbuf);
+        assert_eq!(read_gui_guest_msg(&mut gcur).unwrap(), shm_msg);
+
+        let ack = GuiHostMsg::FrameAck {
+            window_id: 7,
+            seq: 42,
+        };
+        let mut hbuf = Vec::new();
+        write_gui_host_msg(&mut hbuf, &ack).unwrap();
+        assert_eq!(hbuf.len(), 4 + 9);
+        let mut hcur = Cursor::new(hbuf);
+        assert_eq!(read_gui_host_msg(&mut hcur).unwrap(), ack);
     }
 }

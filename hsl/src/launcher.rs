@@ -20,6 +20,12 @@ pub fn gui_vsock_socket_path(vsock_socket: &Path, gui_port: u16) -> PathBuf {
     PathBuf::from(format!("{}_{gui_port}", vsock_socket.display()))
 }
 
+/// Derive the host IVSHMEM area descriptor path shared between `vmm-cli` and `hsl-gui`.
+#[must_use]
+pub fn gui_shm_info_path(vsock_socket: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.fb.area", vsock_socket.display()))
+}
+
 /// Non-root Linux guest user identity passed to `hsl-agent` via `hsl.user=<name>:<uid>:<gid>`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GuestUserSpec {
@@ -146,6 +152,7 @@ struct ChildRunningVm {
     child: Child,
     gui_child: Option<Child>,
     gui_socket: Option<PathBuf>,
+    gui_shm_info: Option<PathBuf>,
     addr: SocketAddr,
     endpoint: AgentEndpoint,
     sink: Option<Arc<dyn PortForwardSink>>,
@@ -159,6 +166,9 @@ impl ChildRunningVm {
         }
         if let Some(sock) = self.gui_socket.take() {
             let _ = std::fs::remove_file(sock);
+        }
+        if let Some(shm) = self.gui_shm_info.take() {
+            let _ = std::fs::remove_file(shm);
         }
     }
 }
@@ -220,13 +230,18 @@ impl VmLauncher for VmmCliLauncher {
 
         let mut gui_child: Option<Child> = None;
         let mut gui_socket: Option<PathBuf> = None;
+        let mut gui_shm_info: Option<PathBuf> = None;
         if let (Some(gui_bin), Some(vsock_path)) =
             (self.cfg.gui_binary.as_ref(), self.cfg.vsock_socket.as_ref())
         {
             let gui_sock = gui_vsock_socket_path(vsock_path, self.cfg.gui_port);
+            let shm_info = gui_shm_info_path(vsock_path);
+            let _ = std::fs::remove_file(&shm_info);
             let mut gcmd = Command::new(gui_bin);
             gcmd.arg("--unix")
                 .arg(&gui_sock)
+                .arg("--shm-area-file")
+                .arg(&shm_info)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::inherit());
@@ -248,6 +263,7 @@ impl VmLauncher for VmmCliLauncher {
             }
             gui_child = Some(gchild);
             gui_socket = Some(gui_sock);
+            gui_shm_info = Some(shm_info);
         }
         let mut cmdline = format!(
             "console=ttyS0 root=/dev/vda rw init={} reboot=k panic=1 pci=conf1",
@@ -279,6 +295,9 @@ impl VmLauncher for VmmCliLauncher {
         }
         if let Some(vsock) = self.cfg.vsock_socket.as_ref() {
             cmd.arg("--vsock").arg(vsock);
+        }
+        if let Some(shm_info) = gui_shm_info.as_ref() {
+            cmd.arg("--gui-shm-info").arg(shm_info);
         }
         if self.cfg.enable_balloon {
             cmd.arg("--balloon");
@@ -348,6 +367,7 @@ impl VmLauncher for VmmCliLauncher {
             child,
             gui_child,
             gui_socket,
+            gui_shm_info,
             addr,
             endpoint,
             sink,

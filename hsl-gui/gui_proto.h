@@ -24,6 +24,7 @@ constexpr uint8_t kTagWindowTitle = 0x03;
 constexpr uint8_t kTagWindowFrame = 0x04;
 constexpr uint8_t kTagWindowDestroy = 0x05;
 constexpr uint8_t kTagClipboardSet = 0x06;
+constexpr uint8_t kTagWindowFrameShm = 0x07;
 
 constexpr uint8_t kTagHelloAck = 0x81;
 constexpr uint8_t kTagWindowConfigure = 0x82;
@@ -36,6 +37,7 @@ constexpr uint8_t kTagPointerWheel = 0x88;
 constexpr uint8_t kTagKeyEvent = 0x89;
 constexpr uint8_t kTagClipboardUpdate = 0x8A;
 constexpr uint8_t kTagKeymap = 0x8B;
+constexpr uint8_t kTagFrameAck = 0x8C;
 
 constexpr uint32_t kBtnLeft = 0x110;
 constexpr uint32_t kBtnRight = 0x111;
@@ -52,6 +54,8 @@ struct GuestMsg {
     uint32_t damage_w = 0;
     uint32_t damage_h = 0;
     uint32_t stride = 0;
+    uint32_t shm_offset = 0;
+    uint32_t seq = 0;
     std::string title;
     std::string app_id;
     std::vector<uint8_t> pixels;
@@ -182,6 +186,22 @@ inline bool DecodeGuestPayload(const uint8_t* data, size_t len, GuestMsg& out) {
             return r.ReadU32(out.window_id) && r.AtEnd();
         case kTagClipboardSet:
             return r.ReadString(out.title, kMaxGuiStringLen * 16u) && r.AtEnd();
+        case kTagWindowFrameShm: {
+            if (!r.ReadU32(out.window_id) || !r.ReadU32(out.width) || !r.ReadU32(out.height)
+                || !r.ReadU32(out.damage_x) || !r.ReadU32(out.damage_y)
+                || !r.ReadU32(out.damage_w) || !r.ReadU32(out.damage_h)
+                || !r.ReadU32(out.stride) || !r.ReadU32(out.shm_offset)
+                || !r.ReadU32(out.seq)) {
+                return false;
+            }
+            if (out.width > kMaxGuiDim || out.height > kMaxGuiDim) return false;
+            uint64_t end_x = static_cast<uint64_t>(out.damage_x) + out.damage_w;
+            uint64_t end_y = static_cast<uint64_t>(out.damage_y) + out.damage_h;
+            if (end_x > out.width || end_y > out.height) return false;
+            uint64_t min_stride = static_cast<uint64_t>(out.damage_w) * 4u;
+            if (out.damage_h > 0 && out.stride < min_stride) return false;
+            return r.AtEnd();
+        }
         default:
             return false;
     }
@@ -233,6 +253,10 @@ inline bool EncodeHostPayload(const HostMsg& msg, std::vector<uint8_t>& out) {
             return PushString(out, msg.text, kMaxGuiStringLen * 16u);
         case kTagKeymap:
             return PushString(out, msg.text, kMaxGuiKeymapLen);
+        case kTagFrameAck:
+            PushU32(out, msg.window_id);
+            PushU32(out, msg.code);
+            return true;
         default:
             return false;
     }

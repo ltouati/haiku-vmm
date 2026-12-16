@@ -81,6 +81,10 @@ struct Args {
     #[arg(long)]
     gdb_port: Option<u16>,
 
+    /// Optional path to write `<haiku_area_id> <size>` for zero-copy 32 MiB IVSHMEM GUI framebuffer
+    #[arg(long)]
+    gui_shm_info: Option<PathBuf>,
+
     /// Wait for GDB connection before starting VCPU
     #[arg(long)]
     wait_for_gdb: bool,
@@ -259,6 +263,13 @@ fn main() -> anyhow::Result<()> {
             vsock_path.display()
         );
         guest = guest.with_vsock(vsock_path);
+    }
+    if let Some(shm_info) = args.gui_shm_info {
+        println!(
+            "IVSHMEM GUI FB: enabled (32 MiB PCI BAR2 @ 0xE4000000, info='{}')",
+            shm_info.display()
+        );
+        guest = guest.with_gui_shm_info(shm_info);
     }
     let (guest_mem, mut vcpus) = guest.load(&mut machine)?;
 

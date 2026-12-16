@@ -2,6 +2,7 @@ pub mod acpi_pm;
 pub mod cmos;
 pub mod i8042;
 pub mod ioapic;
+pub mod ivshmem;
 pub mod lapic;
 pub mod pci;
 pub mod pic;

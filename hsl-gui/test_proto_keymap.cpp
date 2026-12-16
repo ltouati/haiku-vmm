@@ -108,6 +108,33 @@ int main() {
     assert(km_wire.size() == 1u + 4u + xkb.size());
     assert(km_wire[0] == kTagKeymap);
 
+    // Verify kTagWindowFrameShm decode & kTagFrameAck encode
+    std::vector<uint8_t> shm_pkt;
+    shm_pkt.push_back(kTagWindowFrameShm);
+    PushU32(shm_pkt, 7);          // window_id
+    PushU32(shm_pkt, 1920);       // width
+    PushU32(shm_pkt, 1080);       // height
+    PushU32(shm_pkt, 10);         // dx
+    PushU32(shm_pkt, 20);         // dy
+    PushU32(shm_pkt, 640);        // dw
+    PushU32(shm_pkt, 360);        // dh
+    PushU32(shm_pkt, 640u * 4u);  // stride
+    PushU32(shm_pkt, 8u * 1024u * 1024u);  // shm_offset
+    PushU32(shm_pkt, 99);         // seq
+    GuestMsg shm_parsed;
+    assert(DecodeGuestPayload(shm_pkt.data(), shm_pkt.size(), shm_parsed));
+    assert(shm_parsed.tag == kTagWindowFrameShm);
+    assert(shm_parsed.window_id == 7 && shm_parsed.shm_offset == 8u * 1024u * 1024u);
+    assert(shm_parsed.seq == 99);
+
+    HostMsg fack;
+    fack.tag = kTagFrameAck;
+    fack.window_id = 7;
+    fack.code = 99;
+    std::vector<uint8_t> fack_wire;
+    assert(EncodeHostPayload(fack, fack_wire));
+    assert(fack_wire.size() == 9u && fack_wire[0] == kTagFrameAck);
+
     // 2. Guest WindowFrame decode + strict bounds validation
     std::vector<uint8_t> good;
     good.push_back(kTagWindowFrame);

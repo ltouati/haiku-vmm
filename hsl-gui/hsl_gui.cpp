@@ -15,6 +15,7 @@
 #include <InterfaceDefs.h>
 #include <Message.h>
 #include <Messenger.h>
+#include <OS.h>
 #include <Screen.h>
 #include <View.h>
 #include <Window.h>
@@ -48,6 +49,7 @@ using namespace hsl_gui;
 constexpr uint32_t kMsgCreateWindow = 'HCRE';
 constexpr uint32_t kMsgTitleWindow = 'HTIT';
 constexpr uint32_t kMsgFrameWindow = 'HFRM';
+constexpr uint32_t kMsgFrameShmWindow = 'HSHM';
 constexpr uint32_t kMsgDestroyWindow = 'HDES';
 constexpr uint32_t kMsgDestroyAll = 'HDAL';
 constexpr uint32_t kMsgClipboardSet = 'HCLP';
@@ -183,13 +185,22 @@ public:
         uint8_t* dst_base = static_cast<uint8_t*>(bitmap_->Bits());
         int32 dst_bpr = bitmap_->BytesPerRow();
         size_t copy_bytes = static_cast<size_t>(dw) * 4u;
-        for (uint32_t row = 0; row < dh; ++row) {
-            size_t src_off = static_cast<size_t>(row) * src_stride;
-            if (src_off + copy_bytes > pixel_len) break;
+        size_t total_copy = copy_bytes * static_cast<size_t>(dh);
+        if (dx == 0 && dw == bmp_w_ && dst_bpr > 0
+            && src_stride == static_cast<uint32_t>(dst_bpr)
+            && copy_bytes == src_stride && total_copy <= pixel_len) {
             uint8_t* dst_row = dst_base
-                + static_cast<size_t>(dy + row) * static_cast<size_t>(dst_bpr)
-                + static_cast<size_t>(dx) * 4u;
-            std::memcpy(dst_row, pixels + src_off, copy_bytes);
+                + static_cast<size_t>(dy) * static_cast<size_t>(dst_bpr);
+            std::memcpy(dst_row, pixels, total_copy);
+        } else {
+            for (uint32_t row = 0; row < dh; ++row) {
+                size_t src_off = static_cast<size_t>(row) * src_stride;
+                if (src_off + copy_bytes > pixel_len) break;
+                uint8_t* dst_row = dst_base
+                    + static_cast<size_t>(dy + row) * static_cast<size_t>(dst_bpr)
+                    + static_cast<size_t>(dx) * 4u;
+                std::memcpy(dst_row, pixels + src_off, copy_bytes);
+            }
         }
 
         BRect dirty(static_cast<float>(dx), static_cast<float>(dy),
@@ -473,10 +484,11 @@ struct FramePayload {
 
 class HslGuiApp : public BApplication {
 public:
-    HslGuiApp(std::string unix_path, uint16_t tcp_port)
+    HslGuiApp(std::string unix_path, uint16_t tcp_port, std::string shm_area_file)
         : BApplication("application/x-vnd.HSL-GuiBridge"),
           unix_path_(std::move(unix_path)),
           tcp_port_(tcp_port),
+          shm_area_file_(std::move(shm_area_file)),
           sender_(std::make_shared<HostSender>()) {
         gAppInstance.store(this);
     }
@@ -484,6 +496,7 @@ public:
     ~HslGuiApp() override {
         gAppInstance.store(nullptr);
         StopServer();
+        DetachShmArea();
     }
 
     void ReadyToRun() override {
@@ -543,6 +556,43 @@ public:
                         fp->stride, fp->pixels.data(), fp->pixels.size());
                     it->second->UnlockLooper();
                 }
+                HostMsg ack;
+                ack.tag = kTagFrameAck;
+                ack.window_id = fp->window_id;
+                ack.code = 0;
+                sender_->Send(ack);
+                return;
+            }
+            case kMsgFrameShmWindow: {
+                uint32_t wid = static_cast<uint32_t>(msg->GetUInt32("wid", 0));
+                uint32_t w = static_cast<uint32_t>(msg->GetUInt32("w", 0));
+                uint32_t h = static_cast<uint32_t>(msg->GetUInt32("h", 0));
+                uint32_t dx = static_cast<uint32_t>(msg->GetUInt32("dx", 0));
+                uint32_t dy = static_cast<uint32_t>(msg->GetUInt32("dy", 0));
+                uint32_t dw = static_cast<uint32_t>(msg->GetUInt32("dw", 0));
+                uint32_t dh = static_cast<uint32_t>(msg->GetUInt32("dh", 0));
+                uint32_t stride = static_cast<uint32_t>(msg->GetUInt32("stride", 0));
+                uint32_t shm_off = static_cast<uint32_t>(msg->GetUInt32("off", 0));
+                uint32_t seq = static_cast<uint32_t>(msg->GetUInt32("seq", 0));
+                std::atomic_thread_fence(std::memory_order_acquire);
+                const uint8_t* base = shm_ptr_.load(std::memory_order_acquire);
+                size_t total_sz = shm_size_.load(std::memory_order_acquire);
+                uint64_t need = static_cast<uint64_t>(shm_off)
+                    + static_cast<uint64_t>(stride) * dh;
+                if (base != nullptr && need <= total_sz) {
+                    auto it = windows_.find(wid);
+                    if (it != windows_.end() && it->second->LockLooper()) {
+                        it->second->SurfaceView()->ApplyFrame(
+                            w, h, dx, dy, dw, dh, stride,
+                            base + shm_off, total_sz - shm_off);
+                        it->second->UnlockLooper();
+                    }
+                }
+                HostMsg ack;
+                ack.tag = kTagFrameAck;
+                ack.window_id = wid;
+                ack.code = seq;
+                sender_->Send(ack);
                 return;
             }
             case kMsgDestroyWindow: {
@@ -679,6 +729,12 @@ private:
         }
         sender_->SetFd(fd);
         SyncHostKeymap(true);
+        TryAttachShmArea();
+        HostMsg cap;
+        cap.tag = kTagFrameAck;
+        cap.window_id = 0;
+        cap.code = static_cast<uint32_t>(shm_size_.load(std::memory_order_acquire));
+        sender_->Send(cap);
 
         while (!gStopRequested.load()) {
             GuestMsg msg;
@@ -718,6 +774,21 @@ private:
                     if (self.SendMessage(&m) == B_OK) {
                         fp.release();
                     }
+                    break;
+                }
+                case kTagWindowFrameShm: {
+                    BMessage m(kMsgFrameShmWindow);
+                    m.AddUInt32("wid", msg.window_id);
+                    m.AddUInt32("w", msg.width);
+                    m.AddUInt32("h", msg.height);
+                    m.AddUInt32("dx", msg.damage_x);
+                    m.AddUInt32("dy", msg.damage_y);
+                    m.AddUInt32("dw", msg.damage_w);
+                    m.AddUInt32("dh", msg.damage_h);
+                    m.AddUInt32("stride", msg.stride);
+                    m.AddUInt32("off", msg.shm_offset);
+                    m.AddUInt32("seq", msg.seq);
+                    self.SendMessage(&m);
                     break;
                 }
                 case kTagWindowDestroy: {
@@ -760,6 +831,40 @@ private:
         }
     }
 
+    void TryAttachShmArea() {
+        if (shm_area_file_.empty() || shm_ptr_.load(std::memory_order_acquire) != nullptr) {
+            return;
+        }
+        FILE* f = std::fopen(shm_area_file_.c_str(), "r");
+        if (f == nullptr) return;
+        int32 source_id = -1;
+        unsigned long long sz = 0;
+        int parsed = std::fscanf(f, "%d %llu", &source_id, &sz);
+        std::fclose(f);
+        if (parsed != 2 || source_id < 0 || sz < 4096 || sz > (256ull * 1024ull * 1024ull)) {
+            return;
+        }
+        void* cloned_addr = nullptr;
+        area_id aid = ::clone_area("hsl_gui_fb", &cloned_addr, B_ANY_ADDRESS,
+                                   B_READ_AREA, static_cast<area_id>(source_id));
+        if (aid < 0 || cloned_addr == nullptr) {
+            std::fprintf(stderr, "hsl-gui: clone_area(%d) failed: %d\n", source_id, aid);
+            return;
+        }
+        shm_area_ = aid;
+        shm_size_.store(static_cast<size_t>(sz), std::memory_order_release);
+        shm_ptr_.store(static_cast<const uint8_t*>(cloned_addr), std::memory_order_release);
+    }
+
+    void DetachShmArea() {
+        shm_ptr_.store(nullptr, std::memory_order_release);
+        shm_size_.store(0, std::memory_order_release);
+        if (shm_area_ >= 0) {
+            ::delete_area(shm_area_);
+            shm_area_ = -1;
+        }
+    }
+
     void SyncHostKeymap(bool force) {
         std::string xkb = BuildCurrentHaikuXkbKeymap();
         if (xkb.empty() || xkb.size() > kMaxGuiKeymapLen) return;
@@ -776,9 +881,13 @@ private:
 
     std::string unix_path_;
     uint16_t tcp_port_ = kDefaultGuiPort;
+    std::string shm_area_file_;
     int listen_fd_ = -1;
     uint32_t screen_w_ = 1920;
     uint32_t screen_h_ = 1080;
+    area_id shm_area_ = -1;
+    std::atomic<const uint8_t*> shm_ptr_{nullptr};
+    std::atomic<size_t> shm_size_{0};
     std::shared_ptr<HostSender> sender_;
     std::thread server_thread_;
     std::unordered_map<uint32_t, HslGuestWindow*> windows_;
@@ -790,6 +899,7 @@ private:
 
 int main(int argc, char** argv) {
     std::string unix_path;
+    std::string shm_area_file;
     uint16_t tcp_port = hsl_gui::kDefaultGuiPort;
 
     for (int i = 1; i < argc; ++i) {
@@ -797,8 +907,10 @@ int main(int argc, char** argv) {
             unix_path = argv[++i];
         } else if (std::strcmp(argv[i], "--tcp") == 0 && i + 1 < argc) {
             tcp_port = static_cast<uint16_t>(std::atoi(argv[++i]));
+        } else if (std::strcmp(argv[i], "--shm-area-file") == 0 && i + 1 < argc) {
+            shm_area_file = argv[++i];
         } else if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
-            std::printf("Usage: hsl-gui [--unix <socket_path> | --tcp <port>]\n");
+            std::printf("Usage: hsl-gui [--unix <socket_path> | --tcp <port>] [--shm-area-file <path>]\n");
             return 0;
         }
     }
@@ -807,7 +919,7 @@ int main(int argc, char** argv) {
     ::signal(SIGTERM, SignalHandler);
     ::signal(SIGPIPE, SIG_IGN);
 
-    HslGuiApp app(std::move(unix_path), tcp_port);
+    HslGuiApp app(std::move(unix_path), tcp_port, std::move(shm_area_file));
     app.Run();
     return 0;
 }
