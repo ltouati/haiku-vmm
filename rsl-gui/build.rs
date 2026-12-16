@@ -4,10 +4,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn haiku_devel_headers(nvmm: &str) -> Vec<String> {
-    let devel_hdr = format!(
+fn resolve_devel_headers_root(nvmm: &str) -> String {
+    let direct = format!("{nvmm}/develop/headers");
+    if Path::new(&direct).is_dir() {
+        return direct;
+    }
+    format!(
         "{nvmm}/generated.x86_64/objects/haiku/x86_64/packaging/packages_build/regular/hpkg_-haiku_devel.hpkg/contents/develop/headers"
-    );
+    )
+}
+
+fn haiku_devel_headers(nvmm: &str) -> Vec<String> {
+    let devel_hdr = resolve_devel_headers_root(nvmm);
     [
         "",
         "/os",
@@ -28,6 +36,24 @@ fn haiku_devel_headers(nvmm: &str) -> Vec<String> {
     .iter()
     .map(|sub| format!("{devel_hdr}{sub}"))
     .collect()
+}
+
+fn resolve_lib_dirs(nvmm: &str) -> (String, String, Option<String>) {
+    let direct_devel = format!("{nvmm}/develop/lib");
+    let direct_sys = format!("{nvmm}/lib");
+    if Path::new(&direct_devel).is_dir() && Path::new(&direct_sys).is_dir() {
+        return (direct_devel, direct_sys, None);
+    }
+    let devel_lib = format!(
+        "{nvmm}/generated.x86_64/objects/haiku/x86_64/packaging/packages_build/regular/hpkg_-haiku_devel.hpkg/contents/develop/lib"
+    );
+    let sys_lib = format!(
+        "{nvmm}/generated.x86_64/objects/haiku/x86_64/packaging/packages_build/regular/hpkg_-haiku.hpkg/contents/lib"
+    );
+    let gcc_lib = format!(
+        "{nvmm}/generated.x86_64/build_packages/gcc_syslibs-13.3.0_2023_08_10-6-x86_64/lib"
+    );
+    (devel_lib, sys_lib, Some(gcc_lib))
 }
 
 fn find_profile_dir(out_dir: &Path) -> Option<PathBuf> {
@@ -79,7 +105,13 @@ fn main() {
     } else if is_native_haiku {
         "g++".to_owned()
     } else {
-        format!("{nvmm}/generated.x86_64/cross-tools-x86_64/bin/x86_64-unknown-haiku-g++")
+        let local_cross =
+            format!("{nvmm}/generated.x86_64/cross-tools-x86_64/bin/x86_64-unknown-haiku-g++");
+        if Path::new(&local_cross).is_file() {
+            local_cross
+        } else {
+            "x86_64-unknown-haiku-g++".to_owned()
+        }
     };
 
     // 1. Compile native/be_shim.cpp -> libbe_shim.a (RTTI enabled — required by libbe.so!).
@@ -114,7 +146,13 @@ fn main() {
     } else if is_native_haiku {
         "ar".to_owned()
     } else {
-        format!("{nvmm}/generated.x86_64/cross-tools-x86_64/bin/x86_64-unknown-haiku-ar")
+        let local_ar =
+            format!("{nvmm}/generated.x86_64/cross-tools-x86_64/bin/x86_64-unknown-haiku-ar");
+        if Path::new(&local_ar).is_file() {
+            local_ar
+        } else {
+            "x86_64-unknown-haiku-ar".to_owned()
+        }
     };
 
     let ar_status = Command::new(ar_bin)
@@ -149,20 +187,16 @@ fn main() {
         for dir in haiku_devel_headers(&nvmm) {
             tray_cxx.arg("-idirafter").arg(dir);
         }
-        let devel_lib = format!(
-            "{nvmm}/generated.x86_64/objects/haiku/x86_64/packaging/packages_build/regular/hpkg_-haiku_devel.hpkg/contents/develop/lib"
-        );
-        let sys_lib = format!(
-            "{nvmm}/generated.x86_64/objects/haiku/x86_64/packaging/packages_build/regular/hpkg_-haiku.hpkg/contents/lib"
-        );
-        let gcc_lib = format!(
-            "{nvmm}/generated.x86_64/build_packages/gcc_syslibs-13.3.0_2023_08_10-6-x86_64/lib"
-        );
+        let (devel_lib, sys_lib, gcc_lib) = resolve_lib_dirs(&nvmm);
         tray_cxx
             .arg(format!("-B{devel_lib}"))
             .arg(format!("-L{devel_lib}"))
-            .arg(format!("-L{sys_lib}"))
-            .arg(format!("-L{gcc_lib}"));
+            .arg(format!("-L{sys_lib}"));
+        if let Some(ref g) = gcc_lib
+            && Path::new(g).is_dir()
+        {
+            tray_cxx.arg(format!("-L{g}"));
+        }
     }
     tray_cxx.args(["-lbe", "-lroot", "-lstdc++"]);
     let tray_status = tray_cxx

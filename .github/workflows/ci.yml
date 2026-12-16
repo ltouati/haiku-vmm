@@ -59,3 +59,59 @@ jobs:
             echo "::error::cargo clippy failed: ${SUMMARY}"
             exit 1
           fi
+
+  package-renku-x86_64:
+    name: Build & Publish RenkuOS x86_64 .hpkg
+    needs: test-and-lint
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/renkuos/cross-compiler:x86_64-33d46bf5c300bd34cd07c596431e4545c754ac03
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust nightly (build-std) & musl target
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends musl-tools
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --default-toolchain nightly --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustup" component add rust-src
+          "$HOME/.cargo/bin/rustup" target add x86_64-unknown-linux-musl
+
+      - name: Build static Linux guest agent (rsl-agent)
+        run: |
+          set -euo pipefail
+          cargo build --release -p rsl-agent --target x86_64-unknown-linux-musl
+
+      - name: Cross-compile RSL host binaries for RenkuOS x86_64
+        env:
+          RENKU_SYSROOT: /system
+          HAIKU_GXX: /bin/x86_64-unknown-haiku-g++
+          HAIKU_AR: /bin/x86_64-unknown-haiku-ar
+        run: |
+          set -euo pipefail
+          RUSTFLAGS="-C linker=x86_64-unknown-haiku-gcc -C link-arg=-B/system/develop/lib -C link-arg=-L/system/develop/lib -C link-arg=-L/system/lib -C link-arg=-Wl,-rpath-link,/system/lib -C link-arg=-lroot -C link-arg=-lnetwork -C link-arg=-lbsd" \
+          cargo build --release -Z build-std=std,panic_abort \
+            --target x86_64-unknown-haiku \
+            -p vmm-cli -p rsl -p rsl-gui --bins
+
+      - name: Package RenkuOS .hpkg & SHA-256 checksum
+        env:
+          RENKU_SYSROOT: /system
+        run: |
+          set -euo pipefail
+          python3 packaging/build_hpkg.py --no-kernel --output target/rsl-0.1.0-1-x86_64.hpkg
+          (cd target && sha256sum rsl-0.1.0-1-x86_64.hpkg > rsl-0.1.0-1-x86_64.hpkg.sha256)
+          cat target/rsl-0.1.0-1-x86_64.hpkg.sha256
+
+      - name: Upload RenkuOS x86_64 .hpkg artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rsl-renku-x86_64-hpkg
+          path: |
+            target/rsl-0.1.0-1-x86_64.hpkg
+            target/rsl-0.1.0-1-x86_64.hpkg.sha256
+          if-no-files-found: error
