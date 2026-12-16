@@ -20,8 +20,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use rsl_proto::{
-    DEFAULT_TUNNEL_PORT, RSL_LOCAL_DOMAIN, RouteEntry, encode_tunnel_open, is_valid_route_name,
-    update_managed_hosts,
+    ActiveRouteInfo, DEFAULT_TUNNEL_PORT, RSL_LOCAL_DOMAIN, RouteEntry, encode_tunnel_open,
+    is_valid_route_name, update_managed_hosts,
 };
 
 use crate::RouteSink;
@@ -423,6 +423,8 @@ struct RouterState {
     active_aliases: HashSet<Ipv4Addr>,
     /// Currently running per-(host_ip, port) TCP listeners.
     listeners: BTreeMap<(Ipv4Addr, u16), ActiveListener>,
+    /// Latest active route snapshot for `rsl --routes`.
+    snapshot: Vec<ActiveRouteInfo>,
     /// Next sequential fallback IP in `127.17.1.1..127.17.254.254`.
     next_fallback_seq: u16,
 }
@@ -433,6 +435,7 @@ impl RouterState {
             id_to_ip: HashMap::new(),
             active_aliases: HashSet::new(),
             listeners: BTreeMap::new(),
+            snapshot: Vec::new(),
             next_fallback_seq: 1,
         }
     }
@@ -633,6 +636,7 @@ impl RouteSink for RouteManager {
         let mut desired_aliases: HashSet<Ipv4Addr> = HashSet::new();
         let mut desired_listeners: BTreeMap<(Ipv4Addr, u16), [u8; 4]> = BTreeMap::new();
         let mut host_entries: Vec<([u8; 4], Vec<String>)> = Vec::new();
+        let mut next_snapshot: Vec<ActiveRouteInfo> = Vec::new();
 
         for route in routes {
             let host_ip = st.allocate_ip(&route.id, route.target_ip);
@@ -653,13 +657,22 @@ impl RouteSink for RouteManager {
                 }
             }
             if !fqdns.is_empty() {
-                host_entries.push((host_ip.octets(), fqdns));
+                host_entries.push((host_ip.octets(), fqdns.clone()));
             }
+            let mut active_ports = Vec::new();
             for &port in &route.ports {
                 if port != 0 {
                     desired_listeners.insert((host_ip, port), route.target_ip);
+                    active_ports.push(port);
                 }
             }
+            next_snapshot.push(ActiveRouteInfo {
+                id: route.id.clone(),
+                fqdns,
+                host_ip: host_ip.octets(),
+                target_ip: route.target_ip,
+                ports: active_ports,
+            });
         }
 
         // 1. Stop listeners no longer present or whose guest target IP changed.
@@ -717,7 +730,8 @@ impl RouteSink for RouteManager {
             }
         }
 
-        // 4. Sync managed hosts block cleanly.
+        // 4. Sync managed hosts block cleanly and publish snapshot.
+        st.snapshot = next_snapshot;
         self.write_hosts_file(&host_entries);
     }
 
@@ -736,7 +750,15 @@ impl RouteSink for RouteManager {
             let _ = self.loopback.remove_alias(ip);
         }
         st.id_to_ip.clear();
+        st.snapshot.clear();
         self.write_hosts_file(&[]);
+    }
+
+    fn snapshot_routes(&self) -> Vec<ActiveRouteInfo> {
+        self.state
+            .lock()
+            .map(|st| st.snapshot.clone())
+            .unwrap_or_default()
     }
 }
 

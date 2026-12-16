@@ -725,6 +725,18 @@ fn handle_client(mut reader: UnixStream, daemon: Arc<DaemonInner>) {
                     let _ = write_frame(&mut *w, &resp);
                 }
             }
+            Frame::ListRoutes => {
+                let routes = daemon
+                    .vm_state
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().and_then(|a| a.vm.route_sink()))
+                    .map(|rs| rs.snapshot_routes())
+                    .unwrap_or_default();
+                if let Ok(mut w) = client_writer.lock() {
+                    let _ = write_frame(&mut *w, &Frame::RoutesList { routes });
+                }
+            }
             Frame::VmSetConfig {
                 config,
                 restart_if_running,

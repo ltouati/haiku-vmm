@@ -40,7 +40,19 @@ const TAG_VM_STATUS: u8 = 0x11;
 const TAG_VM_SET_CONFIG: u8 = 0x12;
 const TAG_SWITCH_DISTRO: u8 = 0x13;
 const TAG_ROUTES_UPDATE: u8 = 0x14;
+const TAG_LIST_ROUTES: u8 = 0x15;
+const TAG_ROUTES_LIST: u8 = 0x16;
 const MAX_DISTRO_LIST: usize = 64;
+
+/// Active host-routed `*.rsl.local` entry returned by `rsld` for `rsl --routes`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveRouteInfo {
+    pub id: String,
+    pub fqdns: Vec<String>,
+    pub host_ip: [u8; 4],
+    pub target_ip: [u8; 4],
+    pub ports: Vec<u16>,
+}
 
 /// A routable guest service endpoint (either `"vm"` for the Linux VM itself, or a
 /// running Docker container) exposed under `*.rsl.local` on RenkuOS and inside Linux.
@@ -326,6 +338,12 @@ pub enum Frame {
     RoutesUpdate {
         routes: Vec<RouteEntry>,
     },
+    /// Query `rsld` for all currently active `*.rsl.local` routes (`rsl --routes`).
+    ListRoutes,
+    /// Snapshot of currently active `*.rsl.local` routes served by `rsld`.
+    RoutesList {
+        routes: Vec<ActiveRouteInfo>,
+    },
 }
 
 fn invalid_data(msg: impl Into<String>) -> io::Error {
@@ -531,6 +549,41 @@ pub fn encode_frame(frame: &Frame) -> io::Result<Vec<u8>> {
                 for &port in &route.ports {
                     if port == 0 {
                         return Err(invalid_data("route port cannot be 0"));
+                    }
+                    out.extend_from_slice(&port.to_le_bytes());
+                }
+            }
+        }
+        Frame::ListRoutes => out.push(TAG_LIST_ROUTES),
+        Frame::RoutesList { routes } => {
+            if routes.len() > MAX_ROUTES {
+                return Err(invalid_data("routes list exceeds MAX_ROUTES"));
+            }
+            out.push(TAG_ROUTES_LIST);
+            out.extend_from_slice(&(routes.len() as u16).to_le_bytes());
+            for route in routes {
+                if route.id.is_empty()
+                    || route.id.len() > 64
+                    || route.id.contains('\0')
+                    || route.fqdns.len() > MAX_ROUTE_NAMES
+                    || route.ports.len() > MAX_ROUTE_PORTS
+                {
+                    return Err(invalid_data("invalid active route info bounds"));
+                }
+                push_str(&mut out, &route.id)?;
+                out.extend_from_slice(&(route.fqdns.len() as u16).to_le_bytes());
+                for fqdn in &route.fqdns {
+                    if !is_valid_route_name(fqdn) {
+                        return Err(invalid_data("invalid active route fqdn"));
+                    }
+                    push_str(&mut out, fqdn)?;
+                }
+                out.extend_from_slice(&route.host_ip);
+                out.extend_from_slice(&route.target_ip);
+                out.extend_from_slice(&(route.ports.len() as u16).to_le_bytes());
+                for &port in &route.ports {
+                    if port == 0 {
+                        return Err(invalid_data("active route port cannot be 0"));
                     }
                     out.extend_from_slice(&port.to_le_bytes());
                 }
@@ -849,6 +902,56 @@ pub fn decode_frame(payload: &[u8]) -> io::Result<Frame> {
                 });
             }
             Frame::RoutesUpdate { routes }
+        }
+        TAG_LIST_ROUTES => Frame::ListRoutes,
+        TAG_ROUTES_LIST => {
+            let count = usize::from(r.read_u16()?);
+            if count > MAX_ROUTES {
+                return Err(invalid_data("routes list exceeds MAX_ROUTES"));
+            }
+            let mut routes = Vec::with_capacity(count);
+            for _ in 0..count {
+                let id = r.read_str()?;
+                if id.is_empty() || id.len() > 64 || id.contains('\0') {
+                    return Err(invalid_data("invalid active route id"));
+                }
+                let fqdn_count = usize::from(r.read_u16()?);
+                if fqdn_count > MAX_ROUTE_NAMES {
+                    return Err(invalid_data("active route fqdns exceeds MAX_ROUTE_NAMES"));
+                }
+                let mut fqdns = Vec::with_capacity(fqdn_count);
+                for _ in 0..fqdn_count {
+                    let f = r.read_str()?;
+                    if !is_valid_route_name(&f) {
+                        return Err(invalid_data("invalid active route fqdn"));
+                    }
+                    fqdns.push(f);
+                }
+                let hip = r.take(4)?;
+                let host_ip = [hip[0], hip[1], hip[2], hip[3]];
+                let tip = r.take(4)?;
+                let target_ip = [tip[0], tip[1], tip[2], tip[3]];
+                let port_count = usize::from(r.read_u16()?);
+                if port_count > MAX_ROUTE_PORTS {
+                    return Err(invalid_data("active route ports exceeds MAX_ROUTE_PORTS"));
+                }
+                let mut ports = Vec::with_capacity(port_count);
+                for _ in 0..port_count {
+                    let p = r.read_u16()?;
+                    if p == 0 {
+                        return Err(invalid_data("active route port cannot be 0"));
+                    }
+                    ports.push(p);
+                }
+                routes.push(ActiveRouteInfo {
+                    id,
+                    fqdns,
+                    host_ip,
+                    target_ip,
+                    ports,
+                });
+            }
+            Frame::RoutesList { routes }
         }
         other => return Err(invalid_data(format!("unknown frame tag 0x{other:02x}"))),
     };
@@ -1182,6 +1285,16 @@ mod tests {
                         ports: vec![80, 443],
                     },
                 ],
+            },
+            Frame::ListRoutes,
+            Frame::RoutesList {
+                routes: vec![ActiveRouteInfo {
+                    id: "04af9e58b800".into(),
+                    fqdns: vec!["angry_lehmann.rsl.local".into()],
+                    host_ip: [127, 17, 0, 2],
+                    target_ip: [172, 17, 0, 2],
+                    ports: vec![80],
+                }],
             },
         ];
 

@@ -57,6 +57,18 @@ pub struct VmStatusReply {
     pub message: String,
 }
 
+/// Query `rsld` for all currently active `*.rsl.local` VM and Docker container routes.
+pub fn client_list_routes(
+    socket_path: &Path,
+) -> anyhow::Result<Vec<rsl_proto::ActiveRouteInfo>> {
+    let mut s = connect_and_hello(socket_path)?;
+    write_frame(&mut s, &Frame::ListRoutes)?;
+    match read_frame(&mut s)? {
+        Some(Frame::RoutesList { routes }) => Ok(routes),
+        other => anyhow::bail!("Unexpected response to ListRoutes: {other:?}"),
+    }
+}
+
 /// Send a `VmControl` action (`Status`, `Start`, `Stop`, `Pause`, `Resume`, `Restart`) to `rsld`.
 pub fn client_vm_control(
     socket_path: &Path,

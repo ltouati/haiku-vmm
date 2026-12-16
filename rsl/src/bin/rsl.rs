@@ -22,7 +22,8 @@ use rsl::shortcuts::{
 };
 use rsl::{
     DEFAULT_SOCKET_PATH, ExecRequest, client_exec_buffered, client_exec_stdio,
-    client_exec_to_writer, client_ping, client_shutdown, client_switch_distro, client_vm_control,
+    client_exec_to_writer, client_list_routes, client_ping, client_shutdown, client_switch_distro,
+    client_vm_control,
 };
 use rsl_proto::{DEFAULT_HOST_MOUNT, VmControlAction, VmRunState, renku_to_linux_path};
 
@@ -115,6 +116,10 @@ struct Args {
     /// Check `rsld` and VM status & configuration
     #[arg(long)]
     status: bool,
+
+    /// List all active `*.rsl.local` VM and Docker container routes & ports
+    #[arg(long)]
+    routes: bool,
 
     /// Create a RenkuOS Deskbar shortcut named `<NAME>` for the trailing Linux command
     #[arg(long, value_name = "NAME")]
@@ -836,6 +841,56 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         };
+    }
+
+    if args.routes {
+        match client_list_routes(&sock) {
+            Ok(routes) => {
+                if routes.is_empty() {
+                    println!("No active *.rsl.local routes (VM may be stopped).");
+                    return ExitCode::SUCCESS;
+                }
+                println!(
+                    "{:<14} {:<15} {:<15} {:<30} PORTS / URLS",
+                    "TARGET", "RENKU IP", "GUEST IP", "HOSTNAMES"
+                );
+                for r in routes {
+                    let hip = format!(
+                        "{}.{}.{}.{}",
+                        r.host_ip[0], r.host_ip[1], r.host_ip[2], r.host_ip[3]
+                    );
+                    let tip = format!(
+                        "{}.{}.{}.{}",
+                        r.target_ip[0], r.target_ip[1], r.target_ip[2], r.target_ip[3]
+                    );
+                    let names = if r.fqdns.is_empty() {
+                        "-".to_owned()
+                    } else {
+                        r.fqdns.join(", ")
+                    };
+                    let primary = r.fqdns.first().map(String::as_str).unwrap_or(&hip);
+                    let ports_str = if r.ports.is_empty() {
+                        "(no listening TCP ports)".to_owned()
+                    } else {
+                        r.ports
+                            .iter()
+                            .map(|&p| match p {
+                                80 => format!("http://{primary}"),
+                                443 => format!("https://{primary}"),
+                                _ => format!("http://{primary}:{p}"),
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+                    println!("{:<14} {:<15} {:<15} {:<30} {ports_str}", r.id, hip, tip, names);
+                }
+                return ExitCode::SUCCESS;
+            }
+            Err(_) => {
+                eprintln!("rsld is not running ({})", sock.display());
+                return ExitCode::from(1);
+            }
+        }
     }
 
     if args.status {

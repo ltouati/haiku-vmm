@@ -18,8 +18,8 @@ use std::time::Duration;
 use rsl_proto::{VmConfigSnapshot, WinSize};
 
 pub use client::{
-    client_exec_buffered, client_exec_stdio, client_exec_to_writer, client_ping, client_shutdown,
-    client_switch_distro, client_vm_control, client_vm_set_config,
+    client_exec_buffered, client_exec_stdio, client_exec_to_writer, client_list_routes,
+    client_ping, client_shutdown, client_switch_distro, client_vm_control, client_vm_set_config,
 };
 pub use daemon::RslDaemon;
 
@@ -35,6 +35,9 @@ pub trait PortForwardSink: Send + Sync {
 pub trait RouteSink: Send + Sync {
     fn update_routes(&self, distro_name: &str, routes: &[rsl_proto::RouteEntry]);
     fn clear_routes(&self);
+    fn snapshot_routes(&self) -> Vec<rsl_proto::ActiveRouteInfo> {
+        Vec::new()
+    }
 }
 
 /// Transport endpoint used by `RslDaemon` to reach `rsl-agent` inside the Linux VM.

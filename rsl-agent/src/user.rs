@@ -221,6 +221,7 @@ pub fn ensure_user_in_root(root: &Path, spec: &GuestUser) -> io::Result<GuestUse
     }
     let _ = add_user_to_group_line(&group_path, "sudo", &spec.name);
     let _ = add_user_to_group_line(&group_path, "wheel", &spec.name);
+    let _ = add_user_to_group_line(&group_path, "docker", &spec.name);
 
     // 2. Ensure user in /etc/passwd (avoid UID collision if another account owns spec.uid).
     let passwd_path = etc_dir.join("passwd");
@@ -313,13 +314,19 @@ pub fn resolve_session_user(
         .map(|(_, v)| v.trim());
 
     match override_user {
-        Some("") | None => Ok(default_user.cloned()),
+        Some("") | None => Ok(default_user.map(|def| {
+            let mut u = def.clone();
+            u.supp_gids = lookup_supplementary_gids(root, &u.name, u.gid);
+            u
+        })),
         Some("root") | Some("0") => Ok(None),
         Some(name) => {
             if let Some(def) = default_user
                 && def.name == name
             {
-                return Ok(Some(def.clone()));
+                let mut u = def.clone();
+                u.supp_gids = lookup_supplementary_gids(root, &u.name, u.gid);
+                return Ok(Some(u));
             }
             lookup_passwd_user(root, name).map(Some).ok_or_else(|| {
                 io::Error::new(
@@ -409,6 +416,14 @@ mod tests {
             resolve_session_user(root, Some(&created), &[]).unwrap(),
             Some(created.clone())
         );
+
+        // Live /etc/group refresh: adding `user` to `docker` group after boot is picked up immediately.
+        append_line(&root.join("etc/group"), "docker:x:999:user").unwrap();
+        let refreshed = resolve_session_user(root, Some(&created), &[])
+            .unwrap()
+            .expect("resolved user");
+        assert!(refreshed.supp_gids.contains(&999));
+
         assert_eq!(
             resolve_session_user(
                 root,
