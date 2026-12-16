@@ -10,7 +10,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use rsl_proto::{
-    Frame, PROTOCOL_VERSION, VmConfigSnapshot, VmControlAction, VmRunState, read_frame, write_frame,
+    ActiveRouteInfo, Frame, PROTOCOL_VERSION, VmConfigSnapshot, VmControlAction, VmRunState,
+    read_frame, write_frame,
 };
 
 /// Live status snapshot pushed to the Deskbar tray replicant and the Configuration Popup.
@@ -20,6 +21,7 @@ pub struct VmStatusSnapshot {
     pub config: VmConfigSnapshot,
     pub busy_message: Option<String>,
     pub notice_message: Option<String>,
+    pub routes: Vec<ActiveRouteInfo>,
 }
 
 impl Default for VmStatusSnapshot {
@@ -29,8 +31,48 @@ impl Default for VmStatusSnapshot {
             config: VmConfigSnapshot::default(),
             busy_message: None,
             notice_message: None,
+            routes: Vec::new(),
         }
     }
+}
+
+/// Format active routes as newline-separated `display_label\turl` rows for the Deskbar
+/// Routes tab. Clicking any row opens `url` in RenkuOS's default web browser.
+#[must_use]
+pub fn format_routes_spec(routes: &[ActiveRouteInfo]) -> String {
+    let mut lines = Vec::new();
+    for r in routes {
+        let primary_host = match r.fqdns.first() {
+            Some(h) if !h.is_empty() => h.as_str(),
+            _ => continue,
+        };
+        let ip = format!(
+            "{}.{}.{}.{}",
+            r.host_ip[0], r.host_ip[1], r.host_ip[2], r.host_ip[3]
+        );
+        let tag = if r.id == "vm" { "VM" } else { "Container" };
+        if r.ports.is_empty() {
+            continue;
+        }
+        // Show HTTPS first when port 443 is active, then HTTP (80), then any other ports.
+        let mut ordered_ports = r.ports.clone();
+        ordered_ports.sort_by_key(|&p| match p {
+            443 => (0u8, p),
+            80 => (1u8, p),
+            _ => (2u8, p),
+        });
+        ordered_ports.dedup();
+        for port in ordered_ports {
+            let url = match port {
+                443 => format!("https://{primary_host}"),
+                80 => format!("http://{primary_host}"),
+                p => format!("http://{primary_host}:{p}"),
+            };
+            let label = format!("{url}   [{tag} · {ip}]");
+            lines.push(format!("{label}\t{url}"));
+        }
+    }
+    lines.join("\n")
 }
 
 /// Sink implemented by the platform backend (`RenkuBackend` or mock in tests) to receive
@@ -63,6 +105,34 @@ impl VmController {
             },
             Duration::from_secs(3),
         )
+    }
+
+    pub fn fetch_routes(&self) -> Result<Vec<ActiveRouteInfo>, String> {
+        let mut stream = UnixStream::connect(&self.daemon_sock)
+            .map_err(|e| format!("cannot connect to rsld ({}): {e}", self.daemon_sock.display()))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+
+        write_frame(
+            &mut stream,
+            &Frame::Hello {
+                version: PROTOCOL_VERSION,
+            },
+        )
+        .map_err(|e| format!("rsld handshake write failed: {e}"))?;
+
+        match read_frame(&mut stream).map_err(|e| format!("rsld handshake read failed: {e}"))? {
+            Some(Frame::HelloAck { ok: true, .. }) => {}
+            other => return Err(format!("unexpected rsld handshake reply: {other:?}")),
+        }
+
+        write_frame(&mut stream, &Frame::ListRoutes)
+            .map_err(|e| format!("rsld ListRoutes write failed: {e}"))?;
+
+        match read_frame(&mut stream).map_err(|e| format!("rsld RoutesList read failed: {e}"))? {
+            Some(Frame::RoutesList { routes }) => Ok(routes),
+            other => Err(format!("unexpected rsld routes reply: {other:?}")),
+        }
     }
 
     pub fn control(&self, action: VmControlAction) -> Result<VmStatusSnapshot, String> {
@@ -153,6 +223,7 @@ impl VmController {
                     } else {
                         Some(message)
                     },
+                    routes: Vec::new(),
                 })
             }
             other => Err(format!("unexpected rsld reply: {other:?}")),
@@ -396,14 +467,24 @@ impl VmControlService {
         let mut first = true;
         while !stop_flag.load(Ordering::Acquire) {
             match ctrl.fetch_status() {
-                Ok(snap) => {
+                Ok(mut snap) => {
+                    snap.routes = if snap.state == VmRunState::Running {
+                        ctrl.fetch_routes().unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
                     let should_emit = {
                         let mut cur = latest.lock().unwrap_or_else(|e| e.into_inner());
                         if cur.busy_message.is_some() {
                             false
-                        } else if first || cur.state != snap.state || cur.config != snap.config {
+                        } else if first
+                            || cur.state != snap.state
+                            || cur.config != snap.config
+                            || cur.routes != snap.routes
+                        {
                             cur.state = snap.state;
                             cur.config = snap.config.clone();
+                            cur.routes = snap.routes.clone();
                             first = false;
                             true
                         } else {
@@ -729,5 +810,31 @@ mod tests {
         assert_eq!(encode_vm_state(VmRunState::Stopped), 0);
         assert_eq!(encode_vm_state(VmRunState::Running), 1);
         assert_eq!(encode_vm_state(VmRunState::Paused), 2);
+    }
+
+    #[test]
+    fn test_format_routes_spec_orders_https_first_and_skips_portless_routes() {
+        let routes = vec![
+            ActiveRouteInfo {
+                id: "vm".into(),
+                fqdns: vec!["ubuntu.rsl.local".into(), "rsl.local".into()],
+                host_ip: [127, 17, 0, 1],
+                target_ip: [127, 0, 0, 1],
+                ports: vec![],
+            },
+            ActiveRouteInfo {
+                id: "04af9e58b800".into(),
+                fqdns: vec!["web1.rsl.local".into()],
+                host_ip: [127, 17, 0, 2],
+                target_ip: [172, 17, 0, 2],
+                ports: vec![80, 443, 8080],
+            },
+        ];
+        let spec = format_routes_spec(&routes);
+        let lines: Vec<&str> = spec.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].ends_with("\thttps://web1.rsl.local"));
+        assert!(lines[1].ends_with("\thttp://web1.rsl.local"));
+        assert!(lines[2].ends_with("\thttp://web1.rsl.local:8080"));
     }
 }

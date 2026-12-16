@@ -70,12 +70,13 @@ pub trait GuiEventHandler: Send + Sync + 'static {
     fn on_vm_action(&self, _raw_action: i32) {}
     fn on_vm_set_config(&self, _edit: VmConfigEdit, _restart_if_running: bool) {}
     fn on_vm_switch_distro(&self, _name: String) {}
+    fn on_open_url(&self, _url: String) {}
 }
 
 #[cfg(target_os = "haiku")]
 pub mod renku {
     use super::*;
-    use crate::control::{VmStatusSink, VmStatusSnapshot, encode_vm_state};
+    use crate::control::{VmStatusSink, VmStatusSnapshot, encode_vm_state, format_routes_spec};
     use crate::keymap::{CompiledRenkuKeyMap, RenkuKeyMapView, compile_renku_keymap};
     use rsl_proto::gui::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, MAX_GUI_CLIPBOARD_LEN};
     use std::ffi::{CString, c_char, c_void};
@@ -103,6 +104,7 @@ pub mod renku {
         notice_msg: *const c_char,
         active_distro: *const c_char,
         available_distros: *const c_char,
+        routes_spec: *const c_char,
     }
 
     #[repr(C)]
@@ -131,6 +133,7 @@ pub mod renku {
         on_vm_action: extern "C" fn(*mut c_void, i32),
         on_vm_set_config: extern "C" fn(*mut c_void, *const BeVmConfigEdit, u8),
         on_vm_switch_distro: extern "C" fn(*mut c_void, *const c_char),
+        on_open_url: extern "C" fn(*mut c_void, *const c_char),
     }
 
     #[repr(C)]
@@ -338,6 +341,18 @@ pub mod renku {
         }
     }
 
+    extern "C" fn cb_open_url(ud: *mut c_void, url_ptr: *const c_char) {
+        if url_ptr.is_null() {
+            return;
+        }
+        let ctx = unsafe { &*(ud.cast::<CallbackContext>()) };
+        if let Ok(url) = unsafe { std::ffi::CStr::from_ptr(url_ptr) }.to_str()
+            && (url.starts_with("http://") || url.starts_with("https://"))
+        {
+            ctx.handler.on_open_url(url.to_owned());
+        }
+    }
+
     extern "C" fn cb_read_clipboard(ud: *mut c_void, data: *const u8, len: usize) {
         let out = unsafe { &mut *(ud.cast::<Option<String>>()) };
         if data.is_null() || len > MAX_GUI_CLIPBOARD_LEN {
@@ -451,6 +466,8 @@ pub mod renku {
             CString::new(status.config.active_distro.replace('\0', " ")).unwrap_or_default();
         let joined_distros = status.config.available_distros.join("\n");
         let c_avail = CString::new(joined_distros.replace('\0', " ")).unwrap_or_default();
+        let routes_str = format_routes_spec(&status.routes);
+        let c_routes = CString::new(routes_str.replace('\0', " ")).unwrap_or_default();
         let raw = BeVmStatus {
             state: encode_vm_state(status.state),
             memory_mib: u32::try_from(status.config.memory_mib).unwrap_or(u32::MAX),
@@ -466,6 +483,7 @@ pub mod renku {
             notice_msg: c_notice.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
             active_distro: c_active.as_ptr(),
             available_distros: c_avail.as_ptr(),
+            routes_spec: c_routes.as_ptr(),
         };
         f(&raw);
     }
@@ -510,6 +528,7 @@ pub mod renku {
                 on_vm_action: cb_vm_action,
                 on_vm_set_config: cb_vm_set_config,
                 on_vm_switch_distro: cb_vm_switch_distro,
+                on_open_url: cb_open_url,
             };
             let handle = unsafe { be_app_create(cbs) };
             if let Ok(mut guard) = self.app.write() {

@@ -250,6 +250,27 @@ fn run_platform(cli: CliArgs) {
                 ctrl.dispatch_switch_distro(name);
             }
         }
+
+        fn on_open_url(&self, url: String) {
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                return;
+            }
+            let _ = std::thread::Builder::new()
+                .name("rsl-gui-open-url".into())
+                .spawn(move || {
+                    let open_bin = if std::path::Path::new("/boot/system/bin/open").exists() {
+                        "/boot/system/bin/open"
+                    } else {
+                        "open"
+                    };
+                    let _ = std::process::Command::new(open_bin)
+                        .arg(&url)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                });
+        }
     }
 
     static SIGNAL_STOP: AtomicBool = AtomicBool::new(false);

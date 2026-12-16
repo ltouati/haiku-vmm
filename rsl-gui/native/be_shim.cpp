@@ -17,6 +17,8 @@
 #include <IconUtils.h>
 #include <InterfaceDefs.h>
 #include <LayoutBuilder.h>
+#include <ListItem.h>
+#include <ListView.h>
 #include <MenuField.h>
 #include <MenuItem.h>
 #include <Message.h>
@@ -26,11 +28,13 @@
 #include <PopUpMenu.h>
 #include <Roster.h>
 #include <Screen.h>
+#include <ScrollView.h>
 #include <SeparatorView.h>
 #include <Slider.h>
 #include <SoundPlayer.h>
 #include <String.h>
 #include <StringView.h>
+#include <TabView.h>
 #include <TextControl.h>
 #include <TranslationUtils.h>
 #include <View.h>
@@ -67,6 +71,7 @@ struct BeVmStatus {
     const char* notice_msg;
     const char* active_distro;
     const char* available_distros;
+    const char* routes_spec;
 };
 
 struct BeVmConfigEdit {
@@ -94,6 +99,7 @@ struct BeCallbacks {
     void (*on_vm_action)(void* ud, int32_t action);
     void (*on_vm_set_config)(void* ud, const BeVmConfigEdit* cfg, uint8_t restart_if_running);
     void (*on_vm_switch_distro)(void* ud, const char* name);
+    void (*on_open_url)(void* ud, const char* url);
 };
 
 struct BeKeyMapRaw {
@@ -162,6 +168,7 @@ constexpr uint32_t kMsgPopApply = 'PApp';
 constexpr uint32_t kMsgPopClose = 'PCls';
 constexpr uint32_t kMsgPopUpdate = 'PUpd';
 constexpr uint32_t kMsgPopSelectDistro = 'PDst';
+constexpr uint32_t kMsgPopRouteClicked = 'PRtc';
 
 struct WindowIconData {
     int32_t width = 0;
@@ -314,6 +321,7 @@ struct OwnedVmStatus {
     std::string notice_msg;
     std::string active_distro;
     std::string available_distros;
+    std::string routes_spec;
 
     static OwnedVmStatus FromC(const BeVmStatus* s) {
         OwnedVmStatus out;
@@ -332,6 +340,7 @@ struct OwnedVmStatus {
         if (s->notice_msg != nullptr) out.notice_msg = s->notice_msg;
         if (s->active_distro != nullptr) out.active_distro = s->active_distro;
         if (s->available_distros != nullptr) out.available_distros = s->available_distros;
+        if (s->routes_spec != nullptr) out.routes_spec = s->routes_spec;
         return out;
     }
 };
@@ -814,17 +823,11 @@ public:
         apply_btn_ = new BButton("apply", "Apply & Restart", new BMessage(kMsgPopApply));
         close_btn_ = new BButton("close", "Close", new BMessage(kMsgPopClose));
 
-        BLayoutBuilder::Group<>(this, B_VERTICAL, pad)
-            .SetInsets(B_USE_WINDOW_INSETS)
-            .AddGroup(B_HORIZONTAL, pad)
-                .Add(icon_view_)
-                .AddGroup(B_VERTICAL, 2.0f)
-                    .Add(title_view)
-                    .Add(status_view_)
-                .End()
-                .AddGlue()
-            .End()
-            .Add(new BSeparatorView(B_HORIZONTAL))
+        // Tab 1: Configuration
+        auto* config_tab = new BView("Configuration", B_WILL_DRAW);
+        config_tab->SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
+        BLayoutBuilder::Group<>(config_tab, B_VERTICAL, pad)
+            .SetInsets(pad)
             .Add(distro_field_)
             .AddGroup(B_HORIZONTAL, pad * 0.7f)
                 .Add(start_btn_)
@@ -839,9 +842,45 @@ public:
                 .AddGlue()
                 .Add(save_btn_)
                 .Add(apply_btn_)
+            .End();
+
+        // Tab 2: Routes (clickable *.rsl.local endpoints opening default browser)
+        auto* routes_tab = new BView("Routes", B_WILL_DRAW);
+        routes_tab->SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
+        auto* routes_hint = new BStringView(
+            "routes_hint",
+            "Click any active *.rsl.local endpoint to open it in your default browser:");
+        routes_list_ = new BListView("routes_list", B_SINGLE_SELECTION_LIST);
+        routes_list_->SetSelectionMessage(new BMessage(kMsgPopRouteClicked));
+        routes_list_->SetExplicitMinSize(BSize(360.0f, 180.0f));
+        auto* routes_scroll = new BScrollView(
+            "routes_scroll", routes_list_, 0, false, true, B_FANCY_BORDER);
+        BLayoutBuilder::Group<>(routes_tab, B_VERTICAL, pad * 0.7f)
+            .SetInsets(pad)
+            .Add(routes_hint)
+            .Add(routes_scroll, 1.0f);
+
+        auto* tab_view = new BTabView("rsl_tabs", B_WIDTH_FROM_LABEL);
+        tab_view->AddTab(config_tab);
+        tab_view->AddTab(routes_tab);
+
+        BLayoutBuilder::Group<>(this, B_VERTICAL, pad)
+            .SetInsets(B_USE_WINDOW_INSETS)
+            .AddGroup(B_HORIZONTAL, pad)
+                .Add(icon_view_)
+                .AddGroup(B_VERTICAL, 2.0f)
+                    .Add(title_view)
+                    .Add(status_view_)
+                .End()
+                .AddGlue()
+            .End()
+            .Add(tab_view, 1.0f)
+            .AddGroup(B_HORIZONTAL, pad * 0.7f)
+                .AddGlue()
                 .Add(close_btn_)
             .End();
 
+        routes_list_->SetTarget(this);
         ApplyStatus(initial, true);
         PositionNearAnchor(anchorPt);
     }
@@ -862,6 +901,7 @@ public:
 
         bool busy = !st.busy_msg.empty();
         RebuildDistroMenu(st.active_distro, st.available_distros, busy);
+        RebuildRoutesList(st.routes_spec);
         start_btn_->SetEnabled(!busy && st.state == kVmStateStopped);
         pause_btn_->SetLabel(st.state == kVmStatePaused ? "Resume" : "Pause");
         pause_btn_->SetEnabled(!busy && st.state != kVmStateStopped);
@@ -956,6 +996,19 @@ public:
                 }
                 return;
             }
+            case kMsgPopRouteClicked: {
+                if (routes_list_ != nullptr) {
+                    int32 sel = routes_list_->CurrentSelection();
+                    if (sel >= 0 && static_cast<size_t>(sel) < route_urls_.size()) {
+                        const std::string& url = route_urls_[static_cast<size_t>(sel)];
+                        if (!url.empty() && cb_.on_open_url != nullptr) {
+                            cb_.on_open_url(cb_.user_data, url.c_str());
+                        }
+                    }
+                    routes_list_->DeselectAll();
+                }
+                return;
+            }
             case kMsgPopUpdate: {
                 OwnedVmStatus snap;
                 msg->FindInt32("state", &snap.state);
@@ -977,6 +1030,9 @@ public:
                 }
                 if (msg->FindString("available_distros", &s) == B_OK && s != nullptr) {
                     snap.available_distros = s;
+                }
+                if (msg->FindString("routes_spec", &s) == B_OK && s != nullptr) {
+                    snap.routes_spec = s;
                 }
                 bool distro_changed = (snap.active_distro != current_.active_distro);
                 ApplyStatus(snap, distro_changed);
@@ -1186,12 +1242,51 @@ private:
         distro_menu_->SetTargetForItems(this);
     }
 
+    void RebuildRoutesList(const std::string& routes_spec) {
+        if (routes_list_ == nullptr) return;
+        if (routes_spec == last_routes_spec_ && routes_list_->CountItems() > 0) return;
+        last_routes_spec_ = routes_spec;
+
+        while (routes_list_->CountItems() > 0) {
+            delete routes_list_->RemoveItem(static_cast<int32>(0));
+        }
+        route_urls_.clear();
+
+        if (routes_spec.empty()) {
+            auto* empty_item = new BStringItem("No active routes — start a VM or container service.");
+            empty_item->SetEnabled(false);
+            routes_list_->AddItem(empty_item);
+            route_urls_.push_back("");
+            return;
+        }
+
+        size_t pos = 0;
+        while (pos <= routes_spec.size()) {
+            size_t nl = routes_spec.find('\n', pos);
+            std::string line = (nl == std::string::npos)
+                                   ? routes_spec.substr(pos)
+                                   : routes_spec.substr(pos, nl - pos);
+            if (!line.empty()) {
+                size_t tab = line.find('\t');
+                std::string label = (tab == std::string::npos) ? line : line.substr(0, tab);
+                std::string url = (tab == std::string::npos) ? line : line.substr(tab + 1);
+                routes_list_->AddItem(new BStringItem(label.c_str()));
+                route_urls_.push_back(std::move(url));
+            }
+            if (nl == std::string::npos) break;
+            pos = nl + 1;
+        }
+    }
+
     RslIconView* icon_view_ = nullptr;
     BStringView* status_view_ = nullptr;
     BPopUpMenu* distro_menu_ = nullptr;
     BMenuField* distro_field_ = nullptr;
     std::string last_active_distro_;
     std::string last_avail_distros_;
+    BListView* routes_list_ = nullptr;
+    std::string last_routes_spec_;
+    std::vector<std::string> route_urls_;
     BButton* start_btn_ = nullptr;
     BButton* pause_btn_ = nullptr;
     BButton* restart_btn_ = nullptr;
@@ -1386,6 +1481,7 @@ public:
             upd.AddString("notice", snap.notice_msg.c_str());
             upd.AddString("active_distro", snap.active_distro.c_str());
             upd.AddString("available_distros", snap.available_distros.c_str());
+            upd.AddString("routes_spec", snap.routes_spec.c_str());
             popup_msgr.SendMessage(&upd);
         }
     }
