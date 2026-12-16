@@ -75,9 +75,28 @@ def copy_exec(src: Path, dst: Path) -> None:
     dst.chmod(0o755)
 
 
+def default_version() -> str:
+    try:
+        tag = subprocess.check_output(
+            ["git", "describe", "--tags", "--abbrev=0", "--match", "v*.*.*"],
+            cwd=VMM_ROOT,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        if tag.startswith("v"):
+            return tag[1:]
+    except Exception:
+        pass
+    return "0.1.0"
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Build rsl-*.hpkg for RenkuOS")
-    ap.add_argument("--version", default="0.1.0", help="Package version (default: 0.1.0)")
+    ap.add_argument(
+        "--version",
+        default=default_version(),
+        help="Package version (default: latest vX.Y.Z git tag, or 0.1.0)",
+    )
     ap.add_argument(
         "--output",
         type=Path,
