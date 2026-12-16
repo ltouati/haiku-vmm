@@ -6,6 +6,7 @@ members = [
     "linux-loader",
     "hsl-proto",
     "hsl-agent",
+    "hsl-gui",
     "hsl"
 ]
 resolver = "2"

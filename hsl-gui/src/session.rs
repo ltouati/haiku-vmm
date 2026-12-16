@@ -1,0 +1,754 @@
+// SPDX-License-Identifier: MIT
+//! Core `hsl-gui` protocol session: Unix/TCP listener, `hsl-proto` framing, IVSHMEM zero-copy
+//! frame blitting, `FrameAck` pacing, live keymap sync, and echo-suppressed clipboard sync.
+
+use std::collections::HashSet;
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use hsl_proto::gui::{
+    GUI_PROTOCOL_VERSION, GuiGuestMsg, GuiHostMsg, MAX_GUI_CLIPBOARD_LEN, MAX_GUI_KEYMAP_LEN,
+    read_gui_guest_msg, write_gui_host_msg,
+};
+
+use crate::backend::{BlitRect, GuiBackend, GuiEventHandler};
+use crate::keymap::{haiku_keycode_to_evdev, haiku_mods_to_xkb};
+use crate::shm::ShmAttachment;
+
+/// Listener endpoint for `hsl-gui` (`--unix` or `--tcp`).
+#[derive(Clone, Debug)]
+pub enum ListenEndpoint {
+    Unix(PathBuf),
+    Tcp(u16),
+}
+
+enum ClientStream {
+    Unix(UnixStream),
+    Tcp(TcpStream),
+}
+
+impl ClientStream {
+    fn try_clone(&self) -> io::Result<Self> {
+        match self {
+            Self::Unix(s) => Ok(Self::Unix(s.try_clone()?)),
+            Self::Tcp(s) => Ok(Self::Tcp(s.try_clone()?)),
+        }
+    }
+
+    fn shutdown_both(&self) {
+        match self {
+            Self::Unix(s) => {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+            Self::Tcp(s) => {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+        }
+    }
+
+    fn raw_fd(&self) -> i32 {
+        match self {
+            Self::Unix(s) => s.as_raw_fd(),
+            Self::Tcp(s) => s.as_raw_fd(),
+        }
+    }
+}
+
+impl Read for ClientStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Unix(s) => s.read(buf),
+            Self::Tcp(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for ClientStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Unix(s) => s.write(buf),
+            Self::Tcp(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Unix(s) => s.flush(),
+            Self::Tcp(s) => s.flush(),
+        }
+    }
+}
+
+enum GuiListener {
+    Unix { listener: UnixListener, path: PathBuf },
+    Tcp(TcpListener),
+}
+
+impl GuiListener {
+    fn bind(endpoint: &ListenEndpoint) -> io::Result<Self> {
+        match endpoint {
+            ListenEndpoint::Unix(path) => {
+                let _ = std::fs::remove_file(path);
+                let listener = UnixListener::bind(path)?;
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+                listener.set_nonblocking(true)?;
+                Ok(Self::Unix {
+                    listener,
+                    path: path.clone(),
+                })
+            }
+            ListenEndpoint::Tcp(port) => {
+                let listener = TcpListener::bind(("127.0.0.1", *port))?;
+                listener.set_nonblocking(true)?;
+                Ok(Self::Tcp(listener))
+            }
+        }
+    }
+
+    fn accept(&self) -> io::Result<ClientStream> {
+        match self {
+            Self::Unix { listener, .. } => {
+                let (s, _) = listener.accept()?;
+                s.set_nonblocking(false)?;
+                Ok(ClientStream::Unix(s))
+            }
+            Self::Tcp(listener) => {
+                let (s, _) = listener.accept()?;
+                s.set_nonblocking(false)?;
+                let _ = s.set_nodelay(true);
+                Ok(ClientStream::Tcp(s))
+            }
+        }
+    }
+}
+
+impl Drop for GuiListener {
+    fn drop(&mut self) {
+        if let Self::Unix { path, .. } = self {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+struct ActiveSender {
+    conn_id: u64,
+    writer: ClientStream,
+}
+
+#[derive(Default)]
+struct HostSender {
+    inner: Mutex<Option<ActiveSender>>,
+}
+
+impl HostSender {
+    fn set(&self, conn_id: u64, writer: ClientStream) {
+        if let Ok(mut guard) = self.inner.lock() {
+            *guard = Some(ActiveSender { conn_id, writer });
+        }
+    }
+
+    fn clear(&self, conn_id: u64) {
+        if let Ok(mut guard) = self.inner.lock()
+            && guard.as_ref().is_some_and(|a| a.conn_id == conn_id)
+        {
+            *guard = None;
+        }
+    }
+
+    fn shutdown_active(&self) {
+        if let Ok(guard) = self.inner.lock()
+            && let Some(active) = guard.as_ref()
+        {
+            active.writer.shutdown_both();
+        }
+    }
+
+    fn send(&self, msg: &GuiHostMsg) -> bool {
+        let Ok(mut guard) = self.inner.lock() else {
+            return false;
+        };
+        let Some(active) = guard.as_mut() else {
+            return false;
+        };
+        write_gui_host_msg(&mut active.writer, msg).is_ok()
+    }
+}
+
+/// Core `hsl-gui` host session coordinating the native `GuiBackend` and the guest Wayland bridge.
+pub struct GuiSession {
+    endpoint: ListenEndpoint,
+    backend: Arc<dyn GuiBackend>,
+    sender: HostSender,
+    shm: Mutex<ShmAttachment>,
+    screen_w: AtomicU32,
+    screen_h: AtomicU32,
+    stop: AtomicBool,
+    keymap_last: Mutex<String>,
+    clipboard_last: Mutex<String>,
+    close_sent: Mutex<HashSet<u32>>,
+    server_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl GuiSession {
+    #[must_use]
+    pub fn new(
+        endpoint: ListenEndpoint,
+        shm: ShmAttachment,
+        backend: Arc<dyn GuiBackend>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            endpoint,
+            backend,
+            sender: HostSender::default(),
+            shm: Mutex::new(shm),
+            screen_w: AtomicU32::new(1920),
+            screen_h: AtomicU32::new(1080),
+            stop: AtomicBool::new(false),
+            keymap_last: Mutex::new(String::new()),
+            clipboard_last: Mutex::new(String::new()),
+            close_sent: Mutex::new(HashSet::new()),
+            server_thread: Mutex::new(None),
+        })
+    }
+
+    /// Start the background listener thread (called from `on_ready` or directly in tests).
+    pub fn start_server(self: &Arc<Self>) -> io::Result<()> {
+        let listener = GuiListener::bind(&self.endpoint)?;
+        let session = Arc::clone(self);
+        let handle = thread::Builder::new()
+            .name("hsl-gui-srv".into())
+            .spawn(move || session.server_loop(listener))
+            .map_err(io::Error::other)?;
+        if let Ok(mut slot) = self.server_thread.lock() {
+            *slot = Some(handle);
+        }
+        Ok(())
+    }
+
+    /// Signal stop, interrupt active client socket, and join the listener thread.
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.sender.shutdown_active();
+        if let Ok(mut slot) = self.server_thread.lock()
+            && let Some(h) = slot.take()
+        {
+            let _ = h.join();
+        }
+    }
+
+    fn server_loop(self: Arc<Self>, listener: GuiListener) {
+        let mut next_conn_id = 1u64;
+        while !self.stop.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok(stream) => {
+                    let conn_id = next_conn_id;
+                    next_conn_id = next_conn_id.wrapping_add(1).max(1);
+                    let rcvbuf: libc::c_int = 262_144;
+                    unsafe {
+                        libc::setsockopt(
+                            stream.raw_fd(),
+                            libc::SOL_SOCKET,
+                            libc::SO_RCVBUF,
+                            (&rcvbuf as *const libc::c_int).cast(),
+                            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                        );
+                    }
+                    self.handle_connection(conn_id, stream);
+                    self.sender.clear(conn_id);
+                    if let Ok(mut cs) = self.close_sent.lock() {
+                        cs.clear();
+                    }
+                    self.backend.destroy_all_windows();
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn handle_connection(&self, conn_id: u64, mut stream: ClientStream) {
+        match read_gui_guest_msg(&mut stream) {
+            Ok(GuiGuestMsg::Hello { version }) if version == GUI_PROTOCOL_VERSION => {}
+            _ => return,
+        }
+
+        let ack = GuiHostMsg::HelloAck {
+            version: GUI_PROTOCOL_VERSION,
+            ok: true,
+            screen_width: self.screen_w.load(Ordering::Acquire),
+            screen_height: self.screen_h.load(Ordering::Acquire),
+        };
+        if write_gui_host_msg(&mut stream, &ack).is_err() {
+            return;
+        }
+        let Ok(writer) = stream.try_clone() else {
+            return;
+        };
+        self.sender.set(conn_id, writer);
+        self.sync_host_keymap(true);
+        self.sync_host_clipboard(true);
+
+        let attached_shm = self
+            .shm
+            .lock()
+            .map(|mut s| s.try_attach())
+            .unwrap_or(0);
+        self.sender.send(&GuiHostMsg::FrameAck {
+            window_id: 0,
+            seq: attached_shm as u32,
+        });
+
+        while !self.stop.load(Ordering::SeqCst) {
+            let msg = match read_gui_guest_msg(&mut stream) {
+                Ok(m) => m,
+                Err(_) => break,
+            };
+            match msg {
+                GuiGuestMsg::Hello { .. } => {}
+                GuiGuestMsg::WindowCreate {
+                    window_id,
+                    width,
+                    height,
+                    title,
+                    ..
+                } => {
+                    if let Ok(mut cs) = self.close_sent.lock() {
+                        cs.remove(&window_id);
+                    }
+                    self.backend.create_window(window_id, width, height, &title);
+                }
+                GuiGuestMsg::WindowTitle { window_id, title } => {
+                    self.backend.set_title(window_id, &title);
+                }
+                GuiGuestMsg::WindowFrame {
+                    window_id,
+                    buf_width,
+                    buf_height,
+                    damage_x,
+                    damage_y,
+                    damage_w,
+                    damage_h,
+                    stride,
+                    pixels,
+                } => {
+                    self.backend.blit_window(
+                        window_id,
+                        BlitRect {
+                            buf_w: buf_width,
+                            buf_h: buf_height,
+                            dx: damage_x,
+                            dy: damage_y,
+                            dw: damage_w,
+                            dh: damage_h,
+                            stride,
+                        },
+                        &pixels,
+                    );
+                    self.sender.send(&GuiHostMsg::FrameAck {
+                        window_id,
+                        seq: 0,
+                    });
+                }
+                GuiGuestMsg::WindowFrameShm {
+                    window_id,
+                    buf_width,
+                    buf_height,
+                    damage_x,
+                    damage_y,
+                    damage_w,
+                    damage_h,
+                    stride,
+                    shm_offset,
+                    seq,
+                } => {
+                    std::sync::atomic::fence(Ordering::Acquire);
+                    if let Ok(shm) = self.shm.lock()
+                        && let Some(buf) = shm.as_slice()
+                    {
+                        let off = shm_offset as usize;
+                        let need = (off as u64)
+                            .saturating_add(u64::from(stride).saturating_mul(u64::from(damage_h)));
+                        if need <= buf.len() as u64 {
+                            self.backend.blit_window(
+                                window_id,
+                                BlitRect {
+                                    buf_w: buf_width,
+                                    buf_h: buf_height,
+                                    dx: damage_x,
+                                    dy: damage_y,
+                                    dw: damage_w,
+                                    dh: damage_h,
+                                    stride,
+                                },
+                                &buf[off..],
+                            );
+                        }
+                    }
+                    self.sender.send(&GuiHostMsg::FrameAck { window_id, seq });
+                }
+                GuiGuestMsg::WindowDestroy { window_id } => {
+                    if let Ok(mut cs) = self.close_sent.lock() {
+                        cs.remove(&window_id);
+                    }
+                    self.backend.destroy_window(window_id);
+                }
+                GuiGuestMsg::ClipboardSet { text } => {
+                    if let Ok(mut last) = self.clipboard_last.lock() {
+                        *last = text.clone();
+                    }
+                    self.backend.write_clipboard(&text);
+                }
+            }
+        }
+    }
+
+    pub fn sync_host_keymap(&self, force: bool) {
+        let Some(xkb) = self.backend.read_xkb_keymap() else {
+            return;
+        };
+        if xkb.is_empty() || xkb.len() > MAX_GUI_KEYMAP_LEN {
+            return;
+        }
+        {
+            let Ok(mut last) = self.keymap_last.lock() else {
+                return;
+            };
+            if !force && *last == xkb {
+                return;
+            }
+            *last = xkb.clone();
+        }
+        self.sender.send(&GuiHostMsg::Keymap { xkb_keymap: xkb });
+    }
+
+    pub fn sync_host_clipboard(&self, force: bool) {
+        let Some(text) = self.backend.read_clipboard() else {
+            return;
+        };
+        if text.len() > MAX_GUI_CLIPBOARD_LEN {
+            return;
+        }
+        {
+            let Ok(mut last) = self.clipboard_last.lock() else {
+                return;
+            };
+            if !force && *last == text {
+                return;
+            }
+            *last = text.clone();
+        }
+        self.sender.send(&GuiHostMsg::ClipboardUpdate { text });
+    }
+}
+
+impl GuiEventHandler for Arc<GuiSession> {
+    fn on_ready(&self, screen_w: u32, screen_h: u32) {
+        self.screen_w.store(screen_w.max(640), Ordering::Release);
+        self.screen_h.store(screen_h.max(480), Ordering::Release);
+        if let Err(e) = self.start_server() {
+            eprintln!("hsl-gui: failed to start listener: {e}");
+            self.backend.quit();
+        }
+    }
+
+    fn on_pointer_enter(&self, wid: u32, x: f32, y: f32) {
+        self.sender.send(&GuiHostMsg::PointerEnter {
+            window_id: wid,
+            x,
+            y,
+        });
+    }
+
+    fn on_pointer_leave(&self, wid: u32, _x: f32, _y: f32) {
+        self.sender.send(&GuiHostMsg::PointerLeave { window_id: wid });
+    }
+
+    fn on_pointer_motion(&self, wid: u32, x: f32, y: f32) {
+        self.sender.send(&GuiHostMsg::PointerMotion {
+            window_id: wid,
+            x,
+            y,
+        });
+    }
+
+    fn on_pointer_wheel(&self, wid: u32, dx: f32, dy: f32) {
+        self.sender.send(&GuiHostMsg::PointerWheel {
+            window_id: wid,
+            dx,
+            dy,
+        });
+    }
+
+    fn on_pointer_button(&self, wid: u32, linux_btn: u32, pressed: bool) {
+        self.sender.send(&GuiHostMsg::PointerButton {
+            window_id: wid,
+            button: linux_btn,
+            pressed,
+        });
+    }
+
+    fn on_key(&self, wid: u32, haiku_key: i32, haiku_mods: u32, pressed: bool) {
+        let evdev = haiku_keycode_to_evdev(haiku_key);
+        if evdev == 0 {
+            return;
+        }
+        let xm = haiku_mods_to_xkb(haiku_mods);
+        self.sender.send(&GuiHostMsg::KeyEvent {
+            window_id: wid,
+            keycode: evdev,
+            pressed,
+            mods_depressed: xm.depressed,
+            mods_latched: xm.latched,
+            mods_locked: xm.locked,
+        });
+    }
+
+    fn on_configure(&self, wid: u32, width: u32, height: u32, active: bool) {
+        self.sender.send(&GuiHostMsg::WindowConfigure {
+            window_id: wid,
+            width,
+            height,
+            active,
+        });
+    }
+
+    fn on_close_requested(&self, wid: u32) -> bool {
+        let already_sent = self
+            .close_sent
+            .lock()
+            .map(|cs| cs.contains(&wid))
+            .unwrap_or(false);
+        let sent = self.sender.send(&GuiHostMsg::WindowClose { window_id: wid });
+        if !sent || already_sent {
+            if let Ok(mut cs) = self.close_sent.lock() {
+                cs.remove(&wid);
+            }
+            return true;
+        }
+        if let Ok(mut cs) = self.close_sent.lock() {
+            cs.insert(wid);
+        }
+        false
+    }
+
+    fn on_keymap_changed(&self) {
+        self.sync_host_keymap(false);
+    }
+
+    fn on_clipboard_changed(&self) {
+        self.sync_host_clipboard(false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keymap::{HAIKU_CONTROL_KEY, HAIKU_SHIFT_KEY, XKB_MOD_CTRL, XKB_MOD_SHIFT};
+    use hsl_proto::gui::{read_gui_host_msg, write_gui_guest_msg};
+    use std::time::Instant;
+
+    #[derive(Default)]
+    struct MockBackend {
+        created: Mutex<Vec<(u32, u32, u32, String)>>,
+        blits: Mutex<Vec<(u32, BlitRect, Vec<u8>)>>,
+        destroyed: Mutex<Vec<u32>>,
+        clipboard: Mutex<Option<String>>,
+        keymap: Mutex<Option<String>>,
+    }
+
+    impl GuiBackend for MockBackend {
+        fn create_window(&self, wid: u32, width: u32, height: u32, title: &str) {
+            self.created
+                .lock()
+                .unwrap()
+                .push((wid, width, height, title.to_owned()));
+        }
+        fn set_title(&self, _wid: u32, _title: &str) {}
+        fn blit_window(&self, wid: u32, rect: BlitRect, pixels: &[u8]) {
+            let need = (rect.stride as usize) * (rect.dh as usize);
+            self.blits
+                .lock()
+                .unwrap()
+                .push((wid, rect, pixels[..need.min(pixels.len())].to_vec()));
+        }
+        fn destroy_window(&self, wid: u32) {
+            self.destroyed.lock().unwrap().push(wid);
+        }
+        fn destroy_all_windows(&self) {}
+        fn read_clipboard(&self) -> Option<String> {
+            self.clipboard.lock().unwrap().clone()
+        }
+        fn write_clipboard(&self, text: &str) {
+            *self.clipboard.lock().unwrap() = Some(text.to_owned());
+        }
+        fn read_xkb_keymap(&self) -> Option<String> {
+            self.keymap.lock().unwrap().clone()
+        }
+        fn quit(&self) {}
+    }
+
+    #[test]
+    fn test_session_ivshmem_frame_ack_keymap_clipboard_and_double_close() {
+        let sock = std::env::temp_dir().join(format!(
+            "hsl-gui-sess-{}-{}.sock",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let mock = Arc::new(MockBackend::default());
+        *mock.keymap.lock().unwrap() = Some("xkb_keymap { /* test */ };".into());
+        *mock.clipboard.lock().unwrap() = Some("Initial Haiku Clip".into());
+
+        let mut shm_backing = vec![0u8; 8192];
+        shm_backing[4096..4096 + 16].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xFF].repeat(4));
+
+        let session = GuiSession::new(
+            ListenEndpoint::Unix(sock.clone()),
+            ShmAttachment::from_test_bytes(shm_backing),
+            Arc::clone(&mock) as Arc<dyn GuiBackend>,
+        );
+        session.on_ready(1440, 900);
+
+        // Wait briefly for listener bind
+        let mut client = loop {
+            match UnixStream::connect(&sock) {
+                Ok(s) => break s,
+                Err(_) => thread::sleep(Duration::from_millis(5)),
+            }
+        };
+
+        // 1) Hello -> HelloAck + Keymap + ClipboardUpdate + FrameAck(0, 8192)
+        write_gui_guest_msg(
+            &mut client,
+            &GuiGuestMsg::Hello {
+                version: GUI_PROTOCOL_VERSION,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_gui_host_msg(&mut client).unwrap(),
+            GuiHostMsg::HelloAck {
+                version: GUI_PROTOCOL_VERSION,
+                ok: true,
+                screen_width: 1440,
+                screen_height: 900,
+            }
+        );
+        assert_eq!(
+            read_gui_host_msg(&mut client).unwrap(),
+            GuiHostMsg::Keymap {
+                xkb_keymap: "xkb_keymap { /* test */ };".into(),
+            }
+        );
+        assert_eq!(
+            read_gui_host_msg(&mut client).unwrap(),
+            GuiHostMsg::ClipboardUpdate {
+                text: "Initial Haiku Clip".into(),
+            }
+        );
+        assert_eq!(
+            read_gui_host_msg(&mut client).unwrap(),
+            GuiHostMsg::FrameAck {
+                window_id: 0,
+                seq: 8192,
+            }
+        );
+
+        // 2) WindowCreate + WindowFrameShm -> blits from SHM offset 4096 + returns FrameAck(7, 42)
+        write_gui_guest_msg(
+            &mut client,
+            &GuiGuestMsg::WindowCreate {
+                window_id: 7,
+                width: 2,
+                height: 2,
+                title: "Chrome".into(),
+                app_id: "chrome".into(),
+            },
+        )
+        .unwrap();
+        write_gui_guest_msg(
+            &mut client,
+            &GuiGuestMsg::WindowFrameShm {
+                window_id: 7,
+                buf_width: 2,
+                buf_height: 2,
+                damage_x: 0,
+                damage_y: 0,
+                damage_w: 2,
+                damage_h: 2,
+                stride: 8,
+                shm_offset: 4096,
+                seq: 42,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_gui_host_msg(&mut client).unwrap(),
+            GuiHostMsg::FrameAck {
+                window_id: 7,
+                seq: 42,
+            }
+        );
+        assert_eq!(mock.created.lock().unwrap().len(), 1);
+        let blits = mock.blits.lock().unwrap();
+        assert_eq!(blits.len(), 1);
+        assert_eq!(blits[0].2, [0xAA, 0xBB, 0xCC, 0xFF].repeat(4));
+        drop(blits);
+
+        // 3) Guest ClipboardSet updates Haiku clipboard & suppresses echo on on_clipboard_changed()
+        write_gui_guest_msg(
+            &mut client,
+            &GuiGuestMsg::ClipboardSet {
+                text: "From Linux".into(),
+            },
+        )
+        .unwrap();
+        // Send a key event after brief sync so we know ClipboardSet was processed
+        for _ in 0..50 {
+            if mock.clipboard.lock().unwrap().as_deref() == Some("From Linux") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(mock.clipboard.lock().unwrap().as_deref(), Some("From Linux"));
+        session.on_clipboard_changed(); // MUST be suppressed (no echo!)
+        session.on_key(7, 0x3c, HAIKU_SHIFT_KEY | HAIKU_CONTROL_KEY, true);
+        assert_eq!(
+            read_gui_host_msg(&mut client).unwrap(),
+            GuiHostMsg::KeyEvent {
+                window_id: 7,
+                keycode: 30,
+                pressed: true,
+                mods_depressed: XKB_MOD_SHIFT | XKB_MOD_CTRL,
+                mods_latched: 0,
+                mods_locked: 0,
+            }
+        );
+
+        // 4) Double close request: first returns false (wait for guest), second returns true (allow BWindow close)
+        assert!(!session.on_close_requested(7));
+        assert_eq!(
+            read_gui_host_msg(&mut client).unwrap(),
+            GuiHostMsg::WindowClose { window_id: 7 }
+        );
+        assert!(session.on_close_requested(7));
+        assert_eq!(
+            read_gui_host_msg(&mut client).unwrap(),
+            GuiHostMsg::WindowClose { window_id: 7 }
+        );
+
+        drop(client);
+        session.stop();
+        let _ = std::fs::remove_file(&sock);
+    }
+}

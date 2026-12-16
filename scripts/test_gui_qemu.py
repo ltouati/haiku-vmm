@@ -6,7 +6,7 @@ Automated QEMU (AMD SVM / nested KVM) end-to-end test for Phase 6c (WSLg-style G
      (zero VirtIO-Net NIC — pure VirtIO-Vsock for both hsl-agent and Wayland GUI bridge).
   3. Verifies `hsl` child processes inherit `WAYLAND_DISPLAY=wayland-0` and `XDG_RUNTIME_DIR=/run/user/0`.
   4. Runs Linux Wayland client `wl_demo` inside guest -> in-guest Rust Wayland compositor ->
-     VirtIO-Vsock port 20000 -> Haiku host `gui_verifier` (using `hsl-gui/gui_proto.h`):
+     VirtIO-Vsock port 20000 -> Haiku host Rust `gui-verifier` (using `hsl-proto`):
        - Verifies `Hello` / `HelloAck`, `WindowCreate("HSL GUI E2E", 320x200)`, and exact
          BGRA32 pixel values in `WindowFrame` (white border + Haiku yellow header bar).
        - Sends `PointerMotion`, `PointerButton(BTN_LEFT)`, `KeyEvent(KEY_A=30)`, `WindowClose`.
@@ -29,121 +29,16 @@ HAIKU_NVMM = HAIKU_ROOT / "haiku-nvmm"
 BASE_IMAGE = HAIKU_NVMM / "generated.x86_64/haiku-nightly.image"
 HAIKU_HPKG = HAIKU_NVMM / "generated.x86_64/objects/haiku/x86_64/packaging/packages/haiku.hpkg"
 BFS_SHELL = HAIKU_NVMM / "generated.x86_64/objects/linux/x86_64/release/tools/bfs_shell/bfs_shell"
-HAIKU_GXX = HAIKU_NVMM / "generated.x86_64/cross-tools-x86_64/bin/x86_64-unknown-haiku-g++"
-SYS_INC = HAIKU_NVMM / "generated.x86_64/objects/haiku/x86_64/packaging/packages_build/regular/hpkg_-haiku_devel.hpkg/contents/develop/headers"
-DEVEL_LIB = HAIKU_NVMM / "generated.x86_64/objects/haiku/x86_64/packaging/packages_build/regular/hpkg_-haiku_devel.hpkg/contents/develop/lib"
-SYS_LIB = HAIKU_NVMM / "generated.x86_64/objects/haiku/x86_64/packaging/packages_build/regular/hpkg_-haiku.hpkg/contents/lib"
-GCC_LIB = HAIKU_NVMM / "generated.x86_64/build_packages/gcc_syslibs-13.3.0_2023_08_10-6-x86_64/lib"
 
 VMM_CLI = VMM_ROOT / "target/x86_64-unknown-haiku/release/vmm-cli"
 HSLD_BIN = VMM_ROOT / "target/x86_64-unknown-haiku/release/hsld"
 HSL_BIN = VMM_ROOT / "target/x86_64-unknown-haiku/release/hsl"
 HSL_GUI = VMM_ROOT / "target/x86_64-unknown-haiku/release/hsl-gui"
+GUI_VERIFIER = VMM_ROOT / "target/x86_64-unknown-haiku/release/gui-verifier"
 HSL_AGENT = VMM_ROOT / "target/x86_64-unknown-linux-musl/release/hsl-agent"
 WL_DEMO = VMM_ROOT / "target/wl_demo"
 LINUX_KERNEL = (VMM_ROOT / "kernels/vmlinux-6.6.14").resolve()
 LINUX_DISK = VMM_ROOT / "kernels/ubuntu-jammy.ext4"
-
-GUI_VERIFIER_CPP = r"""
-#include "gui_proto.h"
-#include <cstdio>
-#include <cstring>
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/un.h>
-#include <unistd.h>
-
-int main(int argc, char** argv) {
-    using namespace hsl_gui;
-    const char* unix_path = nullptr;
-    for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--unix") == 0 && i + 1 < argc) {
-            unix_path = argv[++i];
-        }
-    }
-    if (!unix_path) return 2;
-
-    ::unlink(unix_path);
-    int lfd = ::socket(AF_UNIX, SOCK_STREAM, 0);
-    if (lfd < 0) return 3;
-    sockaddr_un addr{};
-    addr.sun_family = AF_UNIX;
-    std::strncpy(addr.sun_path, unix_path, sizeof(addr.sun_path) - 1);
-    if (::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) return 4;
-    ::chmod(unix_path, 0600);
-    if (::listen(lfd, 4) < 0) return 5;
-
-    FILE* out = std::fopen("/tmp/gui_verifier.log", "w");
-    auto logf = [&](const char* s) {
-        if (out) { std::fputs(s, out); std::fputc('\n', out); std::fflush(out); }
-    };
-    logf("GUI_VERIFIER_LISTENING");
-
-    int cfd = ::accept(lfd, nullptr, nullptr);
-    if (cfd < 0) return 6;
-
-    GuestMsg hello;
-    if (!ReadGuestMsg(cfd, hello) || hello.tag != kTagHello || hello.version != kGuiProtocolVersion) {
-        logf("ERR_BAD_HELLO");
-        return 7;
-    }
-    HostMsg ack;
-    ack.tag = kTagHelloAck;
-    ack.version = kGuiProtocolVersion;
-    ack.flag = true;
-    ack.width = 1280;
-    ack.height = 720;
-    if (!WriteHostMsg(cfd, ack)) return 8;
-    logf("GUI_VERIFIER_HELLO_OK");
-
-    uint32_t wid = 0;
-    bool got_create = false, got_frame = false, got_destroy = false;
-    while (!got_destroy) {
-        GuestMsg m;
-        if (!ReadGuestMsg(cfd, m)) break;
-        if (m.tag == kTagWindowCreate) {
-            wid = m.window_id;
-            if (m.width == 320 && m.height == 200 && m.title == "HSL GUI E2E") {
-                got_create = true;
-                logf("GUI_VERIFIER_CREATE_OK");
-            }
-        } else if (m.tag == kTagWindowFrame && !got_frame) {
-            // Check (0,0) white border = BGRA (FF,FF,FF,FF)
-            // Check (10,10) Haiku yellow header (R=FF,G=CC,B=00) = BGRA (00,CC,FF,FF)
-            size_t o0 = 0;
-            size_t o1 = 10u * m.stride + 10u * 4u;
-            if (m.width == 320 && m.height == 200 && o1 + 4 <= m.pixels.size()
-                && m.pixels[o0] == 0xFF && m.pixels[o0 + 1] == 0xFF && m.pixels[o0 + 2] == 0xFF && m.pixels[o0 + 3] == 0xFF
-                && m.pixels[o1] == 0x00 && m.pixels[o1 + 1] == 0xCC && m.pixels[o1 + 2] == 0xFF && m.pixels[o1 + 3] == 0xFF) {
-                got_frame = true;
-                logf("GUI_VERIFIER_FRAME_PIXELS_OK");
-            }
-            // Send mouse move + left button press + key 'a' (30) + window close
-            HostMsg ev;
-            ev.tag = kTagPointerMotion; ev.window_id = wid; ev.x = 50.0f; ev.y = 50.0f;
-            WriteHostMsg(cfd, ev);
-            ev = HostMsg{}; ev.tag = kTagPointerButton; ev.window_id = wid; ev.code = kBtnLeft; ev.flag = true;
-            WriteHostMsg(cfd, ev);
-            ev = HostMsg{}; ev.tag = kTagKeyEvent; ev.window_id = wid; ev.code = 30; ev.flag = true;
-            WriteHostMsg(cfd, ev);
-            ev = HostMsg{}; ev.tag = kTagWindowClose; ev.window_id = wid;
-            WriteHostMsg(cfd, ev);
-        } else if (m.tag == kTagWindowDestroy && m.window_id == wid) {
-            got_destroy = true;
-            logf("GUI_VERIFIER_DESTROY_OK");
-        }
-    }
-
-    if (got_create && got_frame && got_destroy) {
-        logf("GUI_VERIFIER_ALL_OK");
-    }
-    ::close(cfd);
-    ::close(lfd);
-    ::unlink(unix_path);
-    if (out) std::fclose(out);
-    return (got_create && got_frame && got_destroy) ? 0 : 9;
-}
-"""
 
 USER_BOOTSCRIPT = r"""#!/bin/sh
 sleep 2
@@ -263,34 +158,13 @@ def run_cmd(cmd, **kwargs):
 
 
 def main():
-    for path in (BASE_IMAGE, HAIKU_HPKG, BFS_SHELL, HAIKU_GXX, VMM_CLI, HSLD_BIN, HSL_BIN, HSL_GUI, HSL_AGENT, WL_DEMO, LINUX_KERNEL, LINUX_DISK):
+    for path in (BASE_IMAGE, HAIKU_HPKG, BFS_SHELL, VMM_CLI, HSLD_BIN, HSL_BIN, HSL_GUI, GUI_VERIFIER, HSL_AGENT, WL_DEMO, LINUX_KERNEL, LINUX_DISK):
         if not path.exists():
             print(f"MISSING required artifact: {path}", file=sys.stderr)
             sys.exit(1)
 
     with tempfile.TemporaryDirectory(prefix="haiku-gui-e2e-") as tmp:
         tmp_dir = Path(tmp)
-
-        verifier_src = tmp_dir / "gui_verifier.cpp"
-        verifier_bin = tmp_dir / "gui_verifier"
-        verifier_src.write_text(GUI_VERIFIER_CPP)
-        run_cmd([
-            str(HAIKU_GXX), "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
-            f"-I{VMM_ROOT / 'hsl-gui'}",
-            "-idirafter", str(SYS_INC / "os"),
-            "-idirafter", str(SYS_INC / "os/support"),
-            "-idirafter", str(SYS_INC / "posix"),
-            "-idirafter", str(SYS_INC / "bsd"),
-            "-idirafter", str(SYS_INC),
-            "-B", str(DEVEL_LIB),
-            "-L", str(DEVEL_LIB),
-            "-L", str(SYS_LIB),
-            "-L", str(GCC_LIB),
-            str(verifier_src),
-            "-lnetwork", "-lroot",
-            "-o", str(verifier_bin),
-        ])
-
         haiku_img = tmp_dir / "haiku-test.image"
         data_img = tmp_dir / "vmm-data.bfs"
         bootscript = tmp_dir / "UserBootscript"
@@ -306,7 +180,7 @@ def main():
             f"cp :{HSLD_BIN} /myfs/hsld\n"
             f"cp :{HSL_BIN} /myfs/hsl\n"
             f"cp :{HSL_GUI} /myfs/hsl-gui\n"
-            f"cp :{verifier_bin} /myfs/gui_verifier\n"
+            f"cp :{GUI_VERIFIER} /myfs/gui_verifier\n"
             f"cp :{HSL_AGENT} /myfs/hsl-agent\n"
             f"cp :{WL_DEMO} /myfs/wl_demo\n"
             f"cp :{LINUX_KERNEL} /myfs/vmlinux-6.6.14\n"
