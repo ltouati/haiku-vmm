@@ -4,6 +4,10 @@ use std::path::Path;
 use std::process::Command;
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=VMM_BUILD_DEBUG_INITRD");
+    if std::env::var_os("VMM_BUILD_DEBUG_INITRD").is_none() {
+        return;
+    }
     println!("cargo:rerun-if-changed=init.sh");
     println!("cargo:rerun-if-changed=create_image.sh");
     let out_dir = std::env::var("OUT_DIR").unwrap();
@@ -93,6 +97,10 @@ fn main() {
         .output()
         .expect("failed to run find");
     println!("{find_output:?}");
-    fs::copy(&output_img, Path::new("../kernels/initrd.img")).expect("failed to copy image");
+    let dst_img = Path::new("../kernels/initrd.img");
+    if let Some(parent) = dst_img.parent() {
+        fs::create_dir_all(parent).expect("failed to create kernels directory");
+    }
+    fs::copy(&output_img, dst_img).expect("failed to copy image");
     println!("Successfully built initrd: {}", output_img.display());
 }
