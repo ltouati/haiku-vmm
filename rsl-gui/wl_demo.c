@@ -133,7 +133,7 @@ static void render_frame(uint32_t* px, uint32_t w, uint32_t h, uint32_t frame, i
             uint8_t r = (uint8_t)((x * 255u / (w ? w : 1) + frame * 3u) & 0xFF);
             uint8_t g = (uint8_t)((y * 255u / (h ? h : 1)) & 0xFF);
             uint8_t b = (uint8_t)(160u - (r / 2u));
-            // White border & Haiku yellow header stripe
+            // White border & RenkuOS header stripe
             if (y < 24) { r = 0xFF; g = 0xCC; b = 0x00; }
             if (x < 3 || y < 3 || x + 3 >= w || y + 3 >= h) { r = 0xFF; g = 0xFF; b = 0xFF; }
             int dx = (int)x - cx;
@@ -141,7 +141,7 @@ static void render_frame(uint32_t* px, uint32_t w, uint32_t h, uint32_t frame, i
             if (cx >= 0 && dx * dx + dy * dy <= 256) {
                 r = 0xFF; g = 0x33; b = 0x55;
             }
-            // Wayland XRGB8888 / Haiku B_RGB32 little-endian: 0xAARRGGBB
+            // Wayland XRGB8888 / RenkuOS B_RGB32 little-endian: 0xAARRGGBB
             px[y * w + x] = 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
         }
     }
@@ -149,7 +149,7 @@ static void render_frame(uint32_t* px, uint32_t w, uint32_t h, uint32_t frame, i
 
 int main(int argc, char** argv) {
     int max_frames = 0;  // 0 = interactive until closed
-    const char* title = "Linux Wayland on Haiku (RSL)";
+    const char* title = "Linux Wayland on RenkuOS (RSL)";
     uint32_t width = 480;
     uint32_t height = 320;
     for (int i = 1; i < argc; ++i) {

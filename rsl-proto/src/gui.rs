@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Binary framing protocol between the in-guest Wayland bridge (`rsl-agent`)
-//! and the native Haiku `BWindow` host renderer (`rsl-gui`) over VirtIO-Vsock.
+//! and the native RenkuOS `BWindow` host renderer (`rsl-gui`) over VirtIO-Vsock.
 //!
 //! Wire format:
 //!   `[payload_len: u32 LE][tag: u8][payload...]`
@@ -44,7 +44,7 @@ pub const BTN_LEFT: u32 = 0x110;
 pub const BTN_RIGHT: u32 = 0x111;
 pub const BTN_MIDDLE: u32 = 0x112;
 
-/// Messages sent from the Linux guest Wayland bridge to the Haiku host renderer.
+/// Messages sent from the Linux guest Wayland bridge to the RenkuOS host renderer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GuiGuestMsg {
     Hello {
@@ -62,7 +62,7 @@ pub enum GuiGuestMsg {
         title: String,
     },
     /// BGRA32 (little-endian `B, G, R, A`, matching Wayland `ARGB8888`/`XRGB8888`
-    /// and Haiku `B_RGB32`) damaged rectangle update.
+    /// and RenkuOS `B_RGB32`) damaged rectangle update.
     WindowFrame {
         window_id: u32,
         buf_width: u32,
@@ -95,7 +95,7 @@ pub enum GuiGuestMsg {
     },
 }
 
-/// Messages sent from the Haiku host renderer to the Linux guest Wayland bridge.
+/// Messages sent from the RenkuOS host renderer to the Linux guest Wayland bridge.
 #[derive(Clone, Debug, PartialEq)]
 pub enum GuiHostMsg {
     HelloAck {
@@ -222,7 +222,11 @@ impl<'a> CursorReader<'a> {
 
     fn read_f32(&mut self) -> io::Result<f32> {
         let b = self.take(4)?;
-        Ok(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        if !v.is_finite() {
+            return Err(invalid_data("non-finite float in gui frame"));
+        }
+        Ok(v)
     }
 
     fn read_str(&mut self, max_len: usize) -> io::Result<String> {
@@ -257,8 +261,15 @@ struct FrameGeometry {
 }
 
 fn validate_frame_geometry(g: FrameGeometry) -> io::Result<()> {
-    if g.buf_width > MAX_GUI_DIM || g.buf_height > MAX_GUI_DIM {
-        return Err(invalid_data("gui buffer dimension exceeds MAX_GUI_DIM"));
+    if g.buf_width == 0
+        || g.buf_height == 0
+        || g.buf_width > MAX_GUI_DIM
+        || g.buf_height > MAX_GUI_DIM
+    {
+        return Err(invalid_data("gui buffer dimension out of range"));
+    }
+    if g.damage_w == 0 || g.damage_h == 0 {
+        return Err(invalid_data("empty gui damage rectangle"));
     }
     let end_x = g
         .damage_x
@@ -275,8 +286,9 @@ fn validate_frame_geometry(g: FrameGeometry) -> io::Result<()> {
         .damage_w
         .checked_mul(4)
         .ok_or_else(|| invalid_data("damage_w * 4 overflow"))?;
-    if g.damage_h > 0 && g.stride < min_stride {
-        return Err(invalid_data("stride smaller than damage_w * 4"));
+    let max_stride = MAX_GUI_DIM * 4;
+    if g.stride < min_stride || g.stride > max_stride {
+        return Err(invalid_data("stride out of allowed range"));
     }
     let expected_bytes = (g.stride as usize)
         .checked_mul(g.damage_h as usize)
@@ -412,6 +424,9 @@ pub fn encode_guest_msg(msg: &GuiGuestMsg) -> io::Result<Vec<u8>> {
 
 /// Decode a `GuiGuestMsg` from payload bytes (starting with the 1-byte tag).
 pub fn decode_guest_msg(payload: &[u8]) -> io::Result<GuiGuestMsg> {
+    if payload.is_empty() || payload.len() > MAX_GUI_FRAME_LEN {
+        return Err(invalid_data("invalid gui guest payload length"));
+    }
     let mut r = CursorReader::new(payload);
     let tag = r.read_u8()?;
     let msg = match tag {
@@ -625,6 +640,9 @@ pub fn encode_host_msg(msg: &GuiHostMsg) -> io::Result<Vec<u8>> {
 
 /// Decode a `GuiHostMsg` from payload bytes (starting with the 1-byte tag).
 pub fn decode_host_msg(payload: &[u8]) -> io::Result<GuiHostMsg> {
+    if payload.is_empty() || payload.len() > MAX_GUI_FRAME_LEN {
+        return Err(invalid_data("invalid gui host payload length"));
+    }
     let mut r = CursorReader::new(payload);
     let tag = r.read_u8()?;
     let msg = match tag {
@@ -705,8 +723,15 @@ fn read_framed<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
     if len == 0 || len > MAX_GUI_FRAME_LEN {
         return Err(invalid_data(format!("invalid gui frame length {len}")));
     }
-    let mut payload = vec![0u8; len];
-    r.read_exact(&mut payload)?;
+    // Grow incrementally rather than pre-allocating up to 32 MiB from a 4-byte prefix alone.
+    let mut payload = Vec::with_capacity(len.min(64 * 1024));
+    r.take(len as u64).read_to_end(&mut payload)?;
+    if payload.len() != len {
+        return Err(io::Error::new(
+            ErrorKind::UnexpectedEof,
+            "truncated gui frame payload",
+        ));
+    }
     Ok(payload)
 }
 
@@ -812,7 +837,7 @@ mod tests {
             },
             GuiGuestMsg::WindowDestroy { window_id: 7 },
             GuiGuestMsg::ClipboardSet {
-                text: "hello haiku".into(),
+                text: "hello renku".into(),
             },
         ];
 
@@ -873,7 +898,7 @@ mod tests {
                 mods_locked: 2,
             },
             GuiHostMsg::ClipboardUpdate {
-                text: "from haiku".into(),
+                text: "from renku".into(),
             },
         ];
 
@@ -978,5 +1003,27 @@ mod tests {
         assert_eq!(hbuf.len(), 4 + 9);
         let mut hcur = Cursor::new(hbuf);
         assert_eq!(read_gui_host_msg(&mut hcur).unwrap(), ack);
+
+        // Reject NaN/Inf floats and zero-size damage rectangles
+        let nan_msg = GuiHostMsg::PointerMotion {
+            window_id: 1,
+            x: f32::NAN,
+            y: 10.0,
+        };
+        let nan_wire = encode_host_msg(&nan_msg).unwrap();
+        assert!(decode_host_msg(&nan_wire).is_err());
+
+        let empty_dmg = GuiGuestMsg::WindowFrame {
+            window_id: 1,
+            buf_width: 10,
+            buf_height: 10,
+            damage_x: 0,
+            damage_y: 0,
+            damage_w: 0,
+            damage_h: 2,
+            stride: 8,
+            pixels: vec![0; 16],
+        };
+        assert!(encode_guest_msg(&empty_dmg).is_err());
     }
 }

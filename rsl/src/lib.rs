@@ -80,6 +80,9 @@ pub trait VmLauncher: Send + Sync + 'static {
         Ok(())
     }
     fn stop_persistent_gui(&self) {}
+    fn reserved_ports(&self) -> Vec<u16> {
+        Vec::new()
+    }
 }
 
 pub struct DaemonConfig {

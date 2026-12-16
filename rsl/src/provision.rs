@@ -10,6 +10,8 @@
 //!   format `/dev/vda` as ext4, extract the rootfs, and install `/sbin/rsl-agent`.
 
 use std::fs;
+use std::io::Read;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -173,29 +175,243 @@ fn parse_latest_ubuntu_tarball(html: &str) -> Option<String> {
     best.map(|(_, f)| f)
 }
 
-/// Parse Alpine's `latest-releases.yaml` for the `alpine-minirootfs` tarball filename.
-fn parse_alpine_latest_yaml(yaml: &str) -> Option<String> {
+fn is_safe_tarball_filename(fname: &str) -> bool {
+    !fname.is_empty()
+        && fname.len() <= 128
+        && !fname.contains("..")
+        && !fname.starts_with('.')
+        && !fname.starts_with('-')
+        && fname
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Parse Alpine's `latest-releases.yaml` for the `alpine-minirootfs` tarball filename and optional SHA-256.
+fn parse_alpine_latest_yaml_with_sha256(yaml: &str) -> Option<(String, Option<String>)> {
     let mut in_minirootfs = false;
+    let mut found_file: Option<String> = None;
+    let mut found_sha256: Option<String> = None;
     for line in yaml.lines() {
-        let trimmed = line.trim().trim_start_matches('-').trim();
-        if let Some(flavor) = trimmed.strip_prefix("flavor:") {
+        let trimmed = line.trim();
+        let is_new_item = trimmed.starts_with('-');
+        let body = trimmed.trim_start_matches('-').trim();
+        if is_new_item && in_minirootfs && found_file.is_some() {
+            break;
+        }
+        if let Some(flavor) = body.strip_prefix("flavor:") {
             in_minirootfs = flavor.trim() == "alpine-minirootfs";
-        } else if in_minirootfs && let Some(file_val) = trimmed.strip_prefix("file:") {
+            if in_minirootfs {
+                found_file = None;
+                found_sha256 = None;
+            }
+        } else if in_minirootfs && let Some(file_val) = body.strip_prefix("file:") {
             let fname = file_val.trim().trim_matches('"').trim_matches('\'');
             if fname.starts_with("alpine-minirootfs-")
                 && fname.ends_with(".tar.gz")
-                && !fname.contains('/')
+                && is_safe_tarball_filename(fname)
             {
-                return Some(fname.to_string());
+                found_file = Some(fname.to_string());
             }
+        } else if in_minirootfs && let Some(sha_val) = body.strip_prefix("sha256:") {
+            let hex = sha_val.trim().trim_matches('"').trim_matches('\'');
+            if is_valid_sha256_hex(hex) {
+                found_sha256 = Some(hex.to_ascii_lowercase());
+            }
+        }
+    }
+    found_file.map(|f| (f, found_sha256))
+}
+
+/// Parse Alpine's `latest-releases.yaml` for the `alpine-minirootfs` tarball filename.
+#[cfg_attr(not(test), allow(dead_code))]
+fn parse_alpine_latest_yaml(yaml: &str) -> Option<String> {
+    parse_alpine_latest_yaml_with_sha256(yaml).map(|(f, _)| f)
+}
+
+/// Parse a `SHA256SUMS` text file (`<64-hex>  <filename>` or `*<filename>`) for `target_file`.
+fn parse_sha256sums_for_file(text: &str, target_file: &str) -> Option<String> {
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(hex) = parts.next() else {
+            continue;
+        };
+        let Some(raw_fname) = parts.next() else {
+            continue;
+        };
+        let fname = raw_fname
+            .trim_start_matches('*')
+            .trim_start_matches("./");
+        if fname == target_file && is_valid_sha256_hex(hex) {
+            return Some(hex.to_ascii_lowercase());
         }
     }
     None
 }
 
+/// Pure-Rust FIPS 180-4 SHA-256 streaming digest (avoids adding external crypto crates).
+struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bits: u64,
+}
+
+impl Sha256 {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bits: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for (i, &wi) in w.iter().enumerate() {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(Self::K[i])
+                .wrapping_add(wi);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        let add = [a, b, c, d, e, f, g, h];
+        for i in 0..8 {
+            state[i] = state[i].wrapping_add(add[i]);
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bits = self.total_bits.wrapping_add((data.len() as u64) * 8);
+        if self.buf_len > 0 {
+            let need = 64 - self.buf_len;
+            let take = data.len().min(need);
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let blk = self.buf;
+                Self::compress(&mut self.state, &blk);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let blk: [u8; 64] = data[..64].try_into().unwrap();
+            Self::compress(&mut self.state, &blk);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finalize_hex(mut self) -> String {
+        let bits = self.total_bits;
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            let blk = self.buf;
+            Self::compress(&mut self.state, &blk);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bits.to_be_bytes());
+        let blk = self.buf;
+        Self::compress(&mut self.state, &blk);
+        let mut hex = String::with_capacity(64);
+        for word in self.state {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{word:08x}");
+        }
+        hex
+    }
+}
+
+fn verify_file_sha256(path: &Path, expected_hex: &str) -> anyhow::Result<()> {
+    let mut f = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual = hasher.finalize_hex();
+    if !actual.eq_ignore_ascii_case(expected_hex) {
+        bail!(
+            "SHA-256 mismatch for '{}': expected {}, got {}",
+            path.display(),
+            expected_hex.to_ascii_lowercase(),
+            actual
+        );
+    }
+    Ok(())
+}
+
 fn curl_fetch_text(url: &str) -> Option<String> {
     let out = Command::new("curl")
-        .args(["-fsSL", "--max-time", "15", url])
+        .args([
+            "-fsSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--max-time",
+            "15",
+            url,
+        ])
         .stdin(Stdio::null())
         .output()
         .ok()?;
@@ -205,15 +421,15 @@ fn curl_fetch_text(url: &str) -> Option<String> {
     String::from_utf8(out.stdout).ok()
 }
 
-/// Resolve the latest official `(download_url, cache_filename)` for `distro`, falling back
-/// cleanly to the pinned latest known release if the index query fails.
-fn resolve_distro_download(distro: &Distro) -> (String, String) {
+/// Resolve the latest official `(download_url, cache_filename, optional_sha256)` for `distro`,
+/// falling back cleanly to the pinned latest known release if the index query fails.
+fn resolve_distro_download(distro: &Distro) -> (String, String, Option<String>) {
     match distro {
         Distro::Alpine => {
             if let Some(yaml) = curl_fetch_text(ALPINE_LATEST_YAML_URL)
-                && let Some(fname) = parse_alpine_latest_yaml(&yaml)
+                && let Some((fname, sha256)) = parse_alpine_latest_yaml_with_sha256(&yaml)
             {
-                return (format!("{ALPINE_LATEST_BASE_URL}{fname}"), fname);
+                return (format!("{ALPINE_LATEST_BASE_URL}{fname}"), fname, sha256);
             }
         }
         Distro::UbuntuSeries(series) => {
@@ -221,13 +437,16 @@ fn resolve_distro_download(distro: &Distro) -> (String, String) {
             if let Some(html) = curl_fetch_text(&rel_url)
                 && let Some(fname) = parse_latest_ubuntu_tarball(&html)
             {
-                return (format!("{rel_url}{fname}"), fname);
+                let sha = curl_fetch_text(&format!("{rel_url}SHA256SUMS"))
+                    .and_then(|s| parse_sha256sums_for_file(&s, &fname));
+                return (format!("{rel_url}{fname}"), fname, sha);
             }
         }
         Distro::Debian => {
             return (
                 DISTRO_DEBIAN_FALLBACK_URL.to_string(),
                 "debian-bookworm-slim-amd64.tar.xz".to_string(),
+                None,
             );
         }
         Distro::UbuntuLts | Distro::UbuntuLatest => {
@@ -241,7 +460,9 @@ fn resolve_distro_download(distro: &Distro) -> (String, String) {
                     if let Some(html) = curl_fetch_text(&rel_url)
                         && let Some(fname) = parse_latest_ubuntu_tarball(&html)
                     {
-                        return (format!("{rel_url}{fname}"), fname);
+                        let sha = curl_fetch_text(&format!("{rel_url}SHA256SUMS"))
+                            .and_then(|s| parse_sha256sums_for_file(&s, &fname));
+                        return (format!("{rel_url}{fname}"), fname, sha);
                     }
                 }
             }
@@ -252,9 +473,10 @@ fn resolve_distro_download(distro: &Distro) -> (String, String) {
     let fname = url
         .rsplit('/')
         .next()
+        .filter(|s| is_safe_tarball_filename(s))
         .unwrap_or("rootfs.tar.gz")
         .to_string();
-    (url, fname)
+    (url, fname, None)
 }
 
 /// Configuration for automatic first-boot QCOW2 disk provisioning.
@@ -334,15 +556,11 @@ fn validate_disk_size_gb(disk_size_gb: u64) -> anyhow::Result<u64> {
         .ok_or_else(|| anyhow::anyhow!("disk size overflow"))
 }
 
-/// Stage a host file into `dst` as a real directory entry (never a symlink, because
-/// VirtIO-9P returns symlinks verbatim for guest-side resolution). Uses fast zero-copy
-/// `hard_link` first and falls back to `fs::copy` across filesystems.
+/// Stage a host file into `dst` as an isolated copy (never a symlink or hardlink, so the
+/// bootstrap guest mounted over VirtIO-9P cannot mutate host binaries or cached tarballs).
 fn stage_file(src: &Path, dst: &Path) -> anyhow::Result<()> {
-    if dst.exists() {
+    if fs::symlink_metadata(dst).is_ok() {
         let _ = fs::remove_file(dst);
-    }
-    if fs::hard_link(src, dst).is_ok() {
-        return Ok(());
     }
     fs::copy(src, dst)
         .with_context(|| format!("failed to stage '{}' -> '{}'", src.display(), dst.display()))?;
@@ -382,9 +600,15 @@ fn resolve_or_download_tarball(cfg: &ProvisionConfig) -> anyhow::Result<PathBuf>
             cfg.cache_dir.display()
         )
     })?;
-    let (url, cache_filename) = resolve_distro_download(&cfg.distro);
+    let (url, cache_filename, expected_sha256) = resolve_distro_download(&cfg.distro);
+    if !is_safe_tarball_filename(&cache_filename) {
+        bail!("unsafe rootfs tarball filename '{cache_filename}'");
+    }
     let cached = cfg.cache_dir.join(&cache_filename);
     if cached.is_file() && fs::metadata(&cached).is_ok_and(|m| m.len() > 0) {
+        if let Some(ref expected) = expected_sha256 {
+            verify_file_sha256(&cached, expected)?;
+        }
         eprintln!(
             "rsl-provision: using cached {} rootfs '{}'",
             cfg.distro.as_str(),
@@ -404,7 +628,16 @@ fn resolve_or_download_tarball(cfg: &ProvisionConfig) -> anyhow::Result<PathBuf>
         cfg.distro.as_str()
     );
     let status = Command::new("curl")
-        .args(["-fSL", "--retry", "2", "-o"])
+        .args([
+            "-fSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--retry",
+            "2",
+            "-o",
+        ])
         .arg(&tmp)
         .arg(&url)
         .stdin(Stdio::null())
@@ -415,6 +648,9 @@ fn resolve_or_download_tarball(cfg: &ProvisionConfig) -> anyhow::Result<PathBuf>
     }
     if fs::metadata(&tmp).map_or(0, |m| m.len()) == 0 {
         bail!("downloaded tarball from '{url}' is empty");
+    }
+    if let Some(ref expected) = expected_sha256 {
+        verify_file_sha256(&tmp, expected)?;
     }
 
     fs::rename(&tmp, &cached).with_context(|| {
@@ -515,7 +751,9 @@ pub fn ensure_disk_provisioned(cfg: &ProvisionConfig) -> anyhow::Result<Provisio
 
     let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
     let stage_dir = parent_dir.join(format!(".rsl-stage-{}-{seq}", std::process::id()));
-    fs::create_dir_all(&stage_dir)?;
+    let mut db = fs::DirBuilder::new();
+    db.mode(0o700);
+    db.create(&stage_dir)?;
     let _stage_guard = TempPathGuard::dir(stage_dir.clone());
 
     let staged_tar_name = staged_tarball_name(&tarball);
@@ -570,6 +808,8 @@ pub fn ensure_disk_provisioned(cfg: &ProvisionConfig) -> anyhow::Result<Provisio
         let log_f = fs::OpenOptions::new()
             .create(true)
             .append(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(log_path)?;
         let err_f = log_f.try_clone()?;
         cmd.stdout(Stdio::from(log_f)).stderr(Stdio::from(err_f));
@@ -585,12 +825,23 @@ pub fn ensure_disk_provisioned(cfg: &ProvisionConfig) -> anyhow::Result<Provisio
     })?;
 
     let err_marker = stage_dir.join(".provision_err");
-    if err_marker.is_file() {
-        let msg = fs::read_to_string(&err_marker).unwrap_or_default();
+    if let Ok(meta) = fs::symlink_metadata(&err_marker)
+        && meta.file_type().is_file()
+    {
+        let mut msg_bytes = Vec::new();
+        if let Ok(f) = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&err_marker)
+            && f.metadata().is_ok_and(|m| m.is_file())
+        {
+            let _ = f.take(4096).read_to_end(&mut msg_bytes);
+        }
+        let msg = String::from_utf8_lossy(&msg_bytes);
         bail!("guest bootstrap failed: {}", msg.trim());
     }
     let ok_marker = stage_dir.join(".provision_ok");
-    if !ok_marker.is_file() {
+    if !fs::symlink_metadata(&ok_marker).is_ok_and(|m| m.file_type().is_file()) {
         bail!(
             "bootstrap VM exited ({status}) without creating .provision_ok marker (check vmm log)"
         );
@@ -875,5 +1126,40 @@ exit 0
             .filter(|n| n.starts_with(".rsl-"))
             .collect();
         assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn test_stage_file_copies_without_hardlinking_and_sha256_verification() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("rsl-agent");
+        let dst = dir.path().join("staged-agent");
+        fs::write(&src, b"abc").unwrap();
+
+        stage_file(&src, &dst).unwrap();
+        assert_ne!(
+            fs::metadata(&src).unwrap().ino(),
+            fs::metadata(&dst).unwrap().ino(),
+            "stage_file must copy rather than hardlink so guest cannot mutate host binaries"
+        );
+        // FIPS 180-4 SHA-256("abc")
+        let abc_sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        verify_file_sha256(&dst, abc_sha256).unwrap();
+        assert!(verify_file_sha256(&dst, &"0".repeat(64)).is_err());
+
+        let yaml = format!(
+            "- flavor: alpine-minirootfs\n  file: alpine-minirootfs-3.25.1-x86_64.tar.gz\n  sha256: {abc_sha256}\n"
+        );
+        assert_eq!(
+            parse_alpine_latest_yaml_with_sha256(&yaml),
+            Some((
+                "alpine-minirootfs-3.25.1-x86_64.tar.gz".to_string(),
+                Some(abc_sha256.to_string())
+            ))
+        );
+        // Reject unsafe traversal/shell chars in YAML file field.
+        let evil_yaml = "- flavor: alpine-minirootfs\n  file: alpine-minirootfs-3.25;id.tar.gz\n";
+        assert_eq!(parse_alpine_latest_yaml_with_sha256(evil_yaml), None);
     }
 }

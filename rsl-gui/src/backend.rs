@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! GUI platform backend trait (`HaikuBackend` on Haiku via `be_shim.cpp`, plus `MockBackend`
+//! GUI platform backend trait (`RenkuBackend` on RenkuOS via `be_shim.cpp`, plus `MockBackend`
 //! for pure-Rust tests on Linux).
 
 #[cfg(target_os = "haiku")]
@@ -51,7 +51,7 @@ pub trait GuiEventHandler: Send + Sync + 'static {
     fn on_pointer_motion(&self, wid: u32, x: f32, y: f32);
     fn on_pointer_wheel(&self, wid: u32, dx: f32, dy: f32);
     fn on_pointer_button(&self, wid: u32, linux_btn: u32, pressed: bool);
-    fn on_key(&self, wid: u32, haiku_key: i32, haiku_mods: u32, pressed: bool);
+    fn on_key(&self, wid: u32, renku_key: i32, renku_mods: u32, pressed: bool);
     fn on_configure(&self, wid: u32, width: u32, height: u32, active: bool);
     /// Returns `true` if the window should close immediately (guest disconnected or repeated close).
     fn on_close_requested(&self, wid: u32) -> bool;
@@ -65,19 +65,19 @@ pub trait GuiEventHandler: Send + Sync + 'static {
 }
 
 #[cfg(target_os = "haiku")]
-pub mod haiku {
+pub mod renku {
     use super::*;
     use crate::control::{VmStatusSink, VmStatusSnapshot, encode_vm_state};
-    use crate::keymap::{HaikuKeyMapView, build_xkb_keymap_from_haiku};
+    use crate::keymap::{RenkuKeyMapView, build_xkb_keymap_from_renku};
     use rsl_proto::gui::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, MAX_GUI_CLIPBOARD_LEN};
     use std::ffi::{CString, c_char, c_void};
     use std::path::Path;
-    use std::sync::atomic::{AtomicPtr, Ordering};
+    use std::sync::RwLock;
 
     const B_PRIMARY_MOUSE_BUTTON: u32 = 0x01;
     const B_SECONDARY_MOUSE_BUTTON: u32 = 0x02;
     const B_TERTIARY_MOUSE_BUTTON: u32 = 0x04;
-    const HAIKU_CHARS_SCAN_LIMIT: usize = 65_536;
+    const RENKU_CHARS_SCAN_LIMIT: usize = 65_536;
 
     #[repr(C)]
     struct BeVmStatus {
@@ -234,9 +234,9 @@ pub mod haiku {
         }
     }
 
-    extern "C" fn cb_button(ud: *mut c_void, wid: u32, haiku_mask_btn: u32, pressed: u8) {
+    extern "C" fn cb_button(ud: *mut c_void, wid: u32, renku_mask_btn: u32, pressed: u8) {
         let ctx = unsafe { &*(ud.cast::<CallbackContext>()) };
-        let linux_btn = match haiku_mask_btn {
+        let linux_btn = match renku_mask_btn {
             B_PRIMARY_MOUSE_BUTTON => BTN_LEFT,
             B_SECONDARY_MOUSE_BUTTON => BTN_RIGHT,
             B_TERTIARY_MOUSE_BUTTON => BTN_MIDDLE,
@@ -349,7 +349,7 @@ pub mod haiku {
         // Compute tight upper bound of valid `chars` buffer offsets from all key_map tables + dead keys.
         let mut max_end = 1usize;
         let mut account_off = |off: i32| {
-            if off > 0 && (off as usize) < HAIKU_CHARS_SCAN_LIMIT {
+            if off > 0 && (off as usize) < RENKU_CHARS_SCAN_LIMIT {
                 let u = off as usize;
                 let entry_len = usize::from(unsafe { *raw.chars.add(u) }).min(4);
                 max_end = max_end.max(u + 1 + entry_len);
@@ -371,7 +371,7 @@ pub mod haiku {
         }
         let chars_slice = unsafe { std::slice::from_raw_parts(raw.chars, max_end) };
 
-        let view = HaikuKeyMapView {
+        let view = RenkuKeyMapView {
             caps_key: raw.caps_key,
             scroll_key: raw.scroll_key,
             num_key: raw.num_key,
@@ -404,7 +404,7 @@ pub mod haiku {
             tilde_tables: raw.tilde_tables,
             chars: chars_slice,
         };
-        *out = Some(build_xkb_keymap_from_haiku(&view));
+        *out = Some(build_xkb_keymap_from_renku(&view));
     }
 
     fn with_c_status<F: FnOnce(&BeVmStatus)>(status: &VmStatusSnapshot, f: F) {
@@ -442,16 +442,27 @@ pub mod haiku {
         f(&raw);
     }
 
-    pub struct HaikuBackend {
-        app: AtomicPtr<BeAppHandle>,
+    pub struct RenkuBackend {
+        // Guards the raw `BeAppHandle*` across concurrent worker threads so `be_app_destroy`
+        // cannot race with an in-flight FFI call after `be_app_run` returns.
+        app: RwLock<Option<usize>>,
     }
 
-    impl HaikuBackend {
+    impl RenkuBackend {
         #[must_use]
         pub fn new() -> Arc<Self> {
             Arc::new(Self {
-                app: AtomicPtr::new(std::ptr::null_mut()),
+                app: RwLock::new(None),
             })
+        }
+
+        fn with_app<F: FnOnce(*mut BeAppHandle)>(&self, f: F) {
+            let Ok(guard) = self.app.read() else {
+                return;
+            };
+            if let Some(raw) = *guard {
+                f(raw as *mut BeAppHandle);
+            }
         }
 
         /// Create `BApplication`, run its event loop until quit, and cleanly tear down.
@@ -473,11 +484,16 @@ pub mod haiku {
                 on_vm_switch_distro: cb_vm_switch_distro,
             };
             let handle = unsafe { be_app_create(cbs) };
-            self.app.store(handle, Ordering::Release);
+            if let Ok(mut guard) = self.app.write() {
+                *guard = (!handle.is_null()).then_some(handle as usize);
+            }
             unsafe {
                 be_app_run(handle);
             }
-            self.app.store(std::ptr::null_mut(), Ordering::Release);
+            // Wait for every in-flight reader on worker threads to exit FFI before destroying.
+            if let Ok(mut guard) = self.app.write() {
+                *guard = None;
+            }
             unsafe {
                 be_app_destroy(handle);
                 drop(Box::from_raw(ctx));
@@ -485,71 +501,48 @@ pub mod haiku {
         }
 
         pub fn install_deskbar(&self, tray_addon_path: &Path) {
-            let app = self.app.load(Ordering::Acquire);
-            if app.is_null() {
-                return;
-            }
             let s = tray_addon_path.to_string_lossy();
             if let Ok(c_path) = CString::new(s.as_ref()) {
-                unsafe { be_deskbar_install(app, c_path.as_ptr()) };
+                self.with_app(|app| unsafe { be_deskbar_install(app, c_path.as_ptr()) });
             }
         }
 
         pub fn remove_deskbar(&self) {
-            let app = self.app.load(Ordering::Acquire);
-            if !app.is_null() {
-                unsafe { be_deskbar_remove(app) };
-            }
+            self.with_app(|app| unsafe { be_deskbar_remove(app) });
         }
 
         pub fn toggle_config_popup(&self, screen_x: f32, screen_y: f32, status: &VmStatusSnapshot) {
-            let app = self.app.load(Ordering::Acquire);
-            if app.is_null() {
-                return;
-            }
-            with_c_status(status, |raw| unsafe {
-                be_config_popup_toggle(app, screen_x, screen_y, raw);
+            self.with_app(|app| {
+                with_c_status(status, |raw| unsafe {
+                    be_config_popup_toggle(app, screen_x, screen_y, raw);
+                });
             });
         }
     }
 
-    impl VmStatusSink for HaikuBackend {
+    impl VmStatusSink for RenkuBackend {
         fn on_vm_status_updated(&self, status: &VmStatusSnapshot) {
-            let app = self.app.load(Ordering::Acquire);
-            if app.is_null() {
-                return;
-            }
-            with_c_status(status, |raw| unsafe {
-                be_vm_status_update(app, raw);
+            self.with_app(|app| {
+                with_c_status(status, |raw| unsafe {
+                    be_vm_status_update(app, raw);
+                });
             });
         }
     }
 
-    impl GuiBackend for HaikuBackend {
+    impl GuiBackend for RenkuBackend {
         fn create_window(&self, wid: u32, width: u32, height: u32, title: &str) {
-            let app = self.app.load(Ordering::Acquire);
-            if app.is_null() {
-                return;
-            }
             let c_title = CString::new(title.replace('\0', " ")).unwrap_or_default();
-            unsafe { be_win_create(app, wid, width, height, c_title.as_ptr()) };
+            self.with_app(|app| unsafe { be_win_create(app, wid, width, height, c_title.as_ptr()) });
         }
 
         fn set_title(&self, wid: u32, title: &str) {
-            let app = self.app.load(Ordering::Acquire);
-            if app.is_null() {
-                return;
-            }
             let c_title = CString::new(title.replace('\0', " ")).unwrap_or_default();
-            unsafe { be_win_set_title(app, wid, c_title.as_ptr()) };
+            self.with_app(|app| unsafe { be_win_set_title(app, wid, c_title.as_ptr()) });
         }
 
         fn blit_window(&self, wid: u32, rect: BlitRect, pixels: &[u8]) {
-            let app = self.app.load(Ordering::Acquire);
-            if app.is_null() {
-                return;
-            }
-            unsafe {
+            self.with_app(|app| unsafe {
                 be_win_blit(
                     app,
                     wid,
@@ -563,21 +556,15 @@ pub mod haiku {
                     pixels.as_ptr(),
                     pixels.len(),
                 );
-            }
+            });
         }
 
         fn destroy_window(&self, wid: u32) {
-            let app = self.app.load(Ordering::Acquire);
-            if !app.is_null() {
-                unsafe { be_win_destroy(app, wid) };
-            }
+            self.with_app(|app| unsafe { be_win_destroy(app, wid) });
         }
 
         fn destroy_all_windows(&self) {
-            let app = self.app.load(Ordering::Acquire);
-            if !app.is_null() {
-                unsafe { be_win_destroy_all(app) };
-            }
+            self.with_app(|app| unsafe { be_win_destroy_all(app) });
         }
 
         fn read_clipboard(&self) -> Option<String> {
@@ -603,23 +590,20 @@ pub mod haiku {
         }
 
         fn quit(&self) {
-            let app = self.app.load(Ordering::Acquire);
-            if !app.is_null() {
-                unsafe { be_app_quit(app) };
-            }
+            self.with_app(|app| unsafe { be_app_quit(app) });
         }
     }
 
-    /// Native Haiku Media Kit (`BSoundPlayer`) sink backing `AudioBridge`.
-    pub struct HaikuAudioSink {
+    /// Native RenkuOS Media Kit (`BSoundPlayer`) sink backing `AudioBridge`.
+    pub struct RenkuAudioSink {
         handle: *mut BeAudioHandle,
     }
 
     // SAFETY: `RslAudioPlayer` synchronizes all ring-buffer & lifecycle ops internally.
-    unsafe impl Send for HaikuAudioSink {}
-    unsafe impl Sync for HaikuAudioSink {}
+    unsafe impl Send for RenkuAudioSink {}
+    unsafe impl Sync for RenkuAudioSink {}
 
-    impl HaikuAudioSink {
+    impl RenkuAudioSink {
         #[must_use]
         pub fn new() -> Arc<Self> {
             Arc::new(Self {
@@ -628,7 +612,7 @@ pub mod haiku {
         }
     }
 
-    impl Drop for HaikuAudioSink {
+    impl Drop for RenkuAudioSink {
         fn drop(&mut self) {
             if !self.handle.is_null() {
                 unsafe { be_audio_destroy(self.handle) };
@@ -637,7 +621,7 @@ pub mod haiku {
         }
     }
 
-    impl crate::audio::AudioSink for HaikuAudioSink {
+    impl crate::audio::AudioSink for RenkuAudioSink {
         fn configure(&self, header: rsl_proto::interop::AudioStreamHeader) {
             if !self.handle.is_null() {
                 unsafe { be_audio_configure(self.handle, header.sample_rate, header.channels) };

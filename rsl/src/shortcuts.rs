@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Renku / Haiku Deskbar shortcut manager for Linux applications launched via `rsl`.
+//! RenkuOS Deskbar shortcut manager for Linux applications launched via `rsl`.
 //!
 //! Creates, lists, removes, and syncs executable Deskbar menu entries under
 //! `/boot/home/config/settings/deskbar/menu/Applications/<submenu>/<name>` so Linux
@@ -7,11 +7,15 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Default Haiku/Renku user Deskbar Applications menu directory.
+const MAX_SYNCED_SHORTCUTS: usize = 256;
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Default RenkuOS user Deskbar Applications menu directory.
 pub const DEFAULT_DESKBAR_APPS_DIR: &str = "/boot/home/config/settings/deskbar/menu/Applications";
 /// Default submenu under Deskbar -> Applications.
 pub const DEFAULT_SHORTCUT_SUBMENU: &str = "Linux";
@@ -19,6 +23,7 @@ pub const DEFAULT_SHORTCUT_SUBMENU: &str = "Linux";
 pub const DEFAULT_DAEMON_AUTOSTART_SCRIPT: &str = "/boot/home/config/settings/rsl/start-rsld.sh";
 
 const SHORTCUT_MARKER: &str = "# RSL-DESKBAR-SHORTCUT-V1";
+const LEGACY_SHORTCUT_MARKER: &str = "# HSL-DESKBAR-SHORTCUT-V1";
 
 /// Specification for creating a Deskbar shortcut.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,10 +87,10 @@ pub fn validate_menu_segment(name: &str, allow_empty: bool) -> io::Result<String
             "shortcut name must not be empty",
         ));
     }
-    if trimmed == "." || trimmed == ".." {
+    if trimmed.starts_with('.') || trimmed.starts_with('-') {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "shortcut name must not be '.' or '..'",
+            "shortcut name must not start with '.' or '-'",
         ));
     }
     if trimmed
@@ -252,6 +257,13 @@ pub fn render_shortcut_script(spec: &ShortcutSpec) -> io::Result<String> {
     let rsl_q = shell_quote(&spec.rsl_bin.to_string_lossy());
     let sock_q = shell_quote(&spec.socket_path.to_string_lossy());
     let autostart_q = shell_quote(&spec.daemon_script.to_string_lossy());
+    let app_name_q = shell_quote(&clean_name);
+    let prog_q = shell_quote(&spec.command[0]);
+    let msg_id_raw: String = clean_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .collect();
+    let msg_id_q = shell_quote(&format!("rsl-launch-{msg_id_raw}"));
     let quoted_cmd: Vec<String> = spec.command.iter().map(|a| shell_quote(a)).collect();
     let cmd_joined = quoted_cmd.join(" ");
     let cmd_display = spec.command.join(" ").replace(['\r', '\n'], " ");
@@ -266,20 +278,61 @@ pub fn render_shortcut_script(spec: &ShortcutSpec) -> io::Result<String> {
         let safe_src = src.replace(['\r', '\n'], "");
         script.push_str(&format!("# RSL-SOURCE: {safe_src}\n"));
     }
+    script.push_str(&format!("APP_NAME={app_name_q}\n"));
+    script.push_str(&format!("APP_PROG={prog_q}\n"));
+    script.push_str(&format!("NOTIFY_ID={msg_id_q}\n"));
     script.push_str(&format!("RSL_BIN={rsl_q}\n"));
     script.push_str(&format!("RSL_SOCK={sock_q}\n"));
     script.push_str(&format!("RSLD_AUTOSTART={autostart_q}\n"));
     script.push_str(
-        "if ! \"$RSL_BIN\" --socket \"$RSL_SOCK\" --status >/dev/null 2>&1; then\n\
+        "NOTIFY_BIN=\"${RSL_NOTIFY_BIN:-/boot/system/bin/notify}\"\n\
+         ALERT_BIN=\"${RSL_ALERT_BIN:-/boot/system/bin/alert}\"\n\
+         rsl_notify() {\n\
+         \tif [ -x \"$NOTIFY_BIN\" ]; then\n\
+         \t\t\"$NOTIFY_BIN\" --group 'RSL' --type \"$1\" --title \"$2\" --messageID \"$NOTIFY_ID\" --timeout 5 \"$3\" >/dev/null 2>&1 || true\n\
+         \tfi\n\
+         }\n\
+         rsl_alert() {\n\
+         \tif [ -x \"$ALERT_BIN\" ]; then\n\
+         \t\t\"$ALERT_BIN\" --stop \"$1\" 'OK' >/dev/null 2>&1 || true\n\
+         \telse\n\
+         \t\trsl_notify error \"Failed to launch $APP_NAME\" \"$1\"\n\
+         \tfi\n\
+         }\n\
+         if [ ! -x \"$RSL_BIN\" ]; then\n\
+         \trsl_alert \"Cannot launch $APP_NAME: rsl client not found at $RSL_BIN.\"\n\
+         \texit 1\n\
+         fi\n\
+         STATUS_OUT=$(\"$RSL_BIN\" --socket \"$RSL_SOCK\" --status 2>&1)\n\
+         STATUS_RC=$?\n\
+         if [ \"$STATUS_RC\" -ne 0 ]; then\n\
+         \trsl_notify information \"Starting $APP_NAME\" 'Starting RSL daemon and booting Linux VM...'\n\
          \tif [ -x \"$RSLD_AUTOSTART\" ]; then\n\
          \t\t\"$RSLD_AUTOSTART\" >/dev/null 2>&1 &\n\
-         \t\ti=0\n\
-         \t\twhile [ $i -lt 50 ]; do\n\
-         \t\t\t\"$RSL_BIN\" --socket \"$RSL_SOCK\" --status >/dev/null 2>&1 && break\n\
-         \t\t\tsleep 0.1\n\
-         \t\t\ti=$((i + 1))\n\
-         \t\tdone\n\
+         \telse\n\
+         \t\tRSLD_FALLBACK=\"$(dirname \"$RSL_BIN\")/rsld\"\n\
+         \t\tif [ -x \"$RSLD_FALLBACK\" ]; then\n\
+         \t\t\t\"$RSLD_FALLBACK\" --socket \"$RSL_SOCK\" >/dev/null 2>&1 &\n\
+         \t\telif [ -x /boot/system/bin/rsld ]; then\n\
+         \t\t\t/boot/system/bin/rsld --socket \"$RSL_SOCK\" >/dev/null 2>&1 &\n\
+         \t\tfi\n\
          \tfi\n\
+         \ti=0\n\
+         \twhile [ $i -lt 50 ]; do\n\
+         \t\t\"$RSL_BIN\" --socket \"$RSL_SOCK\" --status >/dev/null 2>&1 && break\n\
+         \t\tsleep 0.1\n\
+         \t\ti=$((i + 1))\n\
+         \tdone\n\
+         \tif ! \"$RSL_BIN\" --socket \"$RSL_SOCK\" --status >/dev/null 2>&1; then\n\
+         \t\trsl_alert \"Could not start RSL daemon (rsld) to launch $APP_NAME.\n\nCheck /tmp/rsld.log or start RSL from the Deskbar tray.\"\n\
+         \t\texit 1\n\
+         \tfi\n\
+         else\n\
+         \tcase \"$STATUS_OUT\" in\n\
+         \t\t*'VM: Stopped'*|*'VM: Paused'*)\n\
+         \t\t\trsl_notify information \"Starting $APP_NAME\" 'Booting Linux VM — window will appear shortly...'\n\
+         \t\t\t;;\n\
+         \tesac\n\
          fi\n",
     );
 
@@ -290,7 +343,41 @@ pub fn render_shortcut_script(spec: &ShortcutSpec) -> io::Result<String> {
         ));
     } else {
         script.push_str(&format!(
-            "exec \"$RSL_BIN\" --socket \"$RSL_SOCK\" -- {cmd_joined}\n"
+            "ERR_LOG=$(mktemp /tmp/rsl-launch.XXXXXX 2>/dev/null || true)\n\
+             [ -n \"$ERR_LOG\" ] && trap 'rm -f \"$ERR_LOG\"' EXIT\n\
+             START_TS=$(date +%s 2>/dev/null || echo 0)\n\
+             if [ -n \"$ERR_LOG\" ]; then\n\
+             \t\"$RSL_BIN\" --socket \"$RSL_SOCK\" -- {cmd_joined} 2>\"$ERR_LOG\"\n\
+             else\n\
+             \t\"$RSL_BIN\" --socket \"$RSL_SOCK\" -- {cmd_joined}\n\
+             fi\n\
+             RC=$?\n\
+             if [ \"$RC\" -ne 0 ]; then\n\
+             \tEND_TS=$(date +%s 2>/dev/null || echo 0)\n\
+             \tELAPSED=$((END_TS - START_TS))\n\
+             \tERR_SNIP=\"\"\n\
+             \t[ -n \"$ERR_LOG\" ] && ERR_SNIP=$(tail -n 12 \"$ERR_LOG\" 2>/dev/null)\n\
+             \tcase \"$ERR_SNIP\" in\n\
+             \t\t*'No such file or directory'*|*'not found'*|*'cannot find'*)\n\
+             \t\t\trsl_alert \"Failed to launch $APP_NAME.\n\n'$APP_PROG' does not appear to be installed in the active Linux distribution.\n\nDetails:\n$ERR_SNIP\"\n\
+             \t\t\t;;\n\
+             \t\t*'rsl error:'*)\n\
+             \t\t\trsl_alert \"Failed to launch $APP_NAME.\n\n$ERR_SNIP\"\n\
+             \t\t\t;;\n\
+             \t\t*)\n\
+             \t\t\tif [ \"$RC\" -eq 127 ]; then\n\
+             \t\t\t\trsl_alert \"Failed to launch $APP_NAME.\n\n'$APP_PROG' does not appear to be installed in the active Linux distribution.\"\n\
+             \t\t\telif [ \"$RC\" -ne 130 ] && [ \"$RC\" -ne 143 ] && [ \"$ELAPSED\" -lt 10 ]; then\n\
+             \t\t\t\tif [ -n \"$ERR_SNIP\" ]; then\n\
+             \t\t\t\t\trsl_alert \"$APP_NAME failed to launch (exit code $RC).\n\n$ERR_SNIP\"\n\
+             \t\t\t\telse\n\
+             \t\t\t\t\trsl_alert \"$APP_NAME exited unexpectedly (exit code $RC).\"\n\
+             \t\t\t\tfi\n\
+             \t\t\tfi\n\
+             \t\t\t;;\n\
+             \tesac\n\
+             fi\n\
+             exit \"$RC\"\n"
         ));
     }
     Ok(script)
@@ -310,37 +397,63 @@ pub fn create_shortcut(menu_root: &Path, spec: &ShortcutSpec) -> io::Result<Path
     fs::create_dir_all(&target_dir)?;
 
     let target_path = target_dir.join(&clean_name);
-    let tmp_path = target_dir.join(format!(".{clean_name}.rsl.tmp.{}", std::process::id()));
-    fs::write(&tmp_path, script.as_bytes())?;
-    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755))?;
-    fs::rename(&tmp_path, &target_path)?;
+    if let Ok(meta) = fs::symlink_metadata(&target_path)
+        && (!meta.file_type().is_file()
+            || parse_shortcut_file(&target_path, &clean_submenu).is_none())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to overwrite non-RSL file '{}'",
+                target_path.display()
+            ),
+        ));
+    }
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = target_dir.join(format!(".{clean_name}.rsl.tmp.{}-{seq}", std::process::id()));
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o755)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp_path)?;
+    if let Err(e) = f.write_all(script.as_bytes()).and_then(|()| f.flush()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    drop(f);
+    if let Err(e) = fs::rename(&tmp_path, &target_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
 
     #[cfg(target_os = "haiku")]
-    apply_haiku_shortcut_attrs(&target_path, spec);
+    apply_renku_shortcut_attrs(&target_path, spec);
 
     Ok(target_path)
 }
 
 #[cfg(target_os = "haiku")]
-fn apply_haiku_shortcut_attrs(path: &Path, spec: &ShortcutSpec) {
+fn apply_renku_shortcut_attrs(path: &Path, spec: &ShortcutSpec) {
     use std::process::Command;
     let _ = Command::new("/boot/system/bin/mimeset")
-        .arg("-f")
+        .args(["-f", "--"])
         .arg(path)
         .status();
     let cmd_str = spec.command.join(" ");
     let _ = Command::new("/boot/system/bin/addattr")
-        .args(["-t", "string", "RSL:CMD", &cmd_str])
+        .args(["-t", "string", "--", "RSL:CMD", &cmd_str])
         .arg(path)
         .status();
-    // Copy a native Haiku vector icon onto the shortcut so Deskbar shows a crisp icon.
+    // Copy a native RenkuOS vector icon onto the shortcut so Deskbar shows a crisp icon.
     let icon_src = if spec.terminal {
         "/boot/system/apps/Terminal"
     } else {
         "/boot/system/apps/WebPositive"
     };
     let _ = Command::new("/boot/system/bin/copyattr")
-        .args(["-n", "BEOS:ICON", icon_src])
+        .args(["-n", "BEOS:ICON", "--", icon_src])
         .arg(path)
         .status();
 }
@@ -351,18 +464,28 @@ fn parse_shortcut_file(path: &Path, submenu: &str) -> Option<ShortcutInfo> {
     if lines.next()? != "#!/bin/sh" {
         return None;
     }
-    if lines.next()? != SHORTCUT_MARKER {
+    let marker = lines.next()?;
+    if marker != SHORTCUT_MARKER && marker != LEGACY_SHORTCUT_MARKER {
         return None;
     }
     let mut command_display = String::new();
     let mut terminal = false;
     let mut source_desktop = None;
     for line in lines.take(8) {
-        if let Some(rest) = line.strip_prefix("# RSL-CMD: ") {
+        if let Some(rest) = line
+            .strip_prefix("# RSL-CMD: ")
+            .or_else(|| line.strip_prefix("# HSL-CMD: "))
+        {
             command_display = rest.to_owned();
-        } else if let Some(rest) = line.strip_prefix("# RSL-TERMINAL: ") {
+        } else if let Some(rest) = line
+            .strip_prefix("# RSL-TERMINAL: ")
+            .or_else(|| line.strip_prefix("# HSL-TERMINAL: "))
+        {
             terminal = rest.trim() == "true";
-        } else if let Some(rest) = line.strip_prefix("# RSL-SOURCE: ") {
+        } else if let Some(rest) = line
+            .strip_prefix("# RSL-SOURCE: ")
+            .or_else(|| line.strip_prefix("# HSL-SOURCE: "))
+        {
             source_desktop = Some(rest.to_owned());
         }
     }
@@ -456,7 +579,7 @@ pub fn sync_desktop_entries(
     let mut active_names = HashSet::new();
     let mut created = 0usize;
 
-    for (src_path, body) in desktop_files {
+    for (src_path, body) in desktop_files.iter().take(MAX_SYNCED_SHORTCUTS) {
         let Some(entry) = parse_desktop_entry(body) else {
             continue;
         };
@@ -484,9 +607,16 @@ pub fn sync_desktop_entries(
             terminal: entry.terminal,
             source_desktop: Some(src_path.clone()),
         };
-        create_shortcut(menu_root, &spec)?;
-        active_names.insert(clean_name);
-        created += 1;
+        match create_shortcut(menu_root, &spec) {
+            Ok(_) => {
+                active_names.insert(clean_name);
+                created += 1;
+            }
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                eprintln!("rsl-shortcuts: skipping '{clean_name}': {e}");
+            }
+            Err(e) => return Err(e),
+        }
     }
 
     let mut pruned = 0usize;
@@ -520,18 +650,33 @@ pub fn write_daemon_autostart_script(
         cmd.push_str(&shell_quote(arg));
     }
     let content = format!(
-        "#!/bin/sh\n# Auto-generated by rsld for Renku/Haiku Deskbar shortcuts\nexec {cmd}\n"
+        "#!/bin/sh\n# Auto-generated by rsld for RenkuOS Deskbar shortcuts\nexec {cmd}\n"
     );
-    let tmp = script_path.with_extension(format!("tmp.{}", std::process::id()));
-    fs::write(&tmp, content.as_bytes())?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700))?;
-    fs::rename(&tmp, script_path)?;
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = script_path.with_extension(format!("tmp.{}-{seq}", std::process::id()));
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)?;
+    if let Err(e) = f.write_all(content.as_bytes()).and_then(|()| f.flush()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    drop(f);
+    if let Err(e) = fs::rename(&tmp, script_path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use std::time::SystemTime;
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -555,6 +700,8 @@ mod tests {
         assert!(validate_menu_segment("../evil", false).is_err());
         assert!(validate_menu_segment("a/b", false).is_err());
         assert!(validate_menu_segment("bad\nname", false).is_err());
+        assert!(validate_menu_segment("-flag", false).is_err());
+        assert!(validate_menu_segment(".hidden", false).is_err());
         assert_eq!(
             validate_menu_segment("  Wayland Demo ", false).unwrap(),
             "Wayland Demo"
@@ -630,6 +777,16 @@ Exec=/usr/bin/foot --new
 
         assert!(remove_shortcut(&root, "NativeApp", "Linux").is_err());
         assert!(foreign.exists());
+        // Overwriting a non-RSL file via create_shortcut must also be refused.
+        let overwrite_spec = ShortcutSpec {
+            name: "NativeApp".into(),
+            ..spec.clone()
+        };
+        assert_eq!(
+            create_shortcut(&root, &overwrite_spec).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(fs::read_to_string(&foreign).unwrap(), "#!/bin/sh\necho native\n");
         assert!(remove_shortcut(&root, "Wayland Demo", "Linux").unwrap());
         assert!(!path.exists());
 
@@ -714,6 +871,96 @@ Exec=/usr/bin/foot --new
         );
         let body = fs::read_to_string(&sp).unwrap();
         assert!(body.contains("exec '/boot/home/vmm-cli/rsld' '--cpus' '4' '--gui'"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_shortcut_script_notifies_on_stopped_vm_and_alerts_on_missing_app() {
+        use std::process::Command;
+
+        let root = temp_dir("feedback");
+        let notify_log = root.join("notify.log");
+        let alert_log = root.join("alert.log");
+
+        let mock_notify = root.join("mock-notify.sh");
+        fs::write(
+            &mock_notify,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n", notify_log.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&mock_notify, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mock_alert = root.join("mock-alert.sh");
+        fs::write(
+            &mock_alert,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n", alert_log.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&mock_alert, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Mock rsl reporting VM: Stopped on --status and "No such file or directory" on exec.
+        let mock_rsl = root.join("mock-rsl.sh");
+        fs::write(
+            &mock_rsl,
+            "#!/bin/sh\n\
+             for a in \"$@\"; do\n\
+               if [ \"$a\" = '--status' ]; then\n\
+                 echo 'rsld is running (/tmp/rsld.sock) — VM: Stopped | distro=ubuntu'\n\
+                 exit 0\n\
+               fi\n\
+             done\n\
+             echo 'rsl error: Failed to start Linux session: No such file or directory (os error 2)' >&2\n\
+             exit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&mock_rsl, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let spec = ShortcutSpec {
+            name: "Google Chrome".into(),
+            submenu: "Linux".into(),
+            rsl_bin: mock_rsl,
+            socket_path: PathBuf::from("/tmp/rsld.sock"),
+            daemon_script: root.join("nonexistent-start.sh"),
+            command: vec!["/usr/bin/google-chrome-stable".into()],
+            terminal: false,
+            source_desktop: Some("/usr/share/applications/google-chrome.desktop".into()),
+        };
+        let sc = create_shortcut(&root, &spec).unwrap();
+
+        // Syntax check with /bin/sh -n first.
+        assert!(Command::new("/bin/sh").arg("-n").arg(&sc).status().unwrap().success());
+
+        let status = Command::new(&sc)
+            .env("RSL_NOTIFY_BIN", &mock_notify)
+            .env("RSL_ALERT_BIN", &mock_alert)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(1));
+
+        let nlog = fs::read_to_string(&notify_log).unwrap();
+        assert!(nlog.contains("Starting Google Chrome"), "notify log: {nlog}");
+        assert!(nlog.contains("Booting Linux VM"), "notify log: {nlog}");
+
+        let alog = fs::read_to_string(&alert_log).unwrap();
+        assert!(
+            alog.contains("does not appear to be installed"),
+            "alert log: {alog}"
+        );
+        assert!(
+            alog.contains("/usr/bin/google-chrome-stable"),
+            "alert log: {alog}"
+        );
+
+        // Legacy HSL-managed shortcut must also be recognized so sync/remove can upgrade it.
+        let legacy = root.join("Linux/LegacyApp");
+        fs::write(
+            &legacy,
+            "#!/bin/sh\n# HSL-DESKBAR-SHORTCUT-V1\n# HSL-CMD: foo\n# HSL-TERMINAL: false\n# HSL-SOURCE: /usr/share/applications/foo.desktop\n",
+        )
+        .unwrap();
+        let listed = list_shortcuts(&root).unwrap();
+        assert!(listed.iter().any(|s| s.name == "LegacyApp" && s.source_desktop.is_some()));
+
         let _ = fs::remove_dir_all(&root);
     }
 }

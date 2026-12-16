@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Thin C++ `libbe.so` shim exposing Haiku BApplication / BWindow / BView / BBitmap /
+// Thin C++ `libbe.so` shim exposing RenkuOS BApplication / BWindow / BView / BBitmap /
 // BClipboard / BScreen / BDeskbar / get_key_map() and the native RSL VM Configuration
 // & Control Popup over a flat `extern "C"` ABI for Rust `rsl-gui`.
 // All protocol framing, XKB synthesis, IVSHMEM management, and daemon IPC live in Rust.
@@ -79,8 +79,8 @@ struct BeCallbacks {
     void* user_data;
     void (*on_ready)(void* ud, uint32_t screen_w, uint32_t screen_h);
     void (*on_pointer)(void* ud, uint32_t wid, uint8_t kind, float x, float y);
-    void (*on_button)(void* ud, uint32_t wid, uint32_t haiku_mask_btn, uint8_t pressed);
-    void (*on_key)(void* ud, uint32_t wid, int32_t haiku_key, uint32_t haiku_mods, uint8_t pressed);
+    void (*on_button)(void* ud, uint32_t wid, uint32_t renku_mask_btn, uint8_t pressed);
+    void (*on_key)(void* ud, uint32_t wid, int32_t renku_key, uint32_t renku_mods, uint8_t pressed);
     void (*on_configure)(void* ud, uint32_t wid, uint32_t w, uint32_t h, uint8_t active);
     uint8_t (*on_close_req)(void* ud, uint32_t wid);
     void (*on_keymap_changed)(void* ud);
@@ -133,10 +133,14 @@ struct BeAudioHandle;
 namespace {
 
 constexpr uint32_t kMaxDim = 8192;
+constexpr size_t kMaxWindows = 64;
+constexpr size_t kMaxTotalBitmapBytes = 512ULL * 1024ULL * 1024ULL;
 constexpr uint8_t kPtrEnter = 0;
 constexpr uint8_t kPtrLeave = 1;
 constexpr uint8_t kPtrMotion = 2;
 constexpr uint8_t kPtrWheel = 3;
+
+std::atomic<size_t> gTotalBitmapBytes{0};
 
 constexpr uint32_t kMsgPopStart = 'PSrt';
 constexpr uint32_t kMsgPopPause = 'PPau';
@@ -280,39 +284,59 @@ public:
 
     ~ShimView() override {
         if (bitmap_ != nullptr && Window() != nullptr) Sync();
-        delete bitmap_;
-        bitmap_ = nullptr;
+        ReleaseBitmap();
     }
 
     void ApplyFrame(uint32_t buf_w, uint32_t buf_h, uint32_t dx, uint32_t dy,
                     uint32_t dw, uint32_t dh, uint32_t src_stride,
                     const uint8_t* pixels, size_t pixel_len) {
         if (buf_w == 0 || buf_h == 0 || buf_w > kMaxDim || buf_h > kMaxDim) return;
+        if (dw == 0 || dh == 0 || pixels == nullptr) return;
+        if (static_cast<uint64_t>(dx) + dw > buf_w
+            || static_cast<uint64_t>(dy) + dh > buf_h) {
+            return;
+        }
+        uint64_t copy_bytes64 = static_cast<uint64_t>(dw) * 4ULL;
+        if (copy_bytes64 == 0 || src_stride < copy_bytes64) return;
+        uint64_t req_src_bytes = static_cast<uint64_t>(dh - 1) * static_cast<uint64_t>(src_stride)
+            + copy_bytes64;
+        if (req_src_bytes > static_cast<uint64_t>(pixel_len)) return;
+
         if (bitmap_ == nullptr || buf_w != bmp_w_ || buf_h != bmp_h_) {
             AllocateBitmap(buf_w, buf_h);
         }
-        if (bitmap_ == nullptr || dw == 0 || dh == 0) return;
+        if (bitmap_ == nullptr) return;
         if (static_cast<uint64_t>(dx) + dw > bmp_w_
             || static_cast<uint64_t>(dy) + dh > bmp_h_) {
             return;
         }
         uint8_t* dst_base = static_cast<uint8_t*>(bitmap_->Bits());
-        int32 dst_bpr = bitmap_->BytesPerRow();
-        size_t copy_bytes = static_cast<size_t>(dw) * 4u;
-        size_t total_copy = copy_bytes * static_cast<size_t>(dh);
-        if (dx == 0 && dw == bmp_w_ && dst_bpr > 0
-            && src_stride == static_cast<uint32_t>(dst_bpr)
-            && copy_bytes == src_stride && total_copy <= pixel_len) {
-            uint8_t* dst_row = dst_base + static_cast<size_t>(dy) * static_cast<size_t>(dst_bpr);
-            std::memcpy(dst_row, pixels, total_copy);
+        int32 dst_bpr_i32 = bitmap_->BytesPerRow();
+        int32 dst_bits_len_i32 = bitmap_->BitsLength();
+        if (dst_base == nullptr || dst_bpr_i32 <= 0 || dst_bits_len_i32 <= 0) return;
+
+        uint64_t dst_bpr = static_cast<uint64_t>(dst_bpr_i32);
+        uint64_t dst_bits_len = static_cast<uint64_t>(dst_bits_len_i32);
+        uint64_t max_dst_end = static_cast<uint64_t>(dy + dh - 1) * dst_bpr
+            + static_cast<uint64_t>(dx) * 4ULL + copy_bytes64;
+        if (max_dst_end > dst_bits_len) return;
+
+        size_t copy_bytes = static_cast<size_t>(copy_bytes64);
+        uint64_t total_copy64 = copy_bytes64 * static_cast<uint64_t>(dh);
+        if (dx == 0 && dw == bmp_w_ && static_cast<uint64_t>(src_stride) == dst_bpr
+            && copy_bytes64 == static_cast<uint64_t>(src_stride)
+            && total_copy64 <= static_cast<uint64_t>(pixel_len)) {
+            uint8_t* dst_row = dst_base + static_cast<size_t>(static_cast<uint64_t>(dy) * dst_bpr);
+            std::memcpy(dst_row, pixels, static_cast<size_t>(total_copy64));
         } else {
             for (uint32_t row = 0; row < dh; ++row) {
-                size_t src_off = static_cast<size_t>(row) * src_stride;
-                if (src_off + copy_bytes > pixel_len) break;
-                uint8_t* dst_row = dst_base
-                    + static_cast<size_t>(dy + row) * static_cast<size_t>(dst_bpr)
-                    + static_cast<size_t>(dx) * 4u;
-                std::memcpy(dst_row, pixels + src_off, copy_bytes);
+                uint64_t src_off = static_cast<uint64_t>(row) * static_cast<uint64_t>(src_stride);
+                if (src_off + copy_bytes64 > static_cast<uint64_t>(pixel_len)) break;
+                uint64_t dst_off = static_cast<uint64_t>(dy + row) * dst_bpr
+                    + static_cast<uint64_t>(dx) * 4ULL;
+                if (dst_off + copy_bytes64 > dst_bits_len) break;
+                std::memcpy(dst_base + static_cast<size_t>(dst_off),
+                            pixels + static_cast<size_t>(src_off), copy_bytes);
             }
         }
         BRect dirty(static_cast<float>(dx), static_cast<float>(dy),
@@ -394,23 +418,46 @@ public:
     }
 
 private:
-    void AllocateBitmap(uint32_t w, uint32_t h) {
-        if (bitmap_ != nullptr && Window() != nullptr) Sync();
-        delete bitmap_;
-        bitmap_ = nullptr;
-        bmp_w_ = 0;
-        bmp_h_ = 0;
-        if (w == 0 || h == 0 || w > kMaxDim || h > kMaxDim) return;
-        BRect bounds(0, 0, static_cast<float>(w - 1), static_cast<float>(h - 1));
-        bitmap_ = new BBitmap(bounds, B_RGB32);
-        if (bitmap_->InitCheck() != B_OK) {
+    void ReleaseBitmap() {
+        if (bitmap_ != nullptr) {
             delete bitmap_;
             bitmap_ = nullptr;
+        }
+        if (bmp_bytes_ > 0) {
+            gTotalBitmapBytes.fetch_sub(bmp_bytes_, std::memory_order_acq_rel);
+            bmp_bytes_ = 0;
+        }
+        bmp_w_ = 0;
+        bmp_h_ = 0;
+    }
+
+    void AllocateBitmap(uint32_t w, uint32_t h) {
+        if (bitmap_ != nullptr && Window() != nullptr) Sync();
+        ReleaseBitmap();
+        if (w == 0 || h == 0 || w > kMaxDim || h > kMaxDim) return;
+        size_t need = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+        size_t prev = gTotalBitmapBytes.load(std::memory_order_acquire);
+        while (true) {
+            if (need > kMaxTotalBitmapBytes || prev > kMaxTotalBitmapBytes - need) {
+                return;
+            }
+            if (gTotalBitmapBytes.compare_exchange_weak(
+                    prev, prev + need, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                break;
+            }
+        }
+        BRect bounds(0, 0, static_cast<float>(w - 1), static_cast<float>(h - 1));
+        bitmap_ = new BBitmap(bounds, B_RGB32);
+        if (bitmap_->InitCheck() != B_OK || bitmap_->Bits() == nullptr || bitmap_->BitsLength() <= 0) {
+            delete bitmap_;
+            bitmap_ = nullptr;
+            gTotalBitmapBytes.fetch_sub(need, std::memory_order_acq_rel);
             return;
         }
         std::memset(bitmap_->Bits(), 0x20, static_cast<size_t>(bitmap_->BitsLength()));
         bmp_w_ = w;
         bmp_h_ = h;
+        bmp_bytes_ = need;
     }
 
     void EmitButtons(uint32_t prev, uint32_t now) {
@@ -433,6 +480,7 @@ private:
     BBitmap* bitmap_ = nullptr;
     uint32_t bmp_w_ = 0;
     uint32_t bmp_h_ = 0;
+    size_t bmp_bytes_ = 0;
     uint32_t buttons_down_ = 0;
 };
 
@@ -1210,29 +1258,51 @@ public:
 
     void CloseConfigPopup() {
         BMessenger msgr;
-        bool send = false;
+        bool has_msgr = false;
         {
             std::lock_guard<std::mutex> lock(popup_mu_);
             config_popup_ = nullptr;
             if (has_popup_messenger_ && popup_messenger_.IsValid()) {
                 msgr = popup_messenger_;
-                send = true;
+                has_msgr = true;
             }
             popup_messenger_ = BMessenger();
             has_popup_messenger_ = false;
         }
-        if (send) {
-            msgr.SendMessage(B_QUIT_REQUESTED);
+        if (has_msgr && msgr.LockTarget()) {
+            // Synchronously quit the popup looper so no popup thread can invoke `cb_`
+            // after `~ShimApp()` frees `CallbackContext`.
+            BLooper* looper = nullptr;
+            auto* popup = dynamic_cast<ConfigPopupWindow*>(msgr.Target(&looper));
+            if (popup != nullptr) {
+                popup->Quit();
+            } else if (looper != nullptr) {
+                looper->Unlock();
+            }
         }
     }
 
     void CreateWindow(uint32_t wid, uint32_t w, uint32_t h, const char* title) {
         if (wid == 0) return;
         DestroyWindow(wid);
-        auto* win = new ShimWindow(this, wid, w, h, title, cb_);
         {
             std::lock_guard<std::mutex> lock(win_mu_);
-            windows_[wid] = win;
+            if (windows_.size() >= kMaxWindows) return;
+        }
+        auto* win = new ShimWindow(this, wid, w, h, title, cb_);
+        BMessenger msgr(win);
+        bool inserted = false;
+        {
+            std::lock_guard<std::mutex> lock(win_mu_);
+            if (windows_.size() < kMaxWindows) {
+                windows_[wid] = msgr;
+                inserted = true;
+            }
+        }
+        if (!inserted) {
+            win->AllowClose();
+            win->Quit();
+            return;
         }
         win->Show();
     }
@@ -1240,57 +1310,91 @@ public:
     void ForgetWindow(uint32_t wid, ShimWindow* expected) {
         std::lock_guard<std::mutex> lock(win_mu_);
         auto it = windows_.find(wid);
-        if (it != windows_.end() && it->second == expected) {
-            windows_.erase(it);
+        if (it != windows_.end()) {
+            BLooper* looper = nullptr;
+            it->second.Target(&looper);
+            if (looper == expected || !it->second.IsValid()) {
+                windows_.erase(it);
+            }
         }
     }
 
     void SetWindowTitle(uint32_t wid, const char* title) {
-        std::lock_guard<std::mutex> lock(win_mu_);
-        auto it = windows_.find(wid);
-        if (it != windows_.end() && it->second->LockLooper()) {
-            it->second->SetTitle((title != nullptr && title[0] != '\0') ? title : "Linux App");
-            it->second->UnlockLooper();
+        BMessenger msgr;
+        {
+            std::lock_guard<std::mutex> lock(win_mu_);
+            auto it = windows_.find(wid);
+            if (it == windows_.end()) return;
+            msgr = it->second;
+        }
+        if (msgr.LockTarget()) {
+            BLooper* looper = nullptr;
+            auto* win = dynamic_cast<ShimWindow*>(msgr.Target(&looper));
+            if (win != nullptr) {
+                win->SetTitle((title != nullptr && title[0] != '\0') ? title : "Linux App");
+            }
+            if (looper != nullptr) looper->Unlock();
         }
     }
 
     void BlitWindow(uint32_t wid, uint32_t buf_w, uint32_t buf_h, uint32_t dx, uint32_t dy,
                     uint32_t dw, uint32_t dh, uint32_t stride,
                     const uint8_t* pixels, size_t pixel_len) {
-        std::lock_guard<std::mutex> lock(win_mu_);
-        auto it = windows_.find(wid);
-        if (it != windows_.end() && it->second->LockLooper()) {
-            it->second->SurfaceView()->ApplyFrame(
-                buf_w, buf_h, dx, dy, dw, dh, stride, pixels, pixel_len);
-            it->second->UnlockLooper();
-        }
-    }
-
-    void DestroyWindow(uint32_t wid) {
-        ShimWindow* win = nullptr;
+        BMessenger msgr;
         {
             std::lock_guard<std::mutex> lock(win_mu_);
             auto it = windows_.find(wid);
             if (it == windows_.end()) return;
-            win = it->second;
+            msgr = it->second;
+        }
+        if (msgr.LockTarget()) {
+            BLooper* looper = nullptr;
+            auto* win = dynamic_cast<ShimWindow*>(msgr.Target(&looper));
+            if (win != nullptr && win->SurfaceView() != nullptr) {
+                win->SurfaceView()->ApplyFrame(
+                    buf_w, buf_h, dx, dy, dw, dh, stride, pixels, pixel_len);
+            }
+            if (looper != nullptr) looper->Unlock();
+        }
+    }
+
+    void DestroyWindow(uint32_t wid) {
+        BMessenger msgr;
+        {
+            std::lock_guard<std::mutex> lock(win_mu_);
+            auto it = windows_.find(wid);
+            if (it == windows_.end()) return;
+            msgr = it->second;
             windows_.erase(it);
         }
-        if (win->LockLooper()) {
-            win->AllowClose();
-            win->Quit();
+        if (msgr.LockTarget()) {
+            BLooper* looper = nullptr;
+            auto* win = dynamic_cast<ShimWindow*>(msgr.Target(&looper));
+            if (win != nullptr) {
+                win->AllowClose();
+                win->Quit();
+            } else if (looper != nullptr) {
+                looper->Unlock();
+            }
         }
     }
 
     void DestroyAllWindows() {
-        std::unordered_map<uint32_t, ShimWindow*> copy;
+        std::unordered_map<uint32_t, BMessenger> copy;
         {
             std::lock_guard<std::mutex> lock(win_mu_);
             copy.swap(windows_);
         }
         for (auto& kv : copy) {
-            if (kv.second->LockLooper()) {
-                kv.second->AllowClose();
-                kv.second->Quit();
+            if (kv.second.LockTarget()) {
+                BLooper* looper = nullptr;
+                auto* win = dynamic_cast<ShimWindow*>(kv.second.Target(&looper));
+                if (win != nullptr) {
+                    win->AllowClose();
+                    win->Quit();
+                } else if (looper != nullptr) {
+                    looper->Unlock();
+                }
             }
         }
     }
@@ -1313,7 +1417,7 @@ private:
 
     BeCallbacks cb_;
     std::mutex win_mu_;
-    std::unordered_map<uint32_t, ShimWindow*> windows_;
+    std::unordered_map<uint32_t, BMessenger> windows_;
     std::mutex popup_mu_;
     ConfigPopupWindow* config_popup_ = nullptr;
     BMessenger popup_messenger_;

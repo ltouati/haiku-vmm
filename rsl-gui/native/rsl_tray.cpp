@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Lightweight Deskbar tray replicant add-on (`rsl-tray`) for Renku Subsystem for Linux (RSL).
-// Renders the BeOS/Haiku HVIF vector icon with a live VM state badge (Running/Paused/Stopped),
+// Renders the RenkuOS HVIF vector icon with a live VM state badge (Running/Paused/Stopped),
 // opens the RSL VM Configuration & Control Popup on left-click, and provides a native
 // context menu on right-click. All VM control logic lives in Rust `rsl-gui` + `rsld`.
 

@@ -3,6 +3,7 @@
 
 use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -13,7 +14,7 @@ use std::time::{Duration, Instant};
 use rsl_proto::VmConfigSnapshot;
 
 use crate::distro::DistroRegistry;
-use crate::interop::{HaikuHostExecutor, InteropServer, interop_vsock_socket_path};
+use crate::interop::{InteropServer, RenkuHostExecutor, interop_vsock_socket_path};
 use crate::provision::ProvisionConfig;
 use crate::{AgentEndpoint, PortForwardSink, RunningVm, VmLauncher};
 
@@ -36,7 +37,7 @@ pub struct GuestUserSpec {
     pub name: String,
     pub uid: u32,
     pub gid: u32,
-    /// When `true` (e.g. Haiku/Renku where host uid/gid is `0:0`), pass
+    /// When `true` (e.g. RenkuOS where host uid/gid is `0:0`), pass
     /// `--share-uid-gid <uid>:<gid>` so `/mnt/boot` is writable by the Linux user.
     pub remap_share_root: bool,
 }
@@ -63,7 +64,7 @@ fn sanitize_linux_username(raw: &str) -> String {
 }
 
 /// Resolve the Linux guest user from host `(uid, gid)` and username.
-/// On Haiku/Renku (`host_uid == 0`), maps to Linux `uid=1000, gid=1000` with
+/// On RenkuOS (`host_uid == 0`), maps to Linux `uid=1000, gid=1000` with
 /// VirtIO-9P root remapping enabled so `/mnt/boot` stays seamlessly writable.
 #[must_use]
 pub fn resolve_guest_user_spec(
@@ -131,7 +132,7 @@ pub struct VmmCliConfig {
     pub active_distro: String,
     /// Config directory containing `distros.conf` (optional; enables multi-distro listing & switching).
     pub config_dir: Option<PathBuf>,
-    /// Allow guest-to-host command execution via `haiku-run` / `renku-run` (default `true`).
+    /// Allow guest-to-host command execution via `renku-run` (default `true`).
     pub allow_host_exec: bool,
 }
 
@@ -203,9 +204,9 @@ impl VmmCliLauncher {
         }
         let sock =
             interop_vsock_socket_path(&vsock_path, rsl_proto::interop::DEFAULT_INTEROP_PORT);
-        let exec = Arc::new(HaikuHostExecutor {
+        let exec = Arc::new(RenkuHostExecutor {
             allow_host_exec,
-            ..HaikuHostExecutor::default()
+            ..RenkuHostExecutor::default()
         });
         if let Ok(srv) = InteropServer::start(sock, exec) {
             *slot = Some(srv);
@@ -418,6 +419,13 @@ impl VmLauncher for VmmCliLauncher {
         }
     }
 
+    fn reserved_ports(&self) -> Vec<u16> {
+        self.cfg
+            .read()
+            .map(|c| vec![c.host_agent_port, c.guest_agent_port, c.gui_port])
+            .unwrap_or_default()
+    }
+
     fn config_snapshot(&self) -> VmConfigSnapshot {
         let Ok(cfg) = self.cfg.read() else {
             return VmConfigSnapshot::default();
@@ -572,6 +580,9 @@ impl VmLauncher for VmmCliLauncher {
         if let Some(u) = cfg.guest_user.as_ref() {
             cmdline.push_str(&format!(" rsl.user={}:{}:{}", u.name, u.uid, u.gid));
         }
+        if cfg.vsock_socket.is_some() {
+            cmdline.push_str(" rsl.vsock_only=1");
+        }
         let mut cmd = Command::new(&cfg.vmm_cli);
         cmd.arg("--kernel")
             .arg(&cfg.kernel)
@@ -620,6 +631,8 @@ impl VmLauncher for VmmCliLauncher {
             let log_f = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
                 .open(log_path)?;
             let err_f = log_f.try_clone()?;
             cmd.stdout(Stdio::from(log_f)).stderr(Stdio::from(err_f));
@@ -670,8 +683,8 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_guest_user_spec_haiku_root_and_nonroot() {
-        // Haiku/Renku host user has uid=0, gid=0 -> Linux uid=1000, gid=1000 + 9P root remap.
+    fn test_resolve_guest_user_spec_renku_root_and_nonroot() {
+        // RenkuOS host user has uid=0, gid=0 -> Linux uid=1000, gid=1000 + 9P root remap.
         assert_eq!(
             resolve_guest_user_spec(0, 0, "user"),
             Some(GuestUserSpec {

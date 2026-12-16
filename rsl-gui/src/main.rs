@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! `rsl-gui`: Native Haiku/RenkuOS desktop renderer, Deskbar tray controller, and VM
+//! `rsl-gui`: Native RenkuOS desktop renderer, Deskbar tray controller, and VM
 //! Configuration Popup for Renku Subsystem for Linux (RSL).
 
 use std::env;
@@ -17,6 +17,7 @@ struct CliArgs {
     daemon_sock: Option<PathBuf>,
     audio_unix: Option<PathBuf>,
     deskbar: bool,
+    no_clipboard: bool,
     tray_addon: Option<PathBuf>,
 }
 
@@ -30,6 +31,7 @@ fn parse_args() -> CliArgs {
     let mut daemon_sock: Option<PathBuf> = None;
     let mut audio_unix: Option<PathBuf> = None;
     let mut deskbar = false;
+    let mut no_clipboard = false;
     let mut tray_addon: Option<PathBuf> = None;
 
     let mut args = raw_args.into_iter();
@@ -64,6 +66,9 @@ fn parse_args() -> CliArgs {
             }
             "--deskbar" => {
                 deskbar = true;
+            }
+            "--no-clipboard" => {
+                no_clipboard = true;
             }
             "--tray-addon" => {
                 if let Some(p) = args.next() {
@@ -102,6 +107,7 @@ fn parse_args() -> CliArgs {
         daemon_sock,
         audio_unix,
         deskbar,
+        no_clipboard,
         tray_addon,
     }
 }
@@ -133,7 +139,7 @@ fn resolve_tray_addon(explicit: Option<PathBuf>) -> Option<PathBuf> {
 
 #[cfg(target_os = "haiku")]
 fn run_platform(cli: CliArgs) {
-    use rsl_gui::backend::{GuiBackend, GuiEventHandler, VmConfigEdit, haiku::HaikuBackend};
+    use rsl_gui::backend::{GuiBackend, GuiEventHandler, VmConfigEdit, renku::RenkuBackend};
     use rsl_gui::control::{
         VmControlService, VmStatusSink, VmStatusSnapshot, decode_vm_action,
     };
@@ -146,7 +152,7 @@ fn run_platform(cli: CliArgs) {
 
     struct AppEventHandler {
         session: Arc<GuiSession>,
-        backend: Arc<HaikuBackend>,
+        backend: Arc<RenkuBackend>,
         control: Option<Arc<VmControlService>>,
         tray_addon: Option<PathBuf>,
         install_deskbar: bool,
@@ -185,8 +191,8 @@ fn run_platform(cli: CliArgs) {
             self.session.on_pointer_button(wid, linux_btn, pressed);
         }
 
-        fn on_key(&self, wid: u32, haiku_key: i32, haiku_mods: u32, pressed: bool) {
-            self.session.on_key(wid, haiku_key, haiku_mods, pressed);
+        fn on_key(&self, wid: u32, renku_key: i32, renku_mods: u32, pressed: bool) {
+            self.session.on_key(wid, renku_key, renku_mods, pressed);
         }
 
         fn on_configure(&self, wid: u32, width: u32, height: u32, active: bool) {
@@ -259,7 +265,7 @@ fn run_platform(cli: CliArgs) {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
 
-    let backend = HaikuBackend::new();
+    let backend = RenkuBackend::new();
     let done = Arc::new(AtomicBool::new(false));
     let watch_backend = Arc::clone(&backend);
     let watch_done = Arc::clone(&done);
@@ -281,11 +287,14 @@ fn run_platform(cli: CliArgs) {
         ShmAttachment::new(cli.shm_area_file),
         Arc::clone(&backend) as Arc<dyn GuiBackend>,
     );
+    if cli.no_clipboard {
+        session.set_clipboard_enabled(false);
+    }
     let control = cli.daemon_sock.map(|sock| {
         VmControlService::start(sock, Arc::clone(&backend) as Arc<dyn VmStatusSink>)
     });
     let mut audio_bridge = cli.audio_unix.and_then(|sock| {
-        let sink = rsl_gui::backend::haiku::HaikuAudioSink::new();
+        let sink = rsl_gui::backend::renku::RenkuAudioSink::new();
         rsl_gui::audio::AudioBridge::start(sock, sink).ok()
     });
     let tray_addon = resolve_tray_addon(cli.tray_addon);
@@ -314,7 +323,7 @@ fn run_platform(cli: CliArgs) {
 #[cfg(not(target_os = "haiku"))]
 fn run_platform(_cli: CliArgs) {
     eprintln!(
-        "rsl-gui requires Haiku/RenkuOS libbe.so at runtime (use `cargo test -p rsl-gui` on Linux)."
+        "rsl-gui requires RenkuOS libbe.so at runtime (use `cargo test -p rsl-gui` on Linux)."
     );
     process::exit(1);
 }

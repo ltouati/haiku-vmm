@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Lightweight in-guest Wayland compositor bridging Linux Wayland clients
-//! (`/run/user/0/wayland-0`) to the Haiku host `rsl-gui` renderer over
+//! (`/run/user/0/wayland-0`) to the RenkuOS host `rsl-gui` renderer over
 //! `rsl_proto::gui` (VirtIO-Vsock port 20000 or Unix socket for tests).
 
 use std::cell::RefCell;
@@ -12,7 +12,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -41,6 +41,11 @@ const MAX_LIVE_DATA_OFFERS: usize = 64;
 const MAX_DATA_SOURCE_MIMES: usize = 32;
 const MAX_CONCURRENT_CLIPBOARD_IO: usize = 8;
 const CLIPBOARD_IO_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_WL_CLIENTS: usize = 64;
+const MAX_PENDING_DAMAGE: usize = 256;
+const MAX_PENDING_FRAME_CBS: usize = 128;
+const MAX_CLIENT_SHM_POOLS: usize = 64;
+const MAX_CLIENT_SHM_BYTES: usize = 512 * 1024 * 1024;
 
 static ACTIVE_CLIPBOARD_IO: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
@@ -200,7 +205,7 @@ struct SockAddrVm {
     svm_zero: [u8; 3],
 }
 
-/// Where the in-guest Wayland bridge connects to reach the Haiku host `rsl-gui` renderer.
+/// Where the in-guest Wayland bridge connects to reach the RenkuOS host `rsl-gui` renderer.
 #[derive(Clone, Debug)]
 pub enum GuiHostEndpoint {
     /// VirtIO-Vsock `(VMADDR_CID_HOST = 2, port)`.
@@ -358,7 +363,7 @@ impl ClientEventQueue {
     }
 }
 
-/// Mapped IVSHMEM PCI BAR2 ring buffer (`4 x 8 MiB = 32 MiB`) shared directly with Haiku
+/// Mapped IVSHMEM PCI BAR2 ring buffer (`4 x 8 MiB = 32 MiB`) shared directly with RenkuOS
 /// `rsl-gui` for zero-copy, zero-VM-exit framebuffer transfers.
 struct IvshmemRing {
     _file: fs::File,
@@ -472,7 +477,7 @@ fn msg_frame_bytes(msg: &GuiGuestMsg) -> usize {
     }
 }
 
-/// Shared link between all Wayland clients and the single Haiku host GUI renderer connection.
+/// Shared link between all Wayland clients and the single RenkuOS host GUI renderer connection.
 /// Uses a dedicated async writer thread (`rsl-gui-tx`) so multi-hundred-KiB frame transfers over
 /// VirtIO-Vsock never block `WaylandClient::run` from forwarding keyboard/mouse input events.
 struct SharedHostBridge {
@@ -1003,11 +1008,39 @@ impl SharedHostBridge {
     }
 }
 
-/// RAII wrapper around a Wayland client's `mmap`'d SHM pool.
+/// Safe reader over a Wayland client's SHM pool.
+/// Uses `mmap` + relaxed atomic loads ONLY when the kernel confirms `F_SEAL_SHRINK` (immune to
+/// client `ftruncate` `SIGBUS`); otherwise reads via `pread(2)` so a malicious client cannot
+/// trigger `SIGBUS` or violate Rust `&[u8]` aliasing rules.
 struct ShmPool {
     fd: OwnedFd,
     ptr: *mut u8,
     len: usize,
+}
+
+fn verify_shm_fd_size(fd: RawFd, needed: usize) -> io::Result<()> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &raw mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "wl_shm_pool fd is not a regular file",
+        ));
+    }
+    if st.st_size < 0 || (st.st_size as u64) < (needed as u64) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "wl_shm_pool fd smaller than requested size",
+        ));
+    }
+    Ok(())
+}
+
+fn is_fd_shrink_sealed(fd: RawFd) -> bool {
+    let seals = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
+    seals >= 0 && (seals & libc::F_SEAL_SHRINK) != 0
 }
 
 impl ShmPool {
@@ -1018,22 +1051,28 @@ impl ShmPool {
                 "invalid wl_shm_pool size",
             ));
         }
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                size,
-                libc::PROT_READ,
-                libc::MAP_SHARED,
-                fd.as_raw_fd(),
-                0,
-            )
+        verify_shm_fd_size(fd.as_raw_fd(), size)?;
+        let ptr = if is_fd_shrink_sealed(fd.as_raw_fd()) {
+            let p = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    size,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    fd.as_raw_fd(),
+                    0,
+                )
+            };
+            if p == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            p.cast::<u8>()
+        } else {
+            std::ptr::null_mut()
         };
-        if ptr == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
         Ok(Self {
             fd,
-            ptr: ptr.cast::<u8>(),
+            ptr,
             len: size,
         })
     }
@@ -1045,29 +1084,65 @@ impl ShmPool {
                 "invalid wl_shm_pool resize",
             ));
         }
-        let new_ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                new_size,
-                libc::PROT_READ,
-                libc::MAP_SHARED,
-                self.fd.as_raw_fd(),
-                0,
-            )
-        };
-        if new_ptr == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
+        verify_shm_fd_size(self.fd.as_raw_fd(), new_size)?;
+        if !self.ptr.is_null() {
+            let new_ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    new_size,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    self.fd.as_raw_fd(),
+                    0,
+                )
+            };
+            if new_ptr == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            unsafe {
+                libc::munmap(self.ptr.cast(), self.len);
+            }
+            self.ptr = new_ptr.cast::<u8>();
         }
-        unsafe {
-            libc::munmap(self.ptr.cast(), self.len);
-        }
-        self.ptr = new_ptr.cast::<u8>();
         self.len = new_size;
         Ok(())
     }
 
-    fn slice(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    fn read_at(&self, offset: usize, dst: &mut [u8]) -> bool {
+        let Some(end) = offset.checked_add(dst.len()) else {
+            return false;
+        };
+        if end > self.len {
+            return false;
+        }
+        if !self.ptr.is_null() {
+            unsafe { rsl_proto::copy_shared_relaxed(self.ptr.add(offset), dst) };
+            return true;
+        }
+        let mut done = 0usize;
+        while done < dst.len() {
+            let Ok(off) = libc::off_t::try_from(offset + done) else {
+                return false;
+            };
+            let n = unsafe {
+                libc::pread(
+                    self.fd.as_raw_fd(),
+                    dst[done..].as_mut_ptr().cast::<libc::c_void>(),
+                    dst.len() - done,
+                    off,
+                )
+            };
+            if n > 0 {
+                done += n as usize;
+            } else if n < 0 && io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                continue;
+            } else {
+                // Client truncated the backing fd: zero-fill remainder safely instead of SIGBUS.
+                dst[done..].fill(0);
+                return true;
+            }
+        }
+        true
     }
 }
 
@@ -1295,6 +1370,12 @@ impl<'a> WlArgReader<'a> {
     }
 }
 
+#[repr(C)]
+struct AlignedCmsgBuf<const N: usize> {
+    _align: [libc::cmsghdr; 0],
+    buf: [u8; N],
+}
+
 fn send_with_opt_fd(sock_fd: RawFd, data: &[u8], fd: Option<RawFd>) -> io::Result<()> {
     if fd.is_none() {
         let mut written = 0;
@@ -1330,16 +1411,25 @@ fn send_with_opt_fd(sock_fd: RawFd, data: &[u8], fd: Option<RawFd>) -> io::Resul
         iov_base: data.as_ptr().cast_mut().cast(),
         iov_len: data.len(),
     };
-    let mut cmsg_buf = [0u8; 64];
+    let mut cmsg_buf = AlignedCmsgBuf {
+        _align: [],
+        buf: [0u8; 64],
+    };
     let cmsg_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) as usize };
+    if cmsg_space > cmsg_buf.buf.len() {
+        return Err(io::Error::other("cmsg buffer too small"));
+    }
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &raw mut iov;
     msg.msg_iovlen = 1;
-    msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+    msg.msg_control = cmsg_buf.buf.as_mut_ptr().cast();
     msg.msg_controllen = cmsg_space as _;
 
     unsafe {
         let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
+        if cmsg.is_null() {
+            return Err(io::Error::other("CMSG_FIRSTHDR returned null"));
+        }
         (*cmsg).cmsg_level = libc::SOL_SOCKET;
         (*cmsg).cmsg_type = libc::SCM_RIGHTS;
         (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
@@ -1376,12 +1466,15 @@ fn recv_with_fds(
         iov_base: buf.as_mut_ptr().cast(),
         iov_len: buf.len(),
     };
-    let mut cmsg_buf = [0u8; 256];
+    let mut cmsg_buf = AlignedCmsgBuf {
+        _align: [],
+        buf: [0u8; 256],
+    };
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &raw mut iov;
     msg.msg_iovlen = 1;
-    msg.msg_control = cmsg_buf.as_mut_ptr().cast();
-    msg.msg_controllen = cmsg_buf.len() as _;
+    msg.msg_control = cmsg_buf.buf.as_mut_ptr().cast();
+    msg.msg_controllen = cmsg_buf.buf.len() as _;
 
     let n = loop {
         let r = unsafe { libc::recvmsg(sock_fd, &raw mut msg, libc::MSG_CMSG_CLOEXEC) };
@@ -1845,13 +1938,13 @@ impl WaylandClient {
                         cap.u32(WL_SEAT_CAPABILITY_POINTER | WL_SEAT_CAPABILITY_KEYBOARD);
                         self.send_wl(cap.finish())?;
                         let mut nm = WlMsgWriter::new(new_id, 1);
-                        nm.string("haiku");
+                        nm.string("renku");
                         self.send_wl(nm.finish())?;
                     }
                     GLOBAL_OUTPUT => {
                         self.insert_obj(new_id, ObjKind::Output)?;
                         self.outputs.push(new_id);
-                        // Connect lazily so we advertise the real Haiku screen resolution.
+                        // Connect lazily so we advertise the real RenkuOS screen resolution.
                         let _ = self.bridge.ensure_connected();
                         let (sw, sh) = self.bridge.screen_size();
                         let mut geo = WlMsgWriter::new(new_id, 0);
@@ -1860,7 +1953,7 @@ impl WaylandClient {
                             .i32(340)
                             .i32(190)
                             .i32(0)
-                            .string("Haiku")
+                            .string("RenkuOS")
                             .string("RSL Display")
                             .i32(0);
                         self.send_wl(geo.finish())?;
@@ -1913,6 +2006,18 @@ impl WaylandClient {
                     return Err(io::Error::new(
                         ErrorKind::InvalidInput,
                         "wl_shm.create_pool non-positive size",
+                    ));
+                }
+                let total_pool_bytes: usize = self
+                    .pools
+                    .values()
+                    .fold(0usize, |acc, p| acc.saturating_add(p.borrow().len));
+                if self.pools.len() >= MAX_CLIENT_SHM_POOLS
+                    || total_pool_bytes.saturating_add(size as usize) > MAX_CLIENT_SHM_BYTES
+                {
+                    return Err(io::Error::new(
+                        ErrorKind::OutOfMemory,
+                        "client exceeded SHM pool limit",
                     ));
                 }
                 let pool = Rc::new(RefCell::new(ShmPool::new(fd, size as usize)?));
@@ -1994,6 +2099,18 @@ impl WaylandClient {
                     ));
                 }
                 if let Some(pool_rc) = self.pools.get(&obj_id) {
+                    let old_len = pool_rc.borrow().len;
+                    let delta = (new_size as usize).saturating_sub(old_len);
+                    let total_pool_bytes: usize = self
+                        .pools
+                        .values()
+                        .fold(0usize, |acc, p| acc.saturating_add(p.borrow().len));
+                    if total_pool_bytes.saturating_add(delta) > MAX_CLIENT_SHM_BYTES {
+                        return Err(io::Error::new(
+                            ErrorKind::OutOfMemory,
+                            "client exceeded SHM pool limit on resize",
+                        ));
+                    }
                     pool_rc.borrow_mut().resize(new_size as usize)?;
                 }
             }
@@ -2032,13 +2149,20 @@ impl WaylandClient {
                 let w = r.i32()?;
                 let h = r.i32()?;
                 if let Some(surf) = self.surfaces.get_mut(&obj_id) {
-                    surf.pending_damage.push((x, y, w, h));
+                    if surf.pending_damage.len() >= MAX_PENDING_DAMAGE {
+                        surf.pending_damage.clear();
+                        surf.pending_damage.push((0, 0, i32::MAX, i32::MAX));
+                    } else {
+                        surf.pending_damage.push((x, y, w, h));
+                    }
                 }
             }
             (ObjKind::Surface, 3) => {
                 // frame(callback: new_id)
                 let cb_id = r.u32()?;
-                if let Some(surf) = self.surfaces.get_mut(&obj_id) {
+                if let Some(surf) = self.surfaces.get_mut(&obj_id)
+                    && surf.pending_frame_cbs.len() < MAX_PENDING_FRAME_CBS
+                {
                     surf.pending_frame_cbs.push(cb_id);
                 }
             }
@@ -2343,7 +2467,7 @@ impl WaylandClient {
                 self.send_delete_id(obj_id)?;
             }
             (ObjKind::XdgToplevelDecoration, 1 | 2) => {
-                // set_mode / unset_mode -> always enforce server-side (Haiku yellow titlebar)
+                // set_mode / unset_mode -> always enforce server-side (RenkuOS titlebar)
                 let mut cfg = WlMsgWriter::new(obj_id, 0);
                 cfg.u32(ZXDG_DECORATION_MODE_SERVER_SIDE);
                 self.send_wl(cfg.finish())?;
@@ -2600,7 +2724,6 @@ impl WaylandClient {
         );
         let pool_rc = Rc::clone(&info.pool);
         let pool = pool_rc.borrow();
-        let src = pool.slice();
         let Some(dst_stride) = (bw as usize).checked_mul(4) else {
             return;
         };
@@ -2641,14 +2764,63 @@ impl WaylandClient {
         };
 
         let copy_bytes = (dw as usize) * 4;
-        for row in 0..(dh as usize) {
-            let y = (dy as usize) + row;
-            let src_off = offset + y * stride + (dx as usize) * 4;
-            let dst_off = y * dst_stride + (dx as usize) * 4;
-            if src_off + copy_bytes <= src.len() && dst_off + copy_bytes <= frame.pixels.len() {
-                frame.pixels[dst_off..dst_off + copy_bytes]
-                    .copy_from_slice(&src[src_off..src_off + copy_bytes]);
-                if format == WL_SHM_FORMAT_XRGB8888 {
+        // Fast-path contiguous full-width updates in a single read_at (avoids 720-1080 pread
+        // syscalls per frame when the client SHM fd is not F_SEAL_SHRINK-sealed).
+        if dx == 0 && copy_bytes == stride && stride == dst_stride {
+            let total_copy = copy_bytes * (dh as usize);
+            let src_off = offset + (dy as usize) * stride;
+            let dst_off = (dy as usize) * dst_stride;
+            if dst_off + total_copy <= frame.pixels.len()
+                && pool.read_at(src_off, &mut frame.pixels[dst_off..dst_off + total_copy])
+                && format == WL_SHM_FORMAT_XRGB8888
+            {
+                for px in frame.pixels[dst_off..dst_off + total_copy]
+                    .as_chunks_mut::<4>()
+                    .0
+                {
+                    px[3] = 0xFF;
+                }
+            }
+        } else if pool.ptr.is_null()
+            && dh > 1
+            && let Some(span_bytes) = (dh as usize - 1)
+                .checked_mul(stride)
+                .and_then(|b| b.checked_add(copy_bytes))
+            && span_bytes <= MAX_FRAME_STRIP_BYTES
+        {
+            // Single pread(2) covering the entire damaged sub-rect span instead of dh syscalls.
+            let base_src = offset + (dy as usize) * stride + (dx as usize) * 4;
+            let mut tmp = vec![0u8; span_bytes];
+            if pool.read_at(base_src, &mut tmp) {
+                for row in 0..(dh as usize) {
+                    let y = (dy as usize) + row;
+                    let tmp_off = row * stride;
+                    let dst_off = y * dst_stride + (dx as usize) * 4;
+                    if tmp_off + copy_bytes <= tmp.len()
+                        && dst_off + copy_bytes <= frame.pixels.len()
+                    {
+                        frame.pixels[dst_off..dst_off + copy_bytes]
+                            .copy_from_slice(&tmp[tmp_off..tmp_off + copy_bytes]);
+                        if format == WL_SHM_FORMAT_XRGB8888 {
+                            for px in frame.pixels[dst_off..dst_off + copy_bytes]
+                                .as_chunks_mut::<4>()
+                                .0
+                            {
+                                px[3] = 0xFF;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for row in 0..(dh as usize) {
+                let y = (dy as usize) + row;
+                let src_off = offset + y * stride + (dx as usize) * 4;
+                let dst_off = y * dst_stride + (dx as usize) * 4;
+                if dst_off + copy_bytes <= frame.pixels.len()
+                    && pool.read_at(src_off, &mut frame.pixels[dst_off..dst_off + copy_bytes])
+                    && format == WL_SHM_FORMAT_XRGB8888
+                {
                     for px in frame.pixels[dst_off..dst_off + copy_bytes]
                         .as_chunks_mut::<4>()
                         .0
@@ -2888,7 +3060,7 @@ impl WaylandClient {
         });
 
         // Apply xdg_surface.set_window_geometry(gx, gy, gw, gh) to strip CSD drop-shadow insets
-        // so the app sits flush inside the native Haiku BWindow with zero black border.
+        // so the app sits flush inside the native RenkuOS BWindow with zero black border.
         let (crop_x, crop_y, out_w, out_h) = match self
             .xdg_surfaces
             .get(&root_xs_id)
@@ -3240,7 +3412,9 @@ impl WaylandClient {
                 && let Some((tl_id, strips)) = presented_tl
                 && let Some(tl) = self.toplevels.get_mut(&tl_id)
             {
-                tl.pending_frame_cbs.extend(frame_cbs);
+                let avail = MAX_PENDING_FRAME_CBS.saturating_sub(tl.pending_frame_cbs.len());
+                tl.pending_frame_cbs
+                    .extend(frame_cbs.into_iter().take(avail));
                 tl.pending_acks = tl.pending_acks.saturating_add(strips);
                 tl.awaiting_ack = Some(Instant::now());
             } else {
@@ -3356,7 +3530,7 @@ impl WaylandClient {
                 xc.u32(serial);
                 self.send_wl(xc.finish())?;
 
-                // Sync wl_keyboard focus with Haiku window activation.
+                // Sync wl_keyboard focus with RenkuOS window activation.
                 if active && self.focused_kb_surface != Some(surf_id) {
                     if let Some(prev) = self.focused_kb_surface.take() {
                         let s = self.next_serial();
@@ -3870,14 +4044,32 @@ impl WaylandBridge {
             fs::create_dir_all(parent)?;
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
-        if socket_path.exists() {
+        if let Ok(meta) = fs::symlink_metadata(&socket_path) {
+            use std::os::unix::fs::FileTypeExt;
+            if !meta.file_type().is_socket() {
+                return Err(io::Error::new(
+                    ErrorKind::AlreadyExists,
+                    format!(
+                        "refusing to remove non-socket path '{}'",
+                        socket_path.display()
+                    ),
+                ));
+            }
             let _ = fs::remove_file(&socket_path);
         }
         let listener = UnixListener::bind(&socket_path)?;
         let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600));
         listener.set_nonblocking(true)?;
 
+        struct WlClientGuard(Arc<AtomicUsize>);
+        impl Drop for WlClientGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
         let stop = Arc::new(AtomicBool::new(false));
+        let active_clients = Arc::new(AtomicUsize::new(0));
         let bridge = SharedHostBridge::new_with_ivshmem(host_endpoint, Arc::clone(&stop), ivshmem);
         let bridge_bg = Arc::clone(&bridge);
         let stop_bg = Arc::clone(&stop);
@@ -3888,11 +4080,22 @@ impl WaylandBridge {
                 while !stop_bg.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((stream, _)) => {
+                            if active_clients
+                                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                                    (n < MAX_WL_CLIENTS).then_some(n + 1)
+                                })
+                                .is_err()
+                            {
+                                drop(stream);
+                                continue;
+                            }
+                            let guard = WlClientGuard(Arc::clone(&active_clients));
                             let _ = stream.set_nonblocking(true);
                             let b = Arc::clone(&bridge_bg);
                             let s = Arc::clone(&stop_bg);
                             let _ = thread::Builder::new().name("rsl-wl-client".into()).spawn(
                                 move || {
+                                    let _guard = guard;
                                     if let Ok(client) = WaylandClient::new(stream, b) {
                                         client.run(s);
                                     }
@@ -3990,7 +4193,7 @@ mod tests {
             WaylandBridge::start(wl_sock.clone(), GuiHostEndpoint::Unix(host_sock.clone()))
                 .expect("start WaylandBridge");
 
-        // Mock Haiku rsl-gui host thread
+        // Mock RenkuOS rsl-gui host thread
         let host_thread = thread::spawn(move || {
             let (mut conn, _) = host_listener.accept().unwrap();
             let hello = read_gui_guest_msg(&mut conn).unwrap();
@@ -4022,7 +4225,7 @@ mod tests {
                 } => {
                     assert_eq!(width, 4);
                     assert_eq!(height, 4);
-                    assert_eq!(title, "Hello Haiku");
+                    assert_eq!(title, "Hello RenkuOS");
                     assert_eq!(app_id, "demo.app");
                     window_id
                 }
@@ -4192,7 +4395,7 @@ mod tests {
 
         // Set title + app_id + initial commit
         let mut st = WlMsgWriter::new(22, 2);
-        st.string("Hello Haiku");
+        st.string("Hello RenkuOS");
         send_with_opt_fd(cfd, &st.finish(), None).unwrap();
         let mut sa = WlMsgWriter::new(22, 3);
         sa.string("demo.app");
@@ -5764,7 +5967,7 @@ mod tests {
             write_gui_host_msg(
                 &mut conn,
                 &GuiHostMsg::ClipboardUpdate {
-                    text: "Back from Haiku".into(),
+                    text: "Back from RenkuOS".into(),
                 },
             )
             .unwrap();
@@ -5870,7 +6073,7 @@ mod tests {
         let (offer_b1, _) = recv_selection_offer(fd_b);
         assert_eq!(paste_from_offer(fd_b, offer_b1), "Copied from Linux Chrome!");
 
-        // Client A must receive wl_data_source#20.cancelled AND new host selection ("Back from Haiku")!
+        // Client A must receive wl_data_source#20.cancelled AND new host selection ("Back from RenkuOS")!
         let mut saw_cancelled = false;
         let mut new_offer = 0u32;
         loop {
@@ -5883,7 +6086,7 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(paste_from_offer(fd_a, new_offer), "Back from Haiku");
+        assert_eq!(paste_from_offer(fd_a, new_offer), "Back from RenkuOS");
 
         done_tx.send(()).unwrap();
         drop(client_a);
@@ -5917,8 +6120,8 @@ mod tests {
         );
         let origin = Arc::new(ClientEventQueue::new().unwrap());
         let stale_epoch = bridge.next_clipboard_epoch();
-        bridge.set_clipboard_from_host("Newer Haiku Copy".into());
+        bridge.set_clipboard_from_host("Newer RenkuOS Copy".into());
         assert!(!bridge.set_clipboard_from_client(&origin, b"Stale Linux Copy", stale_epoch));
-        assert_eq!(bridge.current_clipboard().1, "Newer Haiku Copy");
+        assert_eq!(bridge.current_clipboard().1, "Newer RenkuOS Copy");
     }
 }

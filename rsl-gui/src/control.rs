@@ -33,7 +33,7 @@ impl Default for VmStatusSnapshot {
     }
 }
 
-/// Sink implemented by the platform backend (`HaikuBackend` or mock in tests) to receive
+/// Sink implemented by the platform backend (`RenkuBackend` or mock in tests) to receive
 /// VM status updates for the Deskbar tray and Config Popup.
 pub trait VmStatusSink: Send + Sync + 'static {
     fn on_vm_status_updated(&self, status: &VmStatusSnapshot);
@@ -173,7 +173,7 @@ enum ControlCmd {
 }
 
 /// Asynchronous VM control service owned by `rsl-gui`:
-/// - Never blocks the Haiku UI looper while starting/restarting/stopping the VM.
+/// - Never blocks the RenkuOS UI looper while starting/restarting/stopping the VM.
 /// - Polls `rsld` every 2 seconds so CLI commands (`rsl --pause`, `rsl --shutdown`) are
 ///   reflected live in the Deskbar status badge and Configuration Popup.
 pub struct VmControlService {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Embedded Haiku Vector Icon Format (HVIF) for RSL (Renku Subsystem for Linux).
+// Embedded RenkuOS HVIF vector icon for RSL (Renku Subsystem for Linux).
 #ifndef RSL_ICON_HVIF_H
 #define RSL_ICON_HVIF_H
 

@@ -170,7 +170,7 @@ struct Args {
     #[arg(long)]
     no_gui: bool,
 
-    /// Path to the Haiku native `rsl-gui` renderer binary (auto-discovered if omitted)
+    /// Path to the RenkuOS native `rsl-gui` renderer binary (auto-discovered if omitted)
     #[arg(long)]
     rsl_gui: Option<PathBuf>,
 
@@ -214,7 +214,7 @@ struct Args {
     #[arg(long)]
     user: Option<String>,
 
-    /// Disable guest-to-host command execution (`haiku-run` / `renku-run`) while keeping `haiku-open` and clipboard sync
+    /// Disable guest-to-host command execution (`renku-run`) while keeping `renku-open` and clipboard sync
     #[arg(long)]
     no_host_exec: bool,
 }

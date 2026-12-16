@@ -11,24 +11,27 @@ pub mod wayland;
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use rsl_proto::{Frame, PROTOCOL_VERSION, WinSize, read_frame, write_frame};
+use rsl_proto::{Frame, MAX_PORT_LIST, PROTOCOL_VERSION, WinSize, read_frame, write_frame};
 
 const MAX_SESSIONS_PER_CONN: usize = 64;
+const MAX_CONCURRENT_AGENT_CONNS: usize = 16;
 const STREAM_CHUNK_SIZE: usize = 16 * 1024;
 const DEFAULT_PATH_ENV: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const PORT_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
 #[cfg(target_os = "linux")]
 const AF_VSOCK: libc::c_int = 40;
+#[cfg(target_os = "linux")]
+const VMADDR_CID_HOST: u32 = 2;
 #[cfg(target_os = "linux")]
 const VMADDR_CID_ANY: u32 = u32::MAX;
 
@@ -187,15 +190,48 @@ impl ShutdownHandle {
     }
 }
 
-fn set_nonblocking(fd: RawFd) -> io::Result<()> {
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 {
-        return Err(io::Error::last_os_error());
+fn make_wake_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1i32; 2];
+    #[cfg(target_os = "linux")]
+    {
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((
+            unsafe { OwnedFd::from_raw_fd(fds[0]) },
+            unsafe { OwnedFd::from_raw_fd(fds[1]) },
+        ))
     }
-    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err(io::Error::last_os_error());
+    #[cfg(not(target_os = "linux"))]
+    {
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let wake_rx = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let wake_tx = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        for fd in [wake_rx.as_raw_fd(), wake_tx.as_raw_fd()] {
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            if fd_flags < 0
+                || unsafe { libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) } < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok((wake_rx, wake_tx))
     }
-    Ok(())
+}
+
+struct ConnSlotGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 #[derive(Clone, Default)]
@@ -206,8 +242,9 @@ struct SessionDefaults {
 
 /// Event-driven TCP + optional AF_VSOCK server accepting multiplexed `rsl-proto` connections.
 pub struct AgentServer {
-    listener: TcpListener,
+    listener: Option<TcpListener>,
     addr: SocketAddr,
+    allowed_tcp_peer: Option<IpAddr>,
     #[cfg(target_os = "linux")]
     vsock_listener: Option<OwnedFd>,
     vsock_port: Option<u32>,
@@ -222,19 +259,12 @@ impl AgentServer {
         let listener = TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
         let local = listener.local_addr()?;
-
-        let mut fds = [-1i32; 2];
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let wake_rx = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-        let wake_tx = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-        set_nonblocking(wake_rx.as_raw_fd())?;
-        set_nonblocking(wake_tx.as_raw_fd())?;
+        let (wake_rx, wake_tx) = make_wake_pipe()?;
 
         Ok(Self {
-            listener,
+            listener: Some(listener),
             addr: local,
+            allowed_tcp_peer: None,
             #[cfg(target_os = "linux")]
             vsock_listener: None,
             vsock_port: None,
@@ -246,6 +276,40 @@ impl AgentServer {
             watch_ports: false,
             defaults: Arc::new(SessionDefaults::default()),
         })
+    }
+
+    /// Bind an `AF_VSOCK`-only listener (no TCP socket opened at all).
+    #[cfg(target_os = "linux")]
+    pub fn bind_vsock_only(port: u32) -> io::Result<Self> {
+        let vsock_fd = bind_vsock_listener(port)?;
+        let (wake_rx, wake_tx) = make_wake_pipe()?;
+        Ok(Self {
+            listener: None,
+            addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
+            allowed_tcp_peer: None,
+            vsock_listener: Some(vsock_fd),
+            vsock_port: Some(port),
+            wake_rx,
+            shutdown: ShutdownHandle {
+                stop: Arc::new(AtomicBool::new(false)),
+                wake_tx: Arc::new(wake_tx),
+            },
+            watch_ports: false,
+            defaults: Arc::new(SessionDefaults::default()),
+        })
+    }
+
+    /// Restrict incoming TCP connections to a single peer IP (e.g. `10.0.2.2`, the host
+    /// `UserNetBackend` gateway), blocking local unprivileged guest processes and LAN hosts.
+    #[must_use]
+    pub fn with_allowed_tcp_peer(mut self, peer: Option<IpAddr>) -> Self {
+        self.allowed_tcp_peer = peer;
+        self
+    }
+
+    #[must_use]
+    pub fn has_tcp_listener(&self) -> bool {
+        self.listener.is_some()
     }
 
     /// Best-effort bind an `AF_VSOCK` (`VMADDR_CID_ANY`) listener on `port` alongside TCP.
@@ -306,26 +370,31 @@ impl AgentServer {
 
     /// Block in `poll(2)` accepting incoming `rsld` connections until shutdown is requested.
     pub fn run_until_stopped(&self) -> io::Result<()> {
-        let mut pfds = vec![
-            libc::pollfd {
-                fd: self.listener.as_raw_fd(),
+        let active_conns = Arc::new(AtomicUsize::new(0));
+        let mut pfds = vec![libc::pollfd {
+            fd: self.wake_rx.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        let tcp_idx = self.listener.as_ref().map(|l| {
+            let idx = pfds.len();
+            pfds.push(libc::pollfd {
+                fd: l.as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
-            },
-            libc::pollfd {
-                fd: self.wake_rx.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
+            });
+            idx
+        });
         #[cfg(target_os = "linux")]
-        if let Some(ref vfd) = self.vsock_listener {
+        let vsock_idx = self.vsock_listener.as_ref().map(|vfd| {
+            let idx = pfds.len();
             pfds.push(libc::pollfd {
                 fd: vfd.as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             });
-        }
+            idx
+        });
 
         while !self.shutdown.is_requested() {
             for p in &mut pfds {
@@ -342,10 +411,31 @@ impl AgentServer {
             if self.shutdown.is_requested() {
                 break;
             }
-            if (pfds[0].revents & libc::POLLIN) != 0 {
+            if let (Some(idx), Some(listener)) = (tcp_idx, self.listener.as_ref())
+                && (pfds[idx].revents & libc::POLLIN) != 0
+            {
                 loop {
-                    match self.listener.accept() {
-                        Ok((stream, _)) => {
+                    match listener.accept() {
+                        Ok((stream, peer_addr)) => {
+                            if let Some(allowed) = self.allowed_tcp_peer
+                                && peer_addr.ip() != allowed
+                            {
+                                eprintln!(
+                                    "rsl-agent: rejecting unauthorized TCP peer {peer_addr} (expected {allowed})"
+                                );
+                                drop(stream);
+                                continue;
+                            }
+                            if active_conns
+                                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                                    (n < MAX_CONCURRENT_AGENT_CONNS).then_some(n + 1)
+                                })
+                                .is_err()
+                            {
+                                drop(stream);
+                                continue;
+                            }
+                            let guard = ConnSlotGuard(Arc::clone(&active_conns));
                             let _ = stream.set_nonblocking(false);
                             let _ = stream.set_nodelay(true);
                             let sh = self.shutdown.clone();
@@ -355,6 +445,7 @@ impl AgentServer {
                             let _ = thread::Builder::new()
                                 .name("rsl-agent-conn".to_string())
                                 .spawn(move || {
+                                    let _guard = guard;
                                     let _ = handle_connection_with_options(
                                         AgentStream::Tcp(stream),
                                         sh,
@@ -371,21 +462,44 @@ impl AgentServer {
                 }
             }
             #[cfg(target_os = "linux")]
-            if pfds.len() > 2
-                && (pfds[2].revents & libc::POLLIN) != 0
-                && let Some(ref vfd) = self.vsock_listener
+            if let (Some(idx), Some(vfd)) = (vsock_idx, self.vsock_listener.as_ref())
+                && (pfds[idx].revents & libc::POLLIN) != 0
             {
                 loop {
+                    let mut peer: SockAddrVm = unsafe { std::mem::zeroed() };
+                    let mut peer_len = std::mem::size_of::<SockAddrVm>() as libc::socklen_t;
                     let conn_fd = unsafe {
                         libc::accept4(
                             vfd.as_raw_fd(),
-                            std::ptr::null_mut(),
-                            std::ptr::null_mut(),
+                            (&raw mut peer).cast::<libc::sockaddr>(),
+                            &raw mut peer_len,
                             libc::SOCK_CLOEXEC,
                         )
                     };
                     if conn_fd >= 0 {
-                        let stream = AgentStream::Fd(unsafe { OwnedFd::from_raw_fd(conn_fd) });
+                        let owned = unsafe { OwnedFd::from_raw_fd(conn_fd) };
+                        if peer_len < std::mem::size_of::<SockAddrVm>() as libc::socklen_t
+                            || peer.svm_family != AF_VSOCK as libc::sa_family_t
+                            || peer.svm_cid != VMADDR_CID_HOST
+                        {
+                            eprintln!(
+                                "rsl-agent: rejecting AF_VSOCK connection from non-host CID {}",
+                                peer.svm_cid
+                            );
+                            drop(owned);
+                            continue;
+                        }
+                        if active_conns
+                            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                                (n < MAX_CONCURRENT_AGENT_CONNS).then_some(n + 1)
+                            })
+                            .is_err()
+                        {
+                            drop(owned);
+                            continue;
+                        }
+                        let guard = ConnSlotGuard(Arc::clone(&active_conns));
+                        let stream = AgentStream::Fd(owned);
                         let sh = self.shutdown.clone();
                         let watch_ports = self.watch_ports;
                         let exclude_port = self.addr.port();
@@ -393,6 +507,7 @@ impl AgentServer {
                         let _ = thread::Builder::new()
                             .name("rsl-agent-vsock".to_string())
                             .spawn(move || {
+                                let _guard = guard;
                                 let _ = handle_connection_with_options(
                                     stream,
                                     sh,
@@ -503,10 +618,42 @@ fn handle_connection_with_options(
                 let mut watcher = ports::PortWatcher::new();
                 while alive.load(Ordering::Acquire) {
                     let current = ports::scan_system_listening_ports(exclude_port);
-                    if let Some((added, removed)) = watcher.diff(current)
-                        && send_frame(&w, &Frame::PortUpdate { added, removed }).is_err()
-                    {
-                        break;
+                    if let Some((added, removed)) = watcher.diff(current) {
+                        // Chunk diffs to MAX_PORT_LIST so >1024 ports cannot break frame encoding.
+                        let mut failed = false;
+                        for chunk in added.chunks(MAX_PORT_LIST) {
+                            if send_frame(
+                                &w,
+                                &Frame::PortUpdate {
+                                    added: chunk.to_vec(),
+                                    removed: Vec::new(),
+                                },
+                            )
+                            .is_err()
+                            {
+                                failed = true;
+                                break;
+                            }
+                        }
+                        if !failed {
+                            for chunk in removed.chunks(MAX_PORT_LIST) {
+                                if send_frame(
+                                    &w,
+                                    &Frame::PortUpdate {
+                                        added: Vec::new(),
+                                        removed: chunk.to_vec(),
+                                    },
+                                )
+                                .is_err()
+                                {
+                                    failed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if failed {
+                            break;
+                        }
                     }
                     thread::sleep(PORT_WATCH_INTERVAL);
                 }
@@ -610,7 +757,7 @@ fn resolve_cwd(requested: &str, default_home: &Path) -> PathBuf {
 }
 
 #[derive(Clone, Copy)]
-struct PreExecCreds {
+pub struct PreExecCreds {
     uid: libc::uid_t,
     gid: libc::gid_t,
     gids: [libc::gid_t; 8],
@@ -618,7 +765,7 @@ struct PreExecCreds {
 }
 
 impl PreExecCreds {
-    fn from_user(u: &user::GuestUser) -> Option<Self> {
+    pub fn from_user(u: &user::GuestUser) -> Option<Self> {
         // Only drop privileges when the agent itself runs as root.
         if unsafe { libc::geteuid() } != 0 {
             return None;
@@ -643,8 +790,9 @@ impl PreExecCreds {
         })
     }
 
-    /// SAFETY: Must only be called in `pre_exec`; uses only async-signal-safe syscalls.
-    unsafe fn apply(self) -> io::Result<()> {
+    /// # Safety
+    /// Must only be called in `pre_exec`; uses only async-signal-safe syscalls.
+    pub unsafe fn apply(self) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         {
             if unsafe { libc::setgroups(self.ngroups as _, self.gids.as_ptr()) } < 0 {
@@ -1029,15 +1177,17 @@ fn wait_and_finish(
     sessions: SessionTable,
 ) {
     let status = child.wait();
+    // Remove from `sessions` immediately after reaping so a late `Frame::Signal` or disconnect
+    // cannot `kill(-pid)` an unrelated process if the kernel recycles the PID while draining I/O.
+    if let Ok(mut map) = sessions.lock() {
+        map.remove(&id);
+    }
     // Always drain stdout/stderr/PTY readers BEFORE sending Exit so no output is lost.
     if let Some(t) = out_thread {
         let _ = t.join();
     }
     if let Some(t) = err_thread {
         let _ = t.join();
-    }
-    if let Ok(mut map) = sessions.lock() {
-        map.remove(&id);
     }
     let code = match status {
         Ok(st) => st
@@ -1400,5 +1550,34 @@ mod tests {
         drop(s);
         join.join().unwrap();
         assert!(sh.is_requested());
+    }
+
+    #[test]
+    fn test_agent_rejects_unauthorized_tcp_peer() {
+        let srv = AgentServer::bind("127.0.0.1:0")
+            .unwrap()
+            .with_allowed_tcp_peer(Some(IpAddr::V4(Ipv4Addr::new(10, 0, 2, 2))));
+        let addr = srv.local_addr();
+        let sh = srv.shutdown_handle();
+        let join = thread::spawn(move || {
+            let _ = srv.run_until_stopped();
+        });
+
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let _ = write_frame(
+            &mut s,
+            &Frame::Hello {
+                version: PROTOCOL_VERSION,
+            },
+        );
+        // Server must close our 127.0.0.1 connection without sending HelloAck.
+        match read_frame(&mut s) {
+            Ok(None) | Err(_) => {}
+            Ok(Some(other)) => panic!("unauthorized peer received frame: {other:?}"),
+        }
+
+        sh.request_shutdown();
+        join.join().unwrap();
     }
 }

@@ -6,7 +6,12 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static DISTRO_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use anyhow::{Context, Result, bail};
 
@@ -224,21 +229,31 @@ impl DistroRegistry {
         }
 
         let target = self.config_dir.join(REGISTRY_FILE);
+        let seq = DISTRO_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = self
             .config_dir
-            .join(format!(".{REGISTRY_FILE}.tmp.{}", std::process::id()));
-        fs::write(&tmp, out)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+            .join(format!(".{REGISTRY_FILE}.tmp.{}-{seq}", std::process::id()));
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)?;
+        if let Err(e) = f.write_all(out.as_bytes()).and_then(|()| f.flush()) {
+            drop(f);
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
         }
-        fs::rename(&tmp, &target).with_context(|| {
-            format!(
-                "failed to atomically write distro registry '{}'",
-                target.display()
-            )
-        })?;
+        drop(f);
+        if let Err(e) = fs::rename(&tmp, &target) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e).with_context(|| {
+                format!(
+                    "failed to atomically write distro registry '{}'",
+                    target.display()
+                )
+            });
+        }
         Ok(())
     }
 

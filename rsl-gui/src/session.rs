@@ -6,7 +6,6 @@ use std::collections::HashSet;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -14,13 +13,16 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+const MAX_OPEN_WINDOWS: usize = 64;
+const MAX_SHM_COPY_BYTES: usize = 32 * 1024 * 1024;
+
 use rsl_proto::gui::{
     GUI_PROTOCOL_VERSION, GuiGuestMsg, GuiHostMsg, MAX_GUI_CLIPBOARD_LEN, MAX_GUI_KEYMAP_LEN,
     read_gui_guest_msg, write_gui_host_msg,
 };
 
 use crate::backend::{BlitRect, GuiBackend, GuiEventHandler};
-use crate::keymap::{haiku_keycode_to_evdev, haiku_mods_to_xkb};
+use crate::keymap::{renku_keycode_to_evdev, renku_mods_to_xkb};
 use crate::shm::ShmAttachment;
 
 /// Listener endpoint for `rsl-gui` (`--unix` or `--tcp`).
@@ -96,9 +98,7 @@ impl GuiListener {
     fn bind(endpoint: &ListenEndpoint) -> io::Result<Self> {
         match endpoint {
             ListenEndpoint::Unix(path) => {
-                let _ = std::fs::remove_file(path);
-                let listener = UnixListener::bind(path)?;
-                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+                let listener = rsl_proto::bind_private_unix_listener(path)?;
                 listener.set_nonblocking(true)?;
                 Ok(Self::Unix {
                     listener,
@@ -193,6 +193,9 @@ pub struct GuiSession {
     stop: AtomicBool,
     keymap_last: Mutex<String>,
     clipboard_last: Mutex<String>,
+    clipboard_enabled: AtomicBool,
+    open_windows: Mutex<HashSet<u32>>,
+    active_windows: Mutex<HashSet<u32>>,
     close_sent: Mutex<HashSet<u32>>,
     server_thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -214,9 +217,16 @@ impl GuiSession {
             stop: AtomicBool::new(false),
             keymap_last: Mutex::new(String::new()),
             clipboard_last: Mutex::new(String::new()),
+            clipboard_enabled: AtomicBool::new(true),
+            open_windows: Mutex::new(HashSet::new()),
+            active_windows: Mutex::new(HashSet::new()),
             close_sent: Mutex::new(HashSet::new()),
             server_thread: Mutex::new(None),
         })
+    }
+
+    pub fn set_clipboard_enabled(&self, enabled: bool) {
+        self.clipboard_enabled.store(enabled, Ordering::Release);
     }
 
     /// Start the background listener thread (called from `on_ready` or directly in tests).
@@ -263,6 +273,12 @@ impl GuiSession {
                     }
                     self.handle_connection(conn_id, stream);
                     self.sender.clear(conn_id);
+                    if let Ok(mut ow) = self.open_windows.lock() {
+                        ow.clear();
+                    }
+                    if let Ok(mut aw) = self.active_windows.lock() {
+                        aw.clear();
+                    }
                     if let Ok(mut cs) = self.close_sent.lock() {
                         cs.clear();
                     }
@@ -297,7 +313,9 @@ impl GuiSession {
         };
         self.sender.set(conn_id, writer);
         self.sync_host_keymap(true);
-        self.sync_host_clipboard(true);
+        // Do NOT push host clipboard unconditionally on connect; push lazily once a Linux window
+        // actually gains focus (`on_configure(..., active: true)`) so a disconnected/reconnecting
+        // guest cannot snoop native host clipboard contents without a focused Linux window.
 
         let attached_shm = self
             .shm
@@ -309,6 +327,7 @@ impl GuiSession {
             seq: attached_shm as u32,
         });
 
+        let mut shm_scratch: Vec<u8> = Vec::new();
         while !self.stop.load(Ordering::SeqCst) {
             let msg = match read_gui_guest_msg(&mut stream) {
                 Ok(m) => m,
@@ -323,6 +342,22 @@ impl GuiSession {
                     title,
                     ..
                 } => {
+                    if window_id == 0 {
+                        continue;
+                    }
+                    let allowed = if let Ok(mut ow) = self.open_windows.lock() {
+                        if !ow.contains(&window_id) && ow.len() >= MAX_OPEN_WINDOWS {
+                            false
+                        } else {
+                            ow.insert(window_id);
+                            true
+                        }
+                    } else {
+                        false
+                    };
+                    if !allowed {
+                        continue;
+                    }
                     if let Ok(mut cs) = self.close_sent.lock() {
                         cs.remove(&window_id);
                     }
@@ -373,13 +408,17 @@ impl GuiSession {
                     seq,
                 } => {
                     std::sync::atomic::fence(Ordering::Acquire);
-                    if let Ok(shm) = self.shm.lock()
-                        && let Some(buf) = shm.as_slice()
+                    let copy_len = (stride as usize).checked_mul(damage_h as usize);
+                    if let Some(len) = copy_len
+                        && len > 0
+                        && len <= MAX_SHM_COPY_BYTES
                     {
-                        let off = shm_offset as usize;
-                        let need = (off as u64)
-                            .saturating_add(u64::from(stride).saturating_mul(u64::from(damage_h)));
-                        if need <= buf.len() as u64 {
+                        shm_scratch.resize(len, 0);
+                        let copied = self
+                            .shm
+                            .lock()
+                            .is_ok_and(|shm| shm.copy_range(shm_offset as usize, &mut shm_scratch));
+                        if copied {
                             self.backend.blit_window(
                                 window_id,
                                 BlitRect {
@@ -391,19 +430,28 @@ impl GuiSession {
                                     dh: damage_h,
                                     stride,
                                 },
-                                &buf[off..],
+                                &shm_scratch,
                             );
                         }
                     }
                     self.sender.send(&GuiHostMsg::FrameAck { window_id, seq });
                 }
                 GuiGuestMsg::WindowDestroy { window_id } => {
+                    if let Ok(mut ow) = self.open_windows.lock() {
+                        ow.remove(&window_id);
+                    }
+                    if let Ok(mut aw) = self.active_windows.lock() {
+                        aw.remove(&window_id);
+                    }
                     if let Ok(mut cs) = self.close_sent.lock() {
                         cs.remove(&window_id);
                     }
                     self.backend.destroy_window(window_id);
                 }
                 GuiGuestMsg::ClipboardSet { text } => {
+                    if !self.clipboard_enabled.load(Ordering::Acquire) {
+                        continue;
+                    }
                     if let Ok(mut last) = self.clipboard_last.lock() {
                         *last = text.clone();
                     }
@@ -433,6 +481,9 @@ impl GuiSession {
     }
 
     pub fn sync_host_clipboard(&self, force: bool) {
+        if !self.clipboard_enabled.load(Ordering::Acquire) {
+            return;
+        }
         let Some(text) = self.backend.read_clipboard() else {
             return;
         };
@@ -498,12 +549,12 @@ impl GuiEventHandler for Arc<GuiSession> {
         });
     }
 
-    fn on_key(&self, wid: u32, haiku_key: i32, haiku_mods: u32, pressed: bool) {
-        let evdev = haiku_keycode_to_evdev(haiku_key);
+    fn on_key(&self, wid: u32, renku_key: i32, renku_mods: u32, pressed: bool) {
+        let evdev = renku_keycode_to_evdev(renku_key);
         if evdev == 0 {
             return;
         }
-        let xm = haiku_mods_to_xkb(haiku_mods);
+        let xm = renku_mods_to_xkb(renku_mods);
         self.sender.send(&GuiHostMsg::KeyEvent {
             window_id: wid,
             keycode: evdev,
@@ -515,12 +566,23 @@ impl GuiEventHandler for Arc<GuiSession> {
     }
 
     fn on_configure(&self, wid: u32, width: u32, height: u32, active: bool) {
+        if let Ok(mut aw) = self.active_windows.lock() {
+            if active {
+                aw.insert(wid);
+            } else {
+                aw.remove(&wid);
+            }
+        }
         self.sender.send(&GuiHostMsg::WindowConfigure {
             window_id: wid,
             width,
             height,
             active,
         });
+        if active {
+            // Sync host clipboard lazily when the user focuses a Linux window.
+            self.sync_host_clipboard(false);
+        }
     }
 
     fn on_close_requested(&self, wid: u32) -> bool {
@@ -531,6 +593,12 @@ impl GuiEventHandler for Arc<GuiSession> {
             .unwrap_or(false);
         let sent = self.sender.send(&GuiHostMsg::WindowClose { window_id: wid });
         if !sent || already_sent {
+            if let Ok(mut ow) = self.open_windows.lock() {
+                ow.remove(&wid);
+            }
+            if let Ok(mut aw) = self.active_windows.lock() {
+                aw.remove(&wid);
+            }
             if let Ok(mut cs) = self.close_sent.lock() {
                 cs.remove(&wid);
             }
@@ -547,14 +615,22 @@ impl GuiEventHandler for Arc<GuiSession> {
     }
 
     fn on_clipboard_changed(&self) {
-        self.sync_host_clipboard(false);
+        // Only push background host clipboard changes when a Linux window is actively focused,
+        // preventing passive clipboard snooping while the user works in native RenkuOS apps.
+        let focused = self
+            .active_windows
+            .lock()
+            .is_ok_and(|aw| !aw.is_empty());
+        if focused {
+            self.sync_host_clipboard(false);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keymap::{HAIKU_CONTROL_KEY, HAIKU_SHIFT_KEY, XKB_MOD_CTRL, XKB_MOD_SHIFT};
+    use crate::keymap::{RENKU_CONTROL_KEY, RENKU_SHIFT_KEY, XKB_MOD_CTRL, XKB_MOD_SHIFT};
     use rsl_proto::gui::{read_gui_host_msg, write_gui_guest_msg};
     use std::time::Instant;
 
@@ -607,7 +683,7 @@ mod tests {
         ));
         let mock = Arc::new(MockBackend::default());
         *mock.keymap.lock().unwrap() = Some("xkb_keymap { /* test */ };".into());
-        *mock.clipboard.lock().unwrap() = Some("Initial Haiku Clip".into());
+        *mock.clipboard.lock().unwrap() = Some("Initial RenkuOS Clip".into());
 
         let mut shm_backing = vec![0u8; 8192];
         shm_backing[4096..4096 + 16].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xFF].repeat(4));
@@ -627,7 +703,8 @@ mod tests {
             }
         };
 
-        // 1) Hello -> HelloAck + Keymap + ClipboardUpdate + FrameAck(0, 8192)
+        // 1) Hello -> HelloAck + Keymap + FrameAck(0, 8192)
+        //    (host clipboard is NOT pushed until a Linux window gains focus).
         write_gui_guest_msg(
             &mut client,
             &GuiGuestMsg::Hello {
@@ -652,15 +729,29 @@ mod tests {
         );
         assert_eq!(
             read_gui_host_msg(&mut client).unwrap(),
-            GuiHostMsg::ClipboardUpdate {
-                text: "Initial Haiku Clip".into(),
+            GuiHostMsg::FrameAck {
+                window_id: 0,
+                seq: 8192,
+            }
+        );
+
+        // Background clipboard change while unfocused must NOT be pushed to guest.
+        session.on_clipboard_changed();
+        // Focusing window 7 triggers WindowConfigure + lazy ClipboardUpdate.
+        session.on_configure(7, 2, 2, true);
+        assert_eq!(
+            read_gui_host_msg(&mut client).unwrap(),
+            GuiHostMsg::WindowConfigure {
+                window_id: 7,
+                width: 2,
+                height: 2,
+                active: true,
             }
         );
         assert_eq!(
             read_gui_host_msg(&mut client).unwrap(),
-            GuiHostMsg::FrameAck {
-                window_id: 0,
-                seq: 8192,
+            GuiHostMsg::ClipboardUpdate {
+                text: "Initial RenkuOS Clip".into(),
             }
         );
 
@@ -705,7 +796,7 @@ mod tests {
         assert_eq!(blits[0].2, [0xAA, 0xBB, 0xCC, 0xFF].repeat(4));
         drop(blits);
 
-        // 3) Guest ClipboardSet updates Haiku clipboard & suppresses echo on on_clipboard_changed()
+        // 3) Guest ClipboardSet updates RenkuOS clipboard & suppresses echo on on_clipboard_changed()
         write_gui_guest_msg(
             &mut client,
             &GuiGuestMsg::ClipboardSet {
@@ -722,7 +813,7 @@ mod tests {
         }
         assert_eq!(mock.clipboard.lock().unwrap().as_deref(), Some("From Linux"));
         session.on_clipboard_changed(); // MUST be suppressed (no echo!)
-        session.on_key(7, 0x3c, HAIKU_SHIFT_KEY | HAIKU_CONTROL_KEY, true);
+        session.on_key(7, 0x3c, RENKU_SHIFT_KEY | RENKU_CONTROL_KEY, true);
         assert_eq!(
             read_gui_host_msg(&mut client).unwrap(),
             GuiHostMsg::KeyEvent {

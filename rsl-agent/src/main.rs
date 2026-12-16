@@ -3,10 +3,11 @@
 
 use std::env;
 use std::fs;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-use rsl_agent::AgentServer;
+use rsl_agent::{AgentServer, PreExecCreds};
 use rsl_agent::user::{self, GuestUser};
 #[cfg(target_os = "linux")]
 use rsl_agent::wayland::{
@@ -140,7 +141,7 @@ fn configure_guest_network_native() {}
 
 /// Minimal PID 1 Linux guest bootstrap: mount virtual filesystems, configure `eth0`
 /// for `UserNetBackend` (`10.0.2.15/24`, gw `10.0.2.2`, dns `10.0.2.3`), mount
-/// the Haiku VirtIO-9P host drive at `/mnt/boot`, and ensure the configured non-root
+/// the RenkuOS VirtIO-9P host drive at `/mnt/boot`, and ensure the configured non-root
 /// Linux user exists if `rsl.user=<name>:<uid>:<gid>` is present on `/proc/cmdline`.
 fn bootstrap_guest_init() -> Option<GuestUser> {
     let _ = fs::create_dir_all("/proc");
@@ -275,12 +276,16 @@ fn main() -> std::io::Result<()> {
     let mut init_mode = std::process::id() == 1;
     let mut enable_gui = true;
     let mut gui_port: u32 = u32::from(DEFAULT_GUI_PORT);
+    let mut vsock_only = false;
+    let mut allow_any_peer = false;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--init" => init_mode = true,
             "--no-gui" => enable_gui = false,
+            "--vsock-only" => vsock_only = true,
+            "--allow-any-peer" => allow_any_peer = true,
             "--gui-port" => {
                 if let Some(p) = args.next()
                     && let Ok(parsed) = p.parse::<u32>()
@@ -309,6 +314,16 @@ fn main() -> std::io::Result<()> {
         None
     };
 
+    // Read `/proc/cmdline` AFTER `bootstrap_guest_init()` has mounted `/proc`.
+    if init_mode
+        && let Ok(cmdline) = fs::read_to_string("/proc/cmdline")
+        && cmdline
+            .split_whitespace()
+            .any(|tok| tok == "rsl.vsock_only=1")
+    {
+        vsock_only = true;
+    }
+
     #[cfg(target_os = "linux")]
     let xdg_runtime_dir = default_user
         .as_ref()
@@ -330,7 +345,7 @@ fn main() -> std::io::Result<()> {
                                 libc::chown(c.as_ptr(), u.uid as libc::uid_t, u.gid as libc::gid_t);
                         }
                     }
-                    let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o660));
+                    let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
                 }
                 eprintln!(
                     "rsl-agent Wayland bridge listening on {} -> AF_VSOCK port {gui_port}",
@@ -350,37 +365,80 @@ fn main() -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
     let mut xwayland_child: Option<Child> =
         if _wayland_bridge.is_some() && Path::new("/usr/bin/Xwayland").exists() {
-            Command::new("/usr/bin/Xwayland")
-                .args([":0", "-rootless", "-noreset"])
+            use std::os::unix::process::CommandExt;
+            let mut xw_cmd = Command::new("/usr/bin/Xwayland");
+            xw_cmd
+                .args([":0", "-rootless", "-noreset", "-nolisten", "tcp"])
                 .env("XDG_RUNTIME_DIR", &xdg_runtime_dir)
                 .env("WAYLAND_DISPLAY", DEFAULT_WAYLAND_DISPLAY)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .ok()
+                .stderr(Stdio::null());
+            if let Some(ref u) = default_user {
+                xw_cmd.env("HOME", &u.home).env("USER", &u.name);
+                if let Some(creds) = PreExecCreds::from_user(u) {
+                    // SAFETY: `PreExecCreds::apply` uses only async-signal-safe syscalls.
+                    unsafe {
+                        xw_cmd.pre_exec(move || creds.apply());
+                    }
+                }
+            }
+            xw_cmd.spawn().ok()
         } else {
             None
         };
 
+    // In guest init mode, restrict TCP fallback strictly to the host UserNetBackend gateway
+    // (`10.0.2.2`) so unprivileged guest processes cannot connect to `127.0.0.1:19999` to run
+    // commands as root; when `rsl.vsock_only=1` is set, skip binding TCP entirely.
+    let allowed_tcp_peer = if init_mode && !allow_any_peer {
+        Some(IpAddr::V4(Ipv4Addr::new(10, 0, 2, 2)))
+    } else {
+        None
+    };
+
     #[cfg(target_os = "linux")]
-    let server = AgentServer::bind(&listen_addr)?
-        .with_vsock_port(u32::from(DEFAULT_AGENT_PORT))
+    let base_server = if vsock_only {
+        match AgentServer::bind_vsock_only(u32::from(DEFAULT_AGENT_PORT)) {
+            Ok(srv) => srv,
+            Err(e) => {
+                eprintln!("rsl-agent: AF_VSOCK bind failed ({e}), falling back to TCP");
+                AgentServer::bind(&listen_addr)?
+                    .with_allowed_tcp_peer(allowed_tcp_peer)
+                    .with_vsock_port(u32::from(DEFAULT_AGENT_PORT))
+            }
+        }
+    } else {
+        AgentServer::bind(&listen_addr)?
+            .with_allowed_tcp_peer(allowed_tcp_peer)
+            .with_vsock_port(u32::from(DEFAULT_AGENT_PORT))
+    };
+
+    #[cfg(target_os = "linux")]
+    let server = base_server
         .with_port_watcher(true)
         .with_default_user(default_user)
         .with_xdg_runtime_dir(xdg_runtime_dir);
 
     #[cfg(not(target_os = "linux"))]
-    let server = AgentServer::bind(&listen_addr)?
-        .with_vsock_port(u32::from(DEFAULT_AGENT_PORT))
-        .with_port_watcher(true)
-        .with_default_user(default_user);
+    let server = {
+        let _ = vsock_only;
+        AgentServer::bind(&listen_addr)?
+            .with_allowed_tcp_peer(allowed_tcp_peer)
+            .with_vsock_port(u32::from(DEFAULT_AGENT_PORT))
+            .with_port_watcher(true)
+            .with_default_user(default_user)
+    };
     let shutdown = server.shutdown_handle();
     if let Some(vp) = server.vsock_port() {
-        eprintln!(
-            "rsl-agent listening on {} and AF_VSOCK port {vp}",
-            server.local_addr()
-        );
+        if server.has_tcp_listener() {
+            eprintln!(
+                "rsl-agent listening on {} and AF_VSOCK port {vp}",
+                server.local_addr()
+            );
+        } else {
+            eprintln!("rsl-agent listening on AF_VSOCK port {vp} (vsock-only)");
+        }
     } else {
         eprintln!("rsl-agent listening on {}", server.local_addr());
     }

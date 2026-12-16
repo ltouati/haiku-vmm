@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 //! Host-side PCM audio bridge listening on `<vsock_socket>_20002` for Linux guest audio streams
 //! (`rsl-audio-play` / ALSA `default` / PulseAudio pipe-sink) and forwarding stereo 16-bit PCM
-//! to Haiku's Media Kit (`BSoundPlayer`).
+//! to RenkuOS's Media Kit (`BSoundPlayer`).
 
 use std::io;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,7 +15,7 @@ use rsl_proto::interop::{
     AudioStreamHeader, MAX_AUDIO_CHUNK_LEN, read_audio_chunk, read_audio_header,
 };
 
-/// Platform audio playback sink (`HaikuAudioSink` on Haiku via `BSoundPlayer`, mock in tests).
+/// Platform audio playback sink (`RenkuAudioSink` on RenkuOS via `BSoundPlayer`, mock in tests).
 pub trait AudioSink: Send + Sync + 'static {
     fn configure(&self, header: AudioStreamHeader);
     fn write_pcm(&self, pcm: &[u8]);
@@ -31,13 +31,7 @@ pub struct AudioBridge {
 
 impl AudioBridge {
     pub fn start(socket_path: PathBuf, sink: Arc<dyn AudioSink>) -> io::Result<Self> {
-        let _ = std::fs::remove_file(&socket_path);
-        let listener = UnixListener::bind(&socket_path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
-        }
+        let listener = rsl_proto::bind_private_unix_listener(&socket_path)?;
         listener.set_nonblocking(true)?;
 
         let stop = Arc::new(AtomicBool::new(false));

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Zero-copy IVSHMEM framebuffer attachment via Haiku `clone_area()` + `get_area_info()`.
+//! Zero-copy IVSHMEM framebuffer attachment via RenkuOS `clone_area()` + `get_area_info()`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -26,7 +26,7 @@ mod platform {
     const B_ANY_ADDRESS: u32 = 0;
     const B_READ_AREA: u32 = 1 << 0;
 
-    // Haiku `area_info` from `<OS.h>`: we only need `size` verified via `_get_area_info`.
+    // RenkuOS `area_info` from `<OS.h>`: we only need `size` verified via `_get_area_info`.
     #[repr(C)]
     struct AreaInfo {
         area: i32,
@@ -111,8 +111,22 @@ mod platform {
             self.source_id
         }
 
-        pub fn as_slice(&self) -> &[u8] {
-            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        pub fn len(&self) -> usize {
+            self.len
+        }
+
+        /// Copy `dst.len()` bytes starting at `offset` out of guest-writable IVSHMEM using
+        /// relaxed atomic loads so Rust never creates a `&[u8]` over concurrently mutated memory.
+        pub fn copy_range(&self, offset: usize, dst: &mut [u8]) -> bool {
+            let Some(end) = offset.checked_add(dst.len()) else {
+                return false;
+            };
+            if end > self.len {
+                return false;
+            }
+            let src = unsafe { self.ptr.add(offset) };
+            unsafe { rsl_proto::copy_shared_relaxed(src, dst) };
+            true
         }
     }
 
@@ -130,7 +144,7 @@ mod platform {
 
 #[cfg(not(target_os = "haiku"))]
 mod platform {
-    /// Host-side test double for non-Haiku platforms (reads backing file directly when used in tests).
+    /// Host-side test double for non-RenkuOS platforms (reads backing file directly when used in tests).
     pub struct ClonedShm {
         source_id: i32,
         buf: Vec<u8>,
@@ -149,8 +163,19 @@ mod platform {
             self.source_id
         }
 
-        pub fn as_slice(&self) -> &[u8] {
-            &self.buf
+        pub fn len(&self) -> usize {
+            self.buf.len()
+        }
+
+        pub fn copy_range(&self, offset: usize, dst: &mut [u8]) -> bool {
+            let Some(end) = offset.checked_add(dst.len()) else {
+                return false;
+            };
+            if end > self.buf.len() {
+                return false;
+            }
+            dst.copy_from_slice(&self.buf[offset..end]);
+            true
         }
     }
 }
@@ -208,12 +233,14 @@ impl ShmAttachment {
 
     #[must_use]
     pub fn size(&self) -> usize {
-        self.mapped.as_ref().map_or(0, |m| m.as_slice().len())
+        self.mapped.as_ref().map_or(0, |m| m.len())
     }
 
-    #[must_use]
-    pub fn as_slice(&self) -> Option<&[u8]> {
-        self.mapped.as_ref().map(|m| m.as_slice())
+    /// Safely snapshot `dst.len()` bytes from `offset` in the cloned IVSHMEM area into `dst`.
+    pub fn copy_range(&self, offset: usize, dst: &mut [u8]) -> bool {
+        self.mapped
+            .as_ref()
+            .is_some_and(|m| m.copy_range(offset, dst))
     }
 }
 

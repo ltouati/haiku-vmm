@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
-//! Host-side guest->host interoperability service (`haiku-open`, `haiku-run`, `rsl-clip`)
+//! Host-side guest->host interoperability service (`renku-open`, `renku-run`, `rsl-clip`)
 //! hosted by `rsld` on `<vsock_socket>_20001`.
 
 use std::io::{self, Read, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -15,7 +15,7 @@ use rsl_proto::interop::{
     InteropRequest, InteropResponse, MAX_CLIP_LEN, MAX_INTEROP_ARGS, ValidatedOpenTarget,
     read_interop_request, translate_host_arg, validate_open_target, write_interop_response,
 };
-use rsl_proto::{DEFAULT_HOST_MOUNT, linux_to_haiku_path};
+use rsl_proto::{DEFAULT_HOST_MOUNT, linux_to_renku_path};
 
 const MAX_CONCURRENT_INTEROP_WORKERS: usize = 16;
 const MAX_CMD_OUTPUT_BYTES: usize = 1024 * 1024;
@@ -34,14 +34,14 @@ pub trait HostInteropExecutor: Send + Sync + 'static {
     fn clipboard_set(&self, text: &str) -> Result<(), String>;
 }
 
-/// Real Haiku / RenkuOS host executor invoking `/boot/system/bin/open`,
+/// Real RenkuOS host executor invoking `/boot/system/bin/open`,
 /// `/boot/system/bin/clipboard`, and host binaries.
-pub struct HaikuHostExecutor {
+pub struct RenkuHostExecutor {
     pub allow_host_exec: bool,
     pub cmd_timeout: Duration,
 }
 
-impl Default for HaikuHostExecutor {
+impl Default for RenkuHostExecutor {
     fn default() -> Self {
         Self {
             allow_host_exec: true,
@@ -81,10 +81,10 @@ fn wait_with_timeout(
     }
 }
 
-impl HostInteropExecutor for HaikuHostExecutor {
+impl HostInteropExecutor for RenkuHostExecutor {
     fn open_target(&self, target: &ValidatedOpenTarget) -> Result<(), String> {
         let arg = match target {
-            ValidatedOpenTarget::Url(u) | ValidatedOpenTarget::HaikuPath(u) => u.as_str(),
+            ValidatedOpenTarget::Url(u) | ValidatedOpenTarget::RenkuPath(u) => u.as_str(),
         };
         let open_bin = if Path::new("/boot/system/bin/open").exists() {
             "/boot/system/bin/open"
@@ -244,7 +244,7 @@ pub fn handle_interop_request(
             let translated_cwd = if cwd.is_empty() {
                 None
             } else {
-                linux_to_haiku_path(&cwd, DEFAULT_HOST_MOUNT)
+                linux_to_renku_path(&cwd, DEFAULT_HOST_MOUNT)
             };
             match executor.run_host_command(
                 &translated_prog,
@@ -305,13 +305,7 @@ impl InteropServer {
         socket_path: PathBuf,
         executor: Arc<dyn HostInteropExecutor>,
     ) -> io::Result<Self> {
-        let _ = std::fs::remove_file(&socket_path);
-        let listener = UnixListener::bind(&socket_path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
-        }
+        let listener = rsl_proto::bind_private_unix_listener(&socket_path)?;
         listener.set_nonblocking(true)?;
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -501,7 +495,7 @@ mod tests {
             *exec.opened.lock().unwrap(),
             vec![
                 ValidatedOpenTarget::Url("https://renkuos.org".into()),
-                ValidatedOpenTarget::HaikuPath("/boot/home/doc.pdf".into()),
+                ValidatedOpenTarget::RenkuPath("/boot/home/doc.pdf".into()),
             ]
         );
         assert_eq!(
@@ -518,15 +512,15 @@ mod tests {
     }
 
     #[test]
-    fn test_haiku_host_executor_policy_and_timeout() {
-        let denied = HaikuHostExecutor {
+    fn test_renku_host_executor_policy_and_timeout() {
+        let denied = RenkuHostExecutor {
             allow_host_exec: false,
             cmd_timeout: Duration::from_secs(1),
         };
         let err = denied.run_host_command("echo", &["hi".into()], None).unwrap_err();
         assert!(err.contains("disabled"));
 
-        let timed = HaikuHostExecutor {
+        let timed = RenkuHostExecutor {
             allow_host_exec: true,
             cmd_timeout: Duration::from_millis(120),
         };

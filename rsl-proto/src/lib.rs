@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Wire protocol framing and Haiku <-> Linux path mapping for RSL (Renku Subsystem for Linux).
+//! Wire protocol framing and RenkuOS <-> Linux path mapping for RSL (Renku Subsystem for Linux).
 
 pub mod gui;
 pub mod interop;
@@ -507,7 +507,11 @@ pub fn decode_frame(payload: &[u8]) -> io::Result<Frame> {
             }
             let mut argv = Vec::with_capacity(argc.min(r.remaining() / 4));
             for _ in 0..argc {
-                argv.push(r.read_str()?);
+                let s = r.read_str()?;
+                if s.contains('\0') {
+                    return Err(invalid_data("NUL byte in argv"));
+                }
+                argv.push(s);
             }
             let envc = r.read_u32()? as usize;
             if envc > MAX_ENV_ITEMS {
@@ -517,9 +521,15 @@ pub fn decode_frame(payload: &[u8]) -> io::Result<Frame> {
             for _ in 0..envc {
                 let k = r.read_str()?;
                 let v = r.read_str()?;
+                if k.is_empty() || k.contains('\0') || k.contains('=') || v.contains('\0') {
+                    return Err(invalid_data("invalid env key or value"));
+                }
                 env.push((k, v));
             }
             let cwd = r.read_str()?;
+            if cwd.contains('\0') {
+                return Err(invalid_data("NUL byte in cwd"));
+            }
             let has_pty = r.read_bool()?;
             let pty = if has_pty {
                 Some(WinSize {
@@ -653,8 +663,14 @@ pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<Option<Frame>> {
         )));
     }
 
-    let mut payload = vec![0u8; len];
-    reader.read_exact(&mut payload)?;
+    let mut payload = Vec::with_capacity(len.min(64 * 1024));
+    reader.take(len as u64).read_to_end(&mut payload)?;
+    if payload.len() != len {
+        return Err(io::Error::new(
+            ErrorKind::UnexpectedEof,
+            "truncated frame payload",
+        ));
+    }
     decode_frame(&payload).map(Some)
 }
 
@@ -696,17 +712,103 @@ fn translate_prefix(path: &str, src_prefix: &str, dst_prefix: &str) -> Option<St
     Some(out)
 }
 
-/// Map a Haiku host path under `/boot` to the corresponding Linux VirtIO-9P mount path.
+/// Map a RenkuOS host path under `/boot` to the corresponding Linux VirtIO-9P mount path.
 /// Returns `None` for relative paths or paths outside `/boot` (including `..` escapes).
 #[must_use]
-pub fn haiku_to_linux_path(haiku_path: &str, mount_root: &str) -> Option<String> {
-    translate_prefix(haiku_path, "/boot", mount_root)
+pub fn renku_to_linux_path(renku_path: &str, mount_root: &str) -> Option<String> {
+    translate_prefix(renku_path, "/boot", mount_root)
 }
 
-/// Map a Linux path under `mount_root` back to the corresponding Haiku `/boot` path.
+/// Map a Linux path under `mount_root` back to the corresponding RenkuOS `/boot` path.
 #[must_use]
-pub fn linux_to_haiku_path(linux_path: &str, mount_root: &str) -> Option<String> {
+pub fn linux_to_renku_path(linux_path: &str, mount_root: &str) -> Option<String> {
     translate_prefix(linux_path, mount_root, "/boot")
+}
+
+/// Bind a Unix domain listener privately (`0600`) without a `bind() -> chmod()` permission race
+/// or symlink-following unlink: creates an exclusive `0700` staging directory beside `path`,
+/// binds inside it, sets `0600`, and atomically renames the socket into place (falling back to
+/// direct bind + `0600` only if the staging path would exceed `sockaddr_un.sun_path`).
+#[cfg(unix)]
+pub fn bind_private_unix_listener(
+    path: &std::path::Path,
+) -> io::Result<std::os::unix::net::UnixListener> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SOCK_SEQ: AtomicU64 = AtomicU64::new(0);
+    // Conservative `sun_path` limit (108 bytes on Linux, 104–126 bytes on BSD/Haiku).
+    const MAX_SUN_PATH_BYTES: usize = 100;
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent)?;
+
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if !meta.file_type().is_socket() {
+            return Err(io::Error::new(
+                ErrorKind::AlreadyExists,
+                format!("refusing to replace non-socket path '{}'", path.display()),
+            ));
+        }
+        if UnixStream::connect(path).is_ok() {
+            return Err(io::Error::new(
+                ErrorKind::AddrInUse,
+                format!("socket '{}' is already in use", path.display()),
+            ));
+        }
+        std::fs::remove_file(path)?;
+    }
+
+    let seq = SOCK_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stage_dir = parent.join(format!(".r{:x}-{seq}", std::process::id()));
+    let stage_sock = stage_dir.join("s");
+    if stage_sock.as_os_str().as_bytes().len() >= MAX_SUN_PATH_BYTES {
+        let listener = UnixListener::bind(path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        return Ok(listener);
+    }
+
+    let mut db = std::fs::DirBuilder::new();
+    db.mode(0o700);
+    db.create(&stage_dir)?;
+
+    let res = UnixListener::bind(&stage_sock).and_then(|listener| {
+        std::fs::set_permissions(&stage_sock, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::rename(&stage_sock, path)?;
+        Ok(listener)
+    });
+    let _ = std::fs::remove_dir_all(&stage_dir);
+    res
+}
+
+/// Copy `dst.len()` bytes from peer-writable shared memory `src` into `dst` using relaxed atomic
+/// loads so Rust never forms an immutable `&[u8]` reference over concurrently mutated memory.
+///
+/// # Safety
+/// `src` must be valid for reads of `dst.len()` bytes for the duration of the call.
+pub unsafe fn copy_shared_relaxed(src: *const u8, dst: &mut [u8]) {
+    use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+
+    let len = dst.len();
+    let mut i = 0usize;
+    while i < len && !(unsafe { src.add(i) } as usize).is_multiple_of(8) {
+        dst[i] = unsafe { (*src.add(i).cast::<AtomicU8>()).load(Ordering::Relaxed) };
+        i += 1;
+    }
+    while i + 8 <= len {
+        let word = unsafe { (*src.add(i).cast::<AtomicU64>()).load(Ordering::Relaxed) };
+        dst[i..i + 8].copy_from_slice(&word.to_ne_bytes());
+        i += 8;
+    }
+    while i < len {
+        dst[i] = unsafe { (*src.add(i).cast::<AtomicU8>()).load(Ordering::Relaxed) };
+        i += 1;
+    }
 }
 
 #[cfg(test)]
@@ -887,60 +989,93 @@ mod tests {
     }
 
     #[test]
-    fn test_haiku_linux_path_translation_and_traversal_safety() {
+    fn test_renku_linux_path_translation_and_traversal_safety() {
         assert_eq!(
-            haiku_to_linux_path("/boot", DEFAULT_HOST_MOUNT).as_deref(),
+            renku_to_linux_path("/boot", DEFAULT_HOST_MOUNT).as_deref(),
             Some("/mnt/boot")
         );
         assert_eq!(
-            haiku_to_linux_path("/boot/", DEFAULT_HOST_MOUNT).as_deref(),
+            renku_to_linux_path("/boot/", DEFAULT_HOST_MOUNT).as_deref(),
             Some("/mnt/boot")
         );
         assert_eq!(
-            haiku_to_linux_path("/boot/home/projects/vmm", DEFAULT_HOST_MOUNT).as_deref(),
+            renku_to_linux_path("/boot/home/projects/vmm", DEFAULT_HOST_MOUNT).as_deref(),
             Some("/mnt/boot/home/projects/vmm")
         );
         assert_eq!(
-            haiku_to_linux_path("/boot/home/a/../b/./c", DEFAULT_HOST_MOUNT).as_deref(),
+            renku_to_linux_path("/boot/home/a/../b/./c", DEFAULT_HOST_MOUNT).as_deref(),
             Some("/mnt/boot/home/b/c")
         );
         // Must reject escaping /boot or paths outside /boot
         assert_eq!(
-            haiku_to_linux_path("/boot/../etc", DEFAULT_HOST_MOUNT),
+            renku_to_linux_path("/boot/../etc", DEFAULT_HOST_MOUNT),
             None
         );
         assert_eq!(
-            haiku_to_linux_path("/boot/home/../../etc", DEFAULT_HOST_MOUNT),
+            renku_to_linux_path("/boot/home/../../etc", DEFAULT_HOST_MOUNT),
             None
         );
-        assert_eq!(haiku_to_linux_path("/tmp/foo", DEFAULT_HOST_MOUNT), None);
+        assert_eq!(renku_to_linux_path("/tmp/foo", DEFAULT_HOST_MOUNT), None);
         assert_eq!(
-            haiku_to_linux_path("relative/path", DEFAULT_HOST_MOUNT),
+            renku_to_linux_path("relative/path", DEFAULT_HOST_MOUNT),
             None
         );
-        assert_eq!(haiku_to_linux_path("/boot2/home", DEFAULT_HOST_MOUNT), None);
+        assert_eq!(renku_to_linux_path("/boot2/home", DEFAULT_HOST_MOUNT), None);
 
         // Reverse direction
         assert_eq!(
-            linux_to_haiku_path("/mnt/boot", DEFAULT_HOST_MOUNT).as_deref(),
+            linux_to_renku_path("/mnt/boot", DEFAULT_HOST_MOUNT).as_deref(),
             Some("/boot")
         );
         assert_eq!(
-            linux_to_haiku_path("/mnt/boot/home/file.txt", DEFAULT_HOST_MOUNT).as_deref(),
+            linux_to_renku_path("/mnt/boot/home/file.txt", DEFAULT_HOST_MOUNT).as_deref(),
             Some("/boot/home/file.txt")
         );
         assert_eq!(
-            linux_to_haiku_path("/mnt/boot/home/../system", DEFAULT_HOST_MOUNT).as_deref(),
+            linux_to_renku_path("/mnt/boot/home/../system", DEFAULT_HOST_MOUNT).as_deref(),
             Some("/boot/system")
         );
         assert_eq!(
-            linux_to_haiku_path("/mnt/boot/../etc", DEFAULT_HOST_MOUNT),
+            linux_to_renku_path("/mnt/boot/../etc", DEFAULT_HOST_MOUNT),
             None
         );
         assert_eq!(
-            linux_to_haiku_path("/mnt/boot2/home", DEFAULT_HOST_MOUNT),
+            linux_to_renku_path("/mnt/boot2/home", DEFAULT_HOST_MOUNT),
             None
         );
-        assert_eq!(linux_to_haiku_path("/etc/hosts", DEFAULT_HOST_MOUNT), None);
+        assert_eq!(linux_to_renku_path("/etc/hosts", DEFAULT_HOST_MOUNT), None);
+    }
+
+    #[test]
+    fn test_open_session_rejects_nul_bytes_and_invalid_env_keys() {
+        let bad_argv = Frame::OpenSession {
+            id: 1,
+            argv: vec!["/bin/sh\0evil".into()],
+            env: vec![],
+            cwd: "/".into(),
+            pty: None,
+        };
+        let wire = encode_frame(&bad_argv).unwrap();
+        assert!(decode_frame(&wire).is_err());
+
+        let bad_env = Frame::OpenSession {
+            id: 1,
+            argv: vec!["/bin/sh".into()],
+            env: vec![("FOO=BAR".into(), "1".into())],
+            cwd: "/".into(),
+            pty: None,
+        };
+        let wire2 = encode_frame(&bad_env).unwrap();
+        assert!(decode_frame(&wire2).is_err());
+
+        let bad_cwd = Frame::OpenSession {
+            id: 1,
+            argv: vec!["/bin/sh".into()],
+            env: vec![],
+            cwd: "/tmp\0/etc".into(),
+            pty: None,
+        };
+        let wire3 = encode_frame(&bad_cwd).unwrap();
+        assert!(decode_frame(&wire3).is_err());
     }
 }

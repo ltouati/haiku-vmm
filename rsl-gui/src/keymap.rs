@@ -1,36 +1,36 @@
 // SPDX-License-Identifier: MIT
-//! Haiku raw keycode, modifier, and live `key_map` -> XKB translation for Linux Wayland apps.
+//! RenkuOS raw keycode, modifier, and live `key_map` -> XKB translation for Linux Wayland apps.
 
 use std::fmt::Write as _;
 
-// Haiku InterfaceDefs.h modifier bitmasks
-pub const HAIKU_SHIFT_KEY: u32 = 0x0000_0001;
-pub const HAIKU_COMMAND_KEY: u32 = 0x0000_0002;
-pub const HAIKU_CONTROL_KEY: u32 = 0x0000_0004;
-pub const HAIKU_CAPS_LOCK: u32 = 0x0000_0008;
-pub const HAIKU_SCROLL_LOCK: u32 = 0x0000_0010;
-pub const HAIKU_NUM_LOCK: u32 = 0x0000_0020;
-pub const HAIKU_OPTION_KEY: u32 = 0x0000_0040;
-pub const HAIKU_MENU_KEY: u32 = 0x0000_0080;
+// RenkuOS InterfaceDefs.h modifier bitmasks
+pub const RENKU_SHIFT_KEY: u32 = 0x0000_0001;
+pub const RENKU_COMMAND_KEY: u32 = 0x0000_0002;
+pub const RENKU_CONTROL_KEY: u32 = 0x0000_0004;
+pub const RENKU_CAPS_LOCK: u32 = 0x0000_0008;
+pub const RENKU_SCROLL_LOCK: u32 = 0x0000_0010;
+pub const RENKU_NUM_LOCK: u32 = 0x0000_0020;
+pub const RENKU_OPTION_KEY: u32 = 0x0000_0040;
+pub const RENKU_MENU_KEY: u32 = 0x0000_0080;
 
-// Haiku InterfaceDefs.h key_map dead-key table bitmasks
-pub const HAIKU_OPTION_CAPS_SHIFT_TABLE: u32 = 0x0000_0002;
-pub const HAIKU_OPTION_CAPS_TABLE: u32 = 0x0000_0004;
-pub const HAIKU_OPTION_SHIFT_TABLE: u32 = 0x0000_0008;
-pub const HAIKU_OPTION_TABLE: u32 = 0x0000_0010;
-pub const HAIKU_CAPS_SHIFT_TABLE: u32 = 0x0000_0020;
-pub const HAIKU_CAPS_TABLE: u32 = 0x0000_0040;
-pub const HAIKU_SHIFT_TABLE: u32 = 0x0000_0080;
-pub const HAIKU_NORMAL_TABLE: u32 = 0x0000_0100;
+// RenkuOS InterfaceDefs.h key_map dead-key table bitmasks
+pub const RENKU_OPTION_CAPS_SHIFT_TABLE: u32 = 0x0000_0002;
+pub const RENKU_OPTION_CAPS_TABLE: u32 = 0x0000_0004;
+pub const RENKU_OPTION_SHIFT_TABLE: u32 = 0x0000_0008;
+pub const RENKU_OPTION_TABLE: u32 = 0x0000_0010;
+pub const RENKU_CAPS_SHIFT_TABLE: u32 = 0x0000_0020;
+pub const RENKU_CAPS_TABLE: u32 = 0x0000_0040;
+pub const RENKU_SHIFT_TABLE: u32 = 0x0000_0080;
+pub const RENKU_NORMAL_TABLE: u32 = 0x0000_0100;
 
 // Standard XKB real modifier bit positions (fixed by XKB spec)
 pub const XKB_MOD_SHIFT: u32 = 1 << 0;
 pub const XKB_MOD_LOCK: u32 = 1 << 1; // CapsLock
 pub const XKB_MOD_CTRL: u32 = 1 << 2;
-pub const XKB_MOD_MOD1: u32 = 1 << 3; // Alt / Haiku Command
+pub const XKB_MOD_MOD1: u32 = 1 << 3; // Alt / RenkuOS Command
 pub const XKB_MOD_MOD2: u32 = 1 << 4; // NumLock
 pub const XKB_MOD_MOD4: u32 = 1 << 6; // Super / Menu
-pub const XKB_MOD_MOD5: u32 = 1 << 7; // ISO_Level3_Shift / Haiku Option (AltGr)
+pub const XKB_MOD_MOD5: u32 = 1 << 7; // ISO_Level3_Shift / RenkuOS Option (AltGr)
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct XkbMods {
@@ -40,36 +40,36 @@ pub struct XkbMods {
 }
 
 #[must_use]
-pub fn haiku_mods_to_xkb(haiku_mods: u32) -> XkbMods {
+pub fn renku_mods_to_xkb(renku_mods: u32) -> XkbMods {
     let mut out = XkbMods::default();
-    if (haiku_mods & HAIKU_SHIFT_KEY) != 0 {
+    if (renku_mods & RENKU_SHIFT_KEY) != 0 {
         out.depressed |= XKB_MOD_SHIFT;
     }
-    if (haiku_mods & HAIKU_CONTROL_KEY) != 0 {
+    if (renku_mods & RENKU_CONTROL_KEY) != 0 {
         out.depressed |= XKB_MOD_CTRL;
     }
-    if (haiku_mods & HAIKU_COMMAND_KEY) != 0 {
+    if (renku_mods & RENKU_COMMAND_KEY) != 0 {
         out.depressed |= XKB_MOD_MOD1;
     }
-    if (haiku_mods & HAIKU_OPTION_KEY) != 0 {
+    if (renku_mods & RENKU_OPTION_KEY) != 0 {
         out.depressed |= XKB_MOD_MOD5;
     }
-    if (haiku_mods & HAIKU_MENU_KEY) != 0 {
+    if (renku_mods & RENKU_MENU_KEY) != 0 {
         out.depressed |= XKB_MOD_MOD4;
     }
-    if (haiku_mods & HAIKU_CAPS_LOCK) != 0 {
+    if (renku_mods & RENKU_CAPS_LOCK) != 0 {
         out.locked |= XKB_MOD_LOCK;
     }
-    if (haiku_mods & HAIKU_NUM_LOCK) != 0 {
+    if (renku_mods & RENKU_NUM_LOCK) != 0 {
         out.locked |= XKB_MOD_MOD2;
     }
     out
 }
 
-/// Map Haiku raw keycode (`0x01..=0x6a`) to Linux evdev keycode (`0` if unmapped).
+/// Map RenkuOS raw keycode (`0x01..=0x6a`) to Linux evdev keycode (`0` if unmapped).
 #[must_use]
-pub fn haiku_keycode_to_evdev(haiku_key: i32) -> u32 {
-    match haiku_key {
+pub fn renku_keycode_to_evdev(renku_key: i32) -> u32 {
+    match renku_key {
         0x01 => 1,   // KEY_ESC
         0x02 => 59,  // KEY_F1
         0x03 => 60,  // KEY_F2
@@ -185,8 +185,8 @@ pub fn haiku_keycode_to_evdev(haiku_key: i32) -> u32 {
     }
 }
 
-/// Portable view of Haiku's `struct key_map` + `char* key_buffer`.
-pub struct HaikuKeyMapView<'a> {
+/// Portable view of RenkuOS's `struct key_map` + `char* key_buffer`.
+pub struct RenkuKeyMapView<'a> {
     pub caps_key: u32,
     pub scroll_key: u32,
     pub num_key: u32,
@@ -224,7 +224,7 @@ pub struct HaikuKeyMapView<'a> {
     pub chars: &'a [u8],
 }
 
-impl Default for HaikuKeyMapView<'_> {
+impl Default for RenkuKeyMapView<'_> {
     fn default() -> Self {
         Self {
             caps_key: 0x3b,
@@ -262,7 +262,7 @@ impl Default for HaikuKeyMapView<'_> {
     }
 }
 
-fn read_haiku_char_entry(chars: &[u8], offset: i32) -> Option<&str> {
+fn read_renku_char_entry(chars: &[u8], offset: i32) -> Option<&str> {
     if offset <= 0 {
         return None;
     }
@@ -331,8 +331,8 @@ fn codepoint_to_xkb_keysym(ch: char) -> String {
     "NoSymbol".to_owned()
 }
 
-fn fixed_functional_symbol(haiku_key: i32) -> Option<&'static str> {
-    Some(match haiku_key {
+fn fixed_functional_symbol(renku_key: i32) -> Option<&'static str> {
+    Some(match renku_key {
         0x01 => "[ Escape ]",
         0x02 => "[ F1 ]",
         0x03 => "[ F2 ]",
@@ -384,7 +384,7 @@ fn fixed_functional_symbol(haiku_key: i32) -> Option<&'static str> {
 }
 
 fn lookup_dead_key_sym(
-    km: &HaikuKeyMapView<'_>,
+    km: &RenkuKeyMapView<'_>,
     offset: i32,
     table_mask: u32,
     utf8: &str,
@@ -423,7 +423,7 @@ fn lookup_dead_key_sym(
 }
 
 fn lookup_layer_sym(
-    km: &HaikuKeyMapView<'_>,
+    km: &RenkuKeyMapView<'_>,
     table: Option<&[i32; 128]>,
     fallback_table: Option<&[i32; 128]>,
     key: usize,
@@ -433,12 +433,12 @@ fn lookup_layer_sym(
 ) -> String {
     let mut off = table.map_or(0, |t| t[key]);
     let mut eff_mask = table_mask;
-    let utf8 = if let Some(s) = read_haiku_char_entry(km.chars, off) {
+    let utf8 = if let Some(s) = read_renku_char_entry(km.chars, off) {
         s
     } else if let Some(fb) = fallback_table {
         off = fb[key];
         eff_mask = fallback_mask;
-        match read_haiku_char_entry(km.chars, off) {
+        match read_renku_char_entry(km.chars, off) {
             Some(s) => s,
             None => return "NoSymbol".to_owned(),
         }
@@ -456,15 +456,15 @@ fn lookup_layer_sym(
 }
 
 /// Synthesize a complete, self-contained XKB keymap (compatible with `libxkbcommon`)
-/// directly from Haiku/RenkuOS's active `key_map` structure and character buffer.
+/// directly from RenkuOS's active `key_map` structure and character buffer.
 #[must_use]
-pub fn build_xkb_keymap_from_haiku(km: &HaikuKeyMapView<'_>) -> String {
+pub fn build_xkb_keymap_from_renku(km: &RenkuKeyMapView<'_>) -> String {
     let dead_triggers = [
-        read_haiku_char_entry(km.chars, km.acute_dead_trigger),
-        read_haiku_char_entry(km.chars, km.grave_dead_trigger),
-        read_haiku_char_entry(km.chars, km.circumflex_dead_trigger),
-        read_haiku_char_entry(km.chars, km.dieresis_dead_trigger),
-        read_haiku_char_entry(km.chars, km.tilde_dead_trigger),
+        read_renku_char_entry(km.chars, km.acute_dead_trigger),
+        read_renku_char_entry(km.chars, km.grave_dead_trigger),
+        read_renku_char_entry(km.chars, km.circumflex_dead_trigger),
+        read_renku_char_entry(km.chars, km.dieresis_dead_trigger),
+        read_renku_char_entry(km.chars, km.tilde_dead_trigger),
     ];
 
     let mut out = String::with_capacity(12_288);
@@ -473,14 +473,14 @@ pub fn build_xkb_keymap_from_haiku(km: &HaikuKeyMapView<'_>) -> String {
     // 1. xkb_keycodes (xkb_code = evdev + 8)
     out.push_str("xkb_keycodes \"renku\" {\n    minimum = 8;\n    maximum = 255;\n");
     for hk in 0x01i32..=0x6a {
-        let evdev = haiku_keycode_to_evdev(hk);
+        let evdev = renku_keycode_to_evdev(hk);
         if evdev != 0 {
             let _ = writeln!(out, "    <K{evdev:03}> = {};", evdev + 8);
         }
     }
     out.push_str("};\n");
 
-    // 2. xkb_types: exact 8-level Shift x Lock x Mod5(Option) mapping matching Haiku's tables.
+    // 2. xkb_types: exact 8-level Shift x Lock x Mod5(Option) mapping matching RenkuOS's tables.
     out.push_str(
         "xkb_types \"renku\" {\n\
          \x20   virtual_modifiers NumLock,Alt,LevelThree,Super;\n\
@@ -503,7 +503,7 @@ pub fn build_xkb_keymap_from_haiku(km: &HaikuKeyMapView<'_>) -> String {
          \x20       level_name[Level1] = \"Base\";\n\
          \x20       level_name[Level2] = \"Number\";\n\
          \x20   };\n\
-         \x20   type \"EIGHT_LEVEL_HAIKU\" {\n\
+         \x20   type \"EIGHT_LEVEL_RENKU\" {\n\
          \x20       modifiers = Shift+Lock+Mod5;\n\
          \x20       map[None] = Level1;\n\
          \x20       map[Shift] = Level2;\n\
@@ -546,7 +546,7 @@ pub fn build_xkb_keymap_from_haiku(km: &HaikuKeyMapView<'_>) -> String {
     let mut mod5_keys = Vec::new();
 
     for hk in 0x01i32..=0x6a {
-        let evdev = haiku_keycode_to_evdev(hk);
+        let evdev = renku_keycode_to_evdev(hk);
         if evdev == 0 {
             continue;
         }
@@ -618,7 +618,7 @@ pub fn build_xkb_keymap_from_haiku(km: &HaikuKeyMapView<'_>) -> String {
             km.normal_map,
             None,
             kidx,
-            HAIKU_NORMAL_TABLE,
+            RENKU_NORMAL_TABLE,
             0,
             &dead_triggers,
         );
@@ -627,8 +627,8 @@ pub fn build_xkb_keymap_from_haiku(km: &HaikuKeyMapView<'_>) -> String {
             km.shift_map,
             km.normal_map,
             kidx,
-            HAIKU_SHIFT_TABLE,
-            HAIKU_NORMAL_TABLE,
+            RENKU_SHIFT_TABLE,
+            RENKU_NORMAL_TABLE,
             &dead_triggers,
         );
         let l3 = lookup_layer_sym(
@@ -636,8 +636,8 @@ pub fn build_xkb_keymap_from_haiku(km: &HaikuKeyMapView<'_>) -> String {
             km.option_map,
             km.normal_map,
             kidx,
-            HAIKU_OPTION_TABLE,
-            HAIKU_NORMAL_TABLE,
+            RENKU_OPTION_TABLE,
+            RENKU_NORMAL_TABLE,
             &dead_triggers,
         );
         let l4 = lookup_layer_sym(
@@ -645,8 +645,8 @@ pub fn build_xkb_keymap_from_haiku(km: &HaikuKeyMapView<'_>) -> String {
             km.option_shift_map,
             km.shift_map,
             kidx,
-            HAIKU_OPTION_SHIFT_TABLE,
-            HAIKU_SHIFT_TABLE,
+            RENKU_OPTION_SHIFT_TABLE,
+            RENKU_SHIFT_TABLE,
             &dead_triggers,
         );
         let l5 = lookup_layer_sym(
@@ -654,8 +654,8 @@ pub fn build_xkb_keymap_from_haiku(km: &HaikuKeyMapView<'_>) -> String {
             km.caps_map,
             km.normal_map,
             kidx,
-            HAIKU_CAPS_TABLE,
-            HAIKU_NORMAL_TABLE,
+            RENKU_CAPS_TABLE,
+            RENKU_NORMAL_TABLE,
             &dead_triggers,
         );
         let l6 = lookup_layer_sym(
@@ -663,8 +663,8 @@ pub fn build_xkb_keymap_from_haiku(km: &HaikuKeyMapView<'_>) -> String {
             km.caps_shift_map,
             km.shift_map,
             kidx,
-            HAIKU_CAPS_SHIFT_TABLE,
-            HAIKU_SHIFT_TABLE,
+            RENKU_CAPS_SHIFT_TABLE,
+            RENKU_SHIFT_TABLE,
             &dead_triggers,
         );
         let l7 = lookup_layer_sym(
@@ -672,8 +672,8 @@ pub fn build_xkb_keymap_from_haiku(km: &HaikuKeyMapView<'_>) -> String {
             km.option_caps_map,
             km.caps_map,
             kidx,
-            HAIKU_OPTION_CAPS_TABLE,
-            HAIKU_CAPS_TABLE,
+            RENKU_OPTION_CAPS_TABLE,
+            RENKU_CAPS_TABLE,
             &dead_triggers,
         );
         let l8 = lookup_layer_sym(
@@ -681,8 +681,8 @@ pub fn build_xkb_keymap_from_haiku(km: &HaikuKeyMapView<'_>) -> String {
             km.option_caps_shift_map,
             km.caps_shift_map,
             kidx,
-            HAIKU_OPTION_CAPS_SHIFT_TABLE,
-            HAIKU_CAPS_SHIFT_TABLE,
+            RENKU_OPTION_CAPS_SHIFT_TABLE,
+            RENKU_CAPS_SHIFT_TABLE,
             &dead_triggers,
         );
 
@@ -691,7 +691,7 @@ pub fn build_xkb_keymap_from_haiku(km: &HaikuKeyMapView<'_>) -> String {
         }
         let _ = writeln!(
             out,
-            "    key {kname} {{ type=\"EIGHT_LEVEL_HAIKU\", [ {l1}, {l2}, {l3}, {l4}, {l5}, {l6}, {l7}, {l8} ] }};"
+            "    key {kname} {{ type=\"EIGHT_LEVEL_RENKU\", [ {l1}, {l2}, {l3}, {l4}, {l5}, {l6}, {l7}, {l8} ] }};"
         );
     }
 
@@ -718,21 +718,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_haiku_keycode_and_modifier_translation() {
-        assert_eq!(haiku_keycode_to_evdev(0x01), 1);
-        assert_eq!(haiku_keycode_to_evdev(0x3c), 30); // KEY_A
-        assert_eq!(haiku_keycode_to_evdev(0x47), 28); // KEY_ENTER
-        assert_eq!(haiku_keycode_to_evdev(0x5e), 57); // KEY_SPACE
-        assert_eq!(haiku_keycode_to_evdev(0x69), 86); // KEY_102ND (ISO < / >)
-        assert_eq!(haiku_keycode_to_evdev(0x00), 0);
-        assert_eq!(haiku_keycode_to_evdev(0xff), 0);
+    fn test_renku_keycode_and_modifier_translation() {
+        assert_eq!(renku_keycode_to_evdev(0x01), 1);
+        assert_eq!(renku_keycode_to_evdev(0x3c), 30); // KEY_A
+        assert_eq!(renku_keycode_to_evdev(0x47), 28); // KEY_ENTER
+        assert_eq!(renku_keycode_to_evdev(0x5e), 57); // KEY_SPACE
+        assert_eq!(renku_keycode_to_evdev(0x69), 86); // KEY_102ND (ISO < / >)
+        assert_eq!(renku_keycode_to_evdev(0x00), 0);
+        assert_eq!(renku_keycode_to_evdev(0xff), 0);
 
-        let xm = haiku_mods_to_xkb(
-            HAIKU_SHIFT_KEY
-                | HAIKU_CONTROL_KEY
-                | HAIKU_COMMAND_KEY
-                | HAIKU_OPTION_KEY
-                | HAIKU_CAPS_LOCK,
+        let xm = renku_mods_to_xkb(
+            RENKU_SHIFT_KEY
+                | RENKU_CONTROL_KEY
+                | RENKU_COMMAND_KEY
+                | RENKU_OPTION_KEY
+                | RENKU_CAPS_LOCK,
         );
         assert_eq!(
             xm.depressed,
@@ -780,7 +780,7 @@ mod tests {
         shift[0x69] = push_ch(">");
         option_shift[0x69] = push_ch("€");
 
-        let km = HaikuKeyMapView {
+        let km = RenkuKeyMapView {
             // Simulate MacBook swapped Command/Option keys
             left_command_key: 0x66,
             left_option_key: 0x5d,
@@ -792,19 +792,19 @@ mod tests {
             caps_shift_map: Some(&caps_shift),
             circumflex_dead_trigger: circ_off,
             dieresis_dead_trigger: dier_off,
-            circumflex_tables: HAIKU_NORMAL_TABLE,
-            dieresis_tables: HAIKU_SHIFT_TABLE,
+            circumflex_tables: RENKU_NORMAL_TABLE,
+            dieresis_tables: RENKU_SHIFT_TABLE,
             chars: &chars,
             ..Default::default()
         };
 
-        let xkb = build_xkb_keymap_from_haiku(&km);
+        let xkb = build_xkb_keymap_from_renku(&km);
         assert!(xkb.contains("<K016> = 24;")); // physical Q -> xkb 24
-        assert!(xkb.contains("key <K016> { type=\"EIGHT_LEVEL_HAIKU\", [ a, A, a, A, A, a, A, a ] };"));
-        assert!(xkb.contains("key <K030> { type=\"EIGHT_LEVEL_HAIKU\", [ q, Q,"));
-        assert!(xkb.contains("key <K003> { type=\"EIGHT_LEVEL_HAIKU\", [ U00E9, 2, asciitilde,"));
-        assert!(xkb.contains("key <K026> { type=\"EIGHT_LEVEL_HAIKU\", [ dead_circumflex, dead_diaeresis,"));
-        assert!(xkb.contains("key <K086> { type=\"EIGHT_LEVEL_HAIKU\", [ less, greater, less, U20AC,"));
+        assert!(xkb.contains("key <K016> { type=\"EIGHT_LEVEL_RENKU\", [ a, A, a, A, A, a, A, a ] };"));
+        assert!(xkb.contains("key <K030> { type=\"EIGHT_LEVEL_RENKU\", [ q, Q,"));
+        assert!(xkb.contains("key <K003> { type=\"EIGHT_LEVEL_RENKU\", [ U00E9, 2, asciitilde,"));
+        assert!(xkb.contains("key <K026> { type=\"EIGHT_LEVEL_RENKU\", [ dead_circumflex, dead_diaeresis,"));
+        assert!(xkb.contains("key <K086> { type=\"EIGHT_LEVEL_RENKU\", [ less, greater, less, U20AC,"));
         assert!(xkb.contains("key <K125> { [ Alt_L ] };")); // MacBook swapped Command
         assert!(xkb.contains("key <K056> { [ ISO_Level3_Shift ] };")); // MacBook swapped Option
     }

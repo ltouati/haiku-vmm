@@ -51,6 +51,7 @@ fn main() {
     ] {
         println!("cargo:rerun-if-changed={src}");
     }
+    println!("cargo:rerun-if-env-changed=RENKU_SYSROOT");
     println!("cargo:rerun-if-env-changed=HAIKU_NVMM");
     println!("cargo:rerun-if-env-changed=HAIKU_GXX");
     println!("cargo:rerun-if-env-changed=HAIKU_AR");
@@ -68,7 +69,8 @@ fn main() {
 
     let host_os = env::var("HOST").unwrap_or_default();
     let is_native_haiku = host_os.contains("haiku");
-    let nvmm = env::var("HAIKU_NVMM")
+    let nvmm = env::var("RENKU_SYSROOT")
+        .or_else(|_| env::var("HAIKU_NVMM"))
         .unwrap_or_else(|_| "/home/ltouati/projects/haiku/haiku-nvmm".to_owned());
 
     let gxx_bin = if let Ok(explicit) = env::var("HAIKU_GXX") {
@@ -194,7 +196,7 @@ fn main() {
             .arg(&gui_rsrc)
             .arg("native/rsl_icon.rdef")
             .status()
-            .expect("failed to invoke Haiku rc for rsl_icon.rdef");
+            .expect("failed to invoke RenkuOS rc for rsl_icon.rdef");
         assert!(st1.success(), "rc rsl_icon.rdef failed with {st1}");
 
         let st2 = Command::new(&rc_bin)
@@ -202,7 +204,7 @@ fn main() {
             .arg(&tray_rsrc)
             .arg("native/rsl_tray.rdef")
             .status()
-            .expect("failed to invoke Haiku rc for rsl_tray.rdef");
+            .expect("failed to invoke RenkuOS rc for rsl_tray.rdef");
         assert!(st2.success(), "rc rsl_tray.rdef failed with {st2}");
 
         if Path::new(&xres_bin).exists() || is_native_haiku {
@@ -211,7 +213,7 @@ fn main() {
                 .arg(&tray_out)
                 .arg(&tray_rsrc)
                 .status()
-                .expect("failed to invoke Haiku xres for rsl-tray");
+                .expect("failed to invoke RenkuOS xres for rsl-tray");
             assert!(xst.success(), "xres rsl-tray failed with {xst}");
         }
     }

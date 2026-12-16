@@ -5,10 +5,9 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -21,6 +20,8 @@ use crate::{AgentEndpoint, DaemonConfig, PortForwardSink, RunningVm, VmLauncher}
 
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const AGENT_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(25);
+const MAX_DAEMON_CLIENTS: usize = 64;
+const MIN_FORWARDABLE_PORT: u16 = 1024;
 
 enum AgentStream {
     Tcp(TcpStream),
@@ -612,7 +613,18 @@ fn run_agent_reader(
             Frame::Exit { id, code } => (id, Frame::Exit { id: 1, code }, true),
             Frame::PortUpdate { added, removed } => {
                 if let Some(sink) = port_sink.as_ref() {
-                    sink.update_ports(&added, &removed);
+                    let reserved = daemon.launcher.reserved_ports();
+                    let safe_added: Vec<u16> = added
+                        .into_iter()
+                        .filter(|p| *p >= MIN_FORWARDABLE_PORT && !reserved.contains(p))
+                        .collect();
+                    let safe_removed: Vec<u16> = removed
+                        .into_iter()
+                        .filter(|p| *p >= MIN_FORWARDABLE_PORT && !reserved.contains(p))
+                        .collect();
+                    if !safe_added.is_empty() || !safe_removed.is_empty() {
+                        sink.update_ports(&safe_added, &safe_removed);
+                    }
                 }
                 continue;
             }
@@ -719,6 +731,19 @@ fn handle_client(mut reader: UnixStream, daemon: Arc<DaemonInner>) {
                 pty,
                 ..
             } => {
+                if owned_sid.is_some() {
+                    if let Ok(mut w) = client_writer.lock() {
+                        let _ = write_frame(
+                            &mut *w,
+                            &Frame::SessionOpened {
+                                id: 1,
+                                ok: false,
+                                error: "session already open on this client connection".to_string(),
+                            },
+                        );
+                    }
+                    continue;
+                }
                 daemon.mark_activity();
                 match daemon.ensure_agent_writer() {
                     Ok(aw) => {
@@ -821,12 +846,19 @@ fn handle_client(mut reader: UnixStream, daemon: Arc<DaemonInner>) {
     }
 }
 
-fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+fn set_nonblocking_cloexec(fd: RawFd) -> io::Result<()> {
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 {
         return Err(io::Error::last_os_error());
     }
     if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if fd_flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) } < 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
@@ -841,25 +873,16 @@ pub struct RslDaemon {
 
 impl RslDaemon {
     pub fn start(cfg: DaemonConfig, launcher: Arc<dyn VmLauncher>) -> anyhow::Result<Self> {
-        if let Some(parent) = cfg.socket_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        if cfg.socket_path.exists() {
-            // Never unlink a socket owned by a live `rsld` instance.
-            if UnixStream::connect(&cfg.socket_path).is_ok() {
-                anyhow::bail!(
+        let listener = rsl_proto::bind_private_unix_listener(&cfg.socket_path).map_err(|e| {
+            if e.kind() == io::ErrorKind::AddrInUse {
+                anyhow::anyhow!(
                     "Another rsld daemon is already listening on '{}'",
                     cfg.socket_path.display()
-                );
+                )
+            } else {
+                e.into()
             }
-            let _ = std::fs::remove_file(&cfg.socket_path);
-        }
-
-        let listener = UnixListener::bind(&cfg.socket_path)?;
-        // Restrict daemon socket to current user only (0600).
-        let _ = std::fs::set_permissions(&cfg.socket_path, std::fs::Permissions::from_mode(0o600));
+        })?;
         listener.set_nonblocking(true)?;
 
         let mut fds = [-1i32; 2];
@@ -868,8 +891,8 @@ impl RslDaemon {
         }
         let wake_rx = unsafe { OwnedFd::from_raw_fd(fds[0]) };
         let wake_tx = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-        set_nonblocking(wake_rx.as_raw_fd())?;
-        set_nonblocking(wake_tx.as_raw_fd())?;
+        set_nonblocking_cloexec(wake_rx.as_raw_fd())?;
+        set_nonblocking_cloexec(wake_tx.as_raw_fd())?;
 
         let socket_path = cfg.socket_path.clone();
         let initial_idle = cfg.idle_timeout;
@@ -936,7 +959,16 @@ fn drain_pipe(fd: RawFd) {
     }
 }
 
+struct ClientSlotGuard(Arc<AtomicUsize>);
+
+impl Drop for ClientSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 fn run_accept_loop(listener: UnixListener, wake_rx: OwnedFd, daemon: Arc<DaemonInner>) {
+    let active_clients = Arc::new(AtomicUsize::new(0));
     let mut pfds = [
         libc::pollfd {
             fd: listener.as_raw_fd(),
@@ -975,11 +1007,28 @@ fn run_accept_loop(listener: UnixListener, wake_rx: OwnedFd, daemon: Arc<DaemonI
             loop {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        if active_clients
+                            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                                (n < MAX_DAEMON_CLIENTS).then_some(n + 1)
+                            })
+                            .is_err()
+                        {
+                            drop(stream);
+                            continue;
+                        }
                         let _ = stream.set_nonblocking(false);
                         let d = Arc::clone(&daemon);
-                        let _ = thread::Builder::new()
+                        let guard = ClientSlotGuard(Arc::clone(&active_clients));
+                        if thread::Builder::new()
                             .name("rsld-client".to_string())
-                            .spawn(move || handle_client(stream, d));
+                            .spawn(move || {
+                                let _guard = guard;
+                                handle_client(stream, d);
+                            })
+                            .is_err()
+                        {
+                            // `guard` drops here and releases the slot.
+                        }
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,

@@ -146,15 +146,44 @@ pub fn client_switch_distro(
     }
 }
 
+const MAX_BUFFERED_STDOUT_BYTES: usize = 8 * 1024 * 1024;
+
+struct BoundedVecWriter {
+    buf: Vec<u8>,
+    limit: usize,
+}
+
+impl Write for BoundedVecWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("buffered guest stdout exceeded {} byte limit", self.limit),
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Run a non-interactive command through `rsld`, returning `(exit_code, stdout, stderr)`.
+/// Stdout is capped at `MAX_BUFFERED_STDOUT_BYTES` (8 MiB); use `client_exec_to_writer`
+/// for unbounded streaming commands such as `rsl --export`.
 pub fn client_exec_buffered(
     socket_path: &Path,
     req: ExecRequest,
     stdin_data: &[u8],
 ) -> anyhow::Result<(i32, Vec<u8>, Vec<u8>)> {
-    let mut stdout = Vec::new();
-    let (code, _, stderr) = client_exec_to_writer(socket_path, req, stdin_data, &mut stdout)?;
-    Ok((code, stdout, stderr))
+    let mut writer = BoundedVecWriter {
+        buf: Vec::new(),
+        limit: MAX_BUFFERED_STDOUT_BYTES,
+    };
+    let (code, _, stderr) = client_exec_to_writer(socket_path, req, stdin_data, &mut writer)?;
+    Ok((code, writer.buf, stderr))
 }
 
 /// Run a non-interactive command through `rsld`, streaming guest stdout directly to `stdout_writer`

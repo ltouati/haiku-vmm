@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Haiku & Linux terminal helpers (`isatty`, `TIOCGWINSZ`, RAII raw mode with `VMIN=1, VTIME=0`).
+//! RenkuOS & Linux terminal helpers (`isatty`, `TIOCGWINSZ`, RAII raw mode with `VMIN=1, VTIME=0`).
 
 use std::io;
 use std::os::fd::RawFd;
@@ -53,7 +53,7 @@ impl RawModeGuard {
         raw.c_lflag &= !(libc::ECHO | libc::ECHONL | libc::ICANON | libc::ISIG | libc::IEXTEN);
         raw.c_cflag &= !(libc::CSIZE | libc::PARENB);
         raw.c_cflag |= libc::CS8;
-        // Haiku-safe VMIN=1, VTIME=0 (VMIN aliases VEOF on Haiku when ICANON is cleared).
+        // RenkuOS-safe VMIN=1, VTIME=0 (VMIN aliases VEOF on RenkuOS when ICANON is cleared).
         raw.c_cc[libc::VMIN] = 1;
         raw.c_cc[libc::VTIME] = 0;
 

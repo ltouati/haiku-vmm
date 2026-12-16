@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 //! `rsl` — WSL-style CLI client for running Linux shells, commands, and multi-distro
-//! management seamlessly on RenkuOS / Haiku (via `rsld`).
+//! management seamlessly on RenkuOS (via `rsld`).
 
 use std::fs;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
@@ -23,12 +24,12 @@ use rsl::{
     DEFAULT_SOCKET_PATH, ExecRequest, client_exec_buffered, client_exec_stdio,
     client_exec_to_writer, client_ping, client_shutdown, client_switch_distro, client_vm_control,
 };
-use rsl_proto::{DEFAULT_HOST_MOUNT, VmControlAction, VmRunState, haiku_to_linux_path};
+use rsl_proto::{DEFAULT_HOST_MOUNT, VmControlAction, VmRunState, renku_to_linux_path};
 
 #[derive(Parser, Debug)]
 #[command(
     name = "rsl",
-    about = "Run Linux shells, GUI apps, and manage distros seamlessly on RenkuOS/Haiku (via rsld)"
+    about = "Run Linux shells, GUI apps, and manage distros seamlessly on RenkuOS (via rsld)"
 )]
 struct Args {
     /// Path to `rsld` Unix socket (overrides `RSL_SOCKET`)
@@ -79,7 +80,7 @@ struct Args {
     #[arg(long)]
     rootfs_tar: Option<PathBuf>,
 
-    /// Working directory inside Linux (defaults to mapped current Haiku `/boot/...` directory)
+    /// Working directory inside Linux (defaults to mapped current RenkuOS `/boot/...` directory)
     #[arg(long)]
     cd: Option<String>,
 
@@ -115,7 +116,7 @@ struct Args {
     #[arg(long)]
     status: bool,
 
-    /// Create a Renku/Haiku Deskbar shortcut named `<NAME>` for the trailing Linux command
+    /// Create a RenkuOS Deskbar shortcut named `<NAME>` for the trailing Linux command
     #[arg(long, value_name = "NAME")]
     shortcut: Option<String>,
 
@@ -127,15 +128,15 @@ struct Args {
     #[arg(long, default_value = DEFAULT_DESKBAR_APPS_DIR)]
     deskbar_dir: PathBuf,
 
-    /// Launch the Deskbar shortcut inside Haiku Terminal (for CLI/TUI Linux apps)
+    /// Launch the Deskbar shortcut inside RenkuOS Terminal (for CLI/TUI Linux apps)
     #[arg(long)]
     terminal: bool,
 
-    /// List all RSL-managed Renku/Haiku Deskbar shortcuts
+    /// List all RSL-managed RenkuOS Deskbar shortcuts
     #[arg(long)]
     list_shortcuts: bool,
 
-    /// Remove an RSL-managed Renku/Haiku Deskbar shortcut by name
+    /// Remove an RSL-managed RenkuOS Deskbar shortcut by name
     #[arg(long, value_name = "NAME")]
     remove_shortcut: Option<String>,
 
@@ -226,6 +227,8 @@ fn ensure_rsld_running(sock: &Path) {
     let log_file = fs::OpenOptions::new()
         .create(true)
         .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open("/tmp/rsld.log")
         .ok();
     let stdout = log_file
@@ -264,11 +267,11 @@ fn ensure_rsld_running(sock: &Path) {
 
 fn resolve_guest_cwd(explicit: Option<String>) -> String {
     if let Some(dir) = explicit {
-        return haiku_to_linux_path(&dir, DEFAULT_HOST_MOUNT).unwrap_or(dir);
+        return renku_to_linux_path(&dir, DEFAULT_HOST_MOUNT).unwrap_or(dir);
     }
     if let Ok(host_cwd) = std::env::current_dir()
         && let Some(s) = host_cwd.to_str()
-        && let Some(mapped) = haiku_to_linux_path(s, DEFAULT_HOST_MOUNT)
+        && let Some(mapped) = renku_to_linux_path(s, DEFAULT_HOST_MOUNT)
     {
         return mapped;
     }
@@ -276,14 +279,24 @@ fn resolve_guest_cwd(explicit: Option<String>) -> String {
 }
 
 fn fetch_guest_desktop_files(sock: &Path) -> anyhow::Result<Vec<(String, String)>> {
+    const MAX_DESKTOP_FILES: usize = 256;
+    const MAX_DESKTOP_FILE_BYTES: usize = 64 * 1024;
+    // Length-prefixed framing (`<path_len> <body_len>\n<path><body_bytes>`) so embedded NULs
+    // or newlines in guest `.desktop` files cannot spoof entry boundaries.
     let script = r#"
+count=0
 for d in /usr/share/applications /usr/local/share/applications; do
     [ -d "$d" ] || continue
     for f in "$d"/*.desktop; do
         [ -f "$f" ] || continue
-        printf '%s\0' "$f"
+        count=$((count + 1))
+        [ "$count" -le 256 ] || break 2
+        plen=$(printf '%s' "$f" | wc -c)
+        blen=$(wc -c < "$f" 2>/dev/null) || continue
+        [ "$blen" -le 65536 ] || continue
+        printf '%s %s\n' "$plen" "$blen"
+        printf '%s' "$f"
         cat "$f"
-        printf '\0'
     done
 done
 "#;
@@ -300,15 +313,46 @@ done
             String::from_utf8_lossy(&stderr)
         );
     }
-    let mut parts = stdout.split(|&b| b == 0);
+    let mut pos = 0usize;
     let mut out = Vec::new();
-    while let Some(path_bytes) = parts.next() {
-        if path_bytes.is_empty() {
-            break;
-        }
-        let Some(body_bytes) = parts.next() else {
+    while pos < stdout.len() && out.len() < MAX_DESKTOP_FILES {
+        let Some(nl_rel) = stdout[pos..].iter().position(|&b| b == b'\n') else {
             break;
         };
+        let hdr = std::str::from_utf8(&stdout[pos..pos + nl_rel])
+            .map_err(|_| anyhow::anyhow!("invalid UTF-8 in desktop file framing header"))?;
+        pos += nl_rel + 1;
+        let mut parts = hdr.split_whitespace();
+        let Some(plen_s) = parts.next() else {
+            break;
+        };
+        let Some(blen_s) = parts.next() else {
+            break;
+        };
+        let plen: usize = plen_s
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid desktop path length"))?;
+        let blen: usize = blen_s
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid desktop body length"))?;
+        if plen == 0 || plen > 4096 || blen > MAX_DESKTOP_FILE_BYTES {
+            anyhow::bail!("guest desktop file header lengths out of bounds");
+        }
+        let Some(body_start) = pos.checked_add(plen) else {
+            break;
+        };
+        let Some(body_end) = body_start.checked_add(blen) else {
+            break;
+        };
+        if body_end > stdout.len() {
+            anyhow::bail!("truncated guest desktop file stream");
+        }
+        let path_bytes = &stdout[pos..body_start];
+        let body_bytes = &stdout[body_start..body_end];
+        pos = body_end;
+        if path_bytes.contains(&0) {
+            continue;
+        }
         out.push((
             String::from_utf8_lossy(path_bytes).into_owned(),
             String::from_utf8_lossy(body_bytes).into_owned(),
@@ -539,7 +583,13 @@ fn cmd_export_distro(sock: &Path, name: &str, out_path: &Path) -> ExitCode {
     let mut tmp_os = out_path.as_os_str().to_os_string();
     tmp_os.push(format!(".export.tmp.{}", std::process::id()));
     let tmp_path = PathBuf::from(tmp_os);
-    let file = match fs::File::create(&tmp_path) {
+    let file = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp_path)
+    {
         Ok(f) => f,
         Err(e) => {
             eprintln!(

@@ -3,6 +3,6 @@ name = "rsl-proto"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Wire protocol, binary framing, and Haiku<->Linux path mapping for RSL (Renku Subsystem for Linux)"
+description = "Wire protocol, binary framing, and RenkuOS<->Linux path mapping for RSL (Renku Subsystem for Linux)"
 
 [dependencies]

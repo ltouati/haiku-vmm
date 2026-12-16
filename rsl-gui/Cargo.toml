@@ -3,7 +3,7 @@ name = "rsl-gui"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Native Haiku/RenkuOS GUI renderer for RSL Linux Wayland apps (Rust core + thin libbe shim)"
+description = "Native RenkuOS GUI renderer for RSL Linux Wayland apps (Rust core + thin libbe shim)"
 
 [dependencies]
 rsl-proto = { path = "../rsl-proto" }

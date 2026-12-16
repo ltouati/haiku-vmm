@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
-//! Wire protocol for guest -> host Haiku/RenkuOS interoperability over VirtIO-Vsock:
-//! - Port `20001`: `haiku-open` / `xdg-open`, `haiku-run`, and `rsl-clip` (`wl-copy`/`wl-paste`)
-//! - Port `20002`: stereo 48 kHz S16LE PCM audio streaming to Haiku Media Kit (`BSoundPlayer`)
+//! Wire protocol for guest -> host RenkuOS interoperability over VirtIO-Vsock:
+//! - Port `20001`: `renku-open` / `xdg-open`, `renku-run`, and `rsl-clip` (`wl-copy`/`wl-paste`)
+//! - Port `20002`: stereo 48 kHz S16LE PCM audio streaming to RenkuOS Media Kit (`BSoundPlayer`)
 
 use std::io::{self, Read, Write};
 
-use crate::{DEFAULT_HOST_MOUNT, linux_to_haiku_path};
+use crate::{DEFAULT_HOST_MOUNT, linux_to_renku_path};
 
 pub const DEFAULT_INTEROP_PORT: u32 = 20_001;
 pub const DEFAULT_AUDIO_PORT: u32 = 20_002;
@@ -67,11 +67,11 @@ pub enum InteropResponse {
     },
 }
 
-/// Validated target for `haiku-open` / `xdg-open`.
+/// Validated target for `renku-open` / `xdg-open`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ValidatedOpenTarget {
     Url(String),
-    HaikuPath(String),
+    RenkuPath(String),
 }
 
 /// Audio stream header sent once at the start of a `VirtIO-Vsock` port `20002` connection.
@@ -174,8 +174,14 @@ fn read_framed<R: Read>(r: &mut R) -> io::Result<Option<Vec<u8>>> {
     if len == 0 || len > MAX_INTEROP_FRAME_LEN {
         return Err(invalid_data(format!("invalid interop frame length {len}")));
     }
-    let mut payload = vec![0u8; len];
-    r.read_exact(&mut payload)?;
+    let mut payload = Vec::with_capacity(len.min(64 * 1024));
+    r.take(len as u64).read_to_end(&mut payload)?;
+    if payload.len() != len {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated interop frame payload",
+        ));
+    }
     Ok(Some(payload))
 }
 
@@ -219,20 +225,34 @@ pub fn read_interop_request<R: Read>(r: &mut R) -> io::Result<Option<InteropRequ
     let mut rd = Reader::new(&payload);
     let tag = rd.read_u8()?;
     let req = match tag {
-        REQ_OPEN => InteropRequest::Open {
-            target: rd.read_str()?,
-        },
+        REQ_OPEN => {
+            let target = rd.read_str()?;
+            if target.contains('\0') {
+                return Err(invalid_data("NUL byte in open target"));
+            }
+            InteropRequest::Open { target }
+        }
         REQ_RUN => {
             let program = rd.read_str()?;
+            if program.contains('\0') {
+                return Err(invalid_data("NUL byte in program name"));
+            }
             let argc = rd.read_u32()? as usize;
             if argc > MAX_INTEROP_ARGS {
                 return Err(invalid_data("interop Run argc exceeds MAX_INTEROP_ARGS"));
             }
-            let mut args = Vec::with_capacity(argc);
+            let mut args = Vec::with_capacity(argc.min(64));
             for _ in 0..argc {
-                args.push(rd.read_str()?);
+                let a = rd.read_str()?;
+                if a.contains('\0') {
+                    return Err(invalid_data("NUL byte in interop arg"));
+                }
+                args.push(a);
             }
             let cwd = rd.read_str()?;
+            if cwd.contains('\0') {
+                return Err(invalid_data("NUL byte in interop cwd"));
+            }
             InteropRequest::Run { program, args, cwd }
         }
         REQ_CLIP_GET => InteropRequest::ClipGet,
@@ -318,7 +338,7 @@ pub fn read_interop_response<R: Read>(r: &mut R) -> io::Result<Option<InteropRes
     Ok(Some(resp))
 }
 
-/// Validate and translate a guest target passed to `haiku-open` / `xdg-open`.
+/// Validate and translate a guest target passed to `renku-open` / `xdg-open`.
 ///
 /// Only allows safe web/mail URLs (`http://`, `https://`, `mailto:`) or traversal-free
 /// paths under `/mnt/boot` (translated to `/boot/...`) or `/boot/...`.
@@ -333,7 +353,7 @@ pub fn validate_open_target(raw: &str) -> Result<ValidatedOpenTarget, String> {
     if target.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err("open target contains control characters".into());
     }
-    // Never allow option injection into Haiku `/bin/open`.
+    // Never allow option injection into RenkuOS `/bin/open`.
     if target.starts_with('-') {
         return Err("open target cannot start with '-'".into());
     }
@@ -346,14 +366,14 @@ pub fn validate_open_target(raw: &str) -> Result<ValidatedOpenTarget, String> {
         return Ok(ValidatedOpenTarget::Url(target.to_owned()));
     }
 
-    if let Some(haiku_path) = linux_to_haiku_path(target, DEFAULT_HOST_MOUNT) {
-        return Ok(ValidatedOpenTarget::HaikuPath(haiku_path));
+    if let Some(renku_path) = linux_to_renku_path(target, DEFAULT_HOST_MOUNT) {
+        return Ok(ValidatedOpenTarget::RenkuPath(renku_path));
     }
 
     if (target == "/boot" || target.starts_with("/boot/"))
         && !target.split('/').any(|seg| seg == "..")
     {
-        return Ok(ValidatedOpenTarget::HaikuPath(target.to_owned()));
+        return Ok(ValidatedOpenTarget::RenkuPath(target.to_owned()));
     }
 
     Err(format!(
@@ -361,12 +381,12 @@ pub fn validate_open_target(raw: &str) -> Result<ValidatedOpenTarget, String> {
     ))
 }
 
-/// Translate `/mnt/boot/...` path arguments to Haiku `/boot/...` paths when invoking
-/// host commands via `haiku-run` / `renku-run`. Non-`/mnt/boot` arguments pass through unchanged.
+/// Translate `/mnt/boot/...` path arguments to RenkuOS `/boot/...` paths when invoking
+/// host commands via `renku-run`. Non-`/mnt/boot` arguments pass through unchanged.
 #[must_use]
 pub fn translate_host_arg(arg: &str) -> String {
-    if let Some(haiku_path) = linux_to_haiku_path(arg, DEFAULT_HOST_MOUNT) {
-        haiku_path
+    if let Some(renku_path) = linux_to_renku_path(arg, DEFAULT_HOST_MOUNT) {
+        renku_path
     } else {
         arg.to_owned()
     }
@@ -511,11 +531,11 @@ mod tests {
         );
         assert_eq!(
             validate_open_target("/mnt/boot/home/notes.txt").unwrap(),
-            ValidatedOpenTarget::HaikuPath("/boot/home/notes.txt".into())
+            ValidatedOpenTarget::RenkuPath("/boot/home/notes.txt".into())
         );
         assert_eq!(
             validate_open_target("/boot/home/Desktop").unwrap(),
-            ValidatedOpenTarget::HaikuPath("/boot/home/Desktop".into())
+            ValidatedOpenTarget::RenkuPath("/boot/home/Desktop".into())
         );
 
         // Security rejections: path traversal, option injection, control chars, non-shared paths, javascript:

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Headless E2E GUI protocol verifier binary used by `scripts/test_gui_qemu.py` on Haiku.
+//! Headless E2E GUI protocol verifier binary used by `scripts/test_gui_qemu.py` on RenkuOS.
 
 use std::env;
 use std::fs::{self, File};
