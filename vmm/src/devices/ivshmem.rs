@@ -184,29 +184,39 @@ impl IvshmemPciDevice {
 impl PciDevice for IvshmemPciDevice {
     fn read_config(&mut self, offset: u32, len: usize) -> u32 {
         let off = offset as usize;
-        if off + len > self.config.len() {
+        if len == 0 || len > 4 || off + len > self.config.len() {
             return 0xFFFF_FFFF;
         }
-        if offset == PCI_BAR2_OFFSET && len == 4 && self.bar2_sizing {
-            return self.bar2_mask();
-        }
+        let bar2_mask_bytes = self.bar2_mask().to_le_bytes();
         let mut val = 0u32;
-        for i in 0..len.min(4) {
-            val |= u32::from(self.config[off + i]) << (i * 8);
+        for i in 0..len {
+            let pos = off + i;
+            let byte = if self.bar2_sizing && (0x18..0x1C).contains(&pos) {
+                bar2_mask_bytes[pos - 0x18]
+            } else {
+                self.config[pos]
+            };
+            val |= u32::from(byte) << (i * 8);
         }
         val
     }
 
     fn write_config(&mut self, offset: u32, val: u32, len: usize, _io_mgr: &Mutex<IoManager>) {
         if offset == PCI_BAR2_OFFSET && len == 4 {
-            if val == 0xFFFF_FFFF {
+            let addr_mask = !(self.bar2_size - 1);
+            if (val & addr_mask) == addr_mask {
                 self.bar2_sizing = true;
             } else {
                 self.bar2_sizing = false;
-                let aligned = val & !(self.bar2_size - 1);
-                if aligned != 0 {
-                    self.bar2_base = aligned;
+                let aligned = val & addr_mask;
+                if aligned != 0 && aligned != self.bar2_base {
+                    log::warn!(
+                        "Ignoring guest attempt to relocate fixed IVSHMEM BAR2 from {:#x} to {:#x}",
+                        self.bar2_base,
+                        aligned
+                    );
                 }
+                // BAR2 GPA is permanently backed in NVMM EPT/NPT at `self.bar2_base`; keep pinned.
                 let encoded = self.bar2_base | PCI_BAR_PREFETCHABLE_32;
                 self.config[0x18..0x1C].copy_from_slice(&encoded.to_le_bytes());
             }
@@ -241,13 +251,16 @@ mod tests {
         // Initial BAR2 value (prefetchable 32-bit)
         assert_eq!(dev.read_config(0x18, 4), 0xE400_0008);
 
-        // PCI BAR2 size probe
-        dev.write_config(0x18, 0xFFFF_FFFF, 4, &io_mgr);
+        // PCI BAR2 size probe (both 0xFFFF_FFFF and flag-preserving 0xFFFF_FFF8, plus sub-dword read)
+        dev.write_config(0x18, 0xFFFF_FFF8, 4, &io_mgr);
         assert_eq!(dev.read_config(0x18, 4), 0xFE00_0008);
+        assert_eq!(dev.read_config(0x1A, 2), 0xFE00);
 
-        // Restore BAR2 address
-        dev.write_config(0x18, 0xE400_0000, 4, &io_mgr);
+        // Restore BAR2 address and verify guest relocation attempt stays pinned at EPT GPA
+        dev.write_config(0x18, 0xF000_0000, 4, &io_mgr);
         assert_eq!(dev.read_config(0x18, 4), 0xE400_0008);
+        assert_eq!(dev.read_config(0x00, 0), 0xFFFF_FFFF);
+        assert_eq!(dev.read_config(0x00, 8), 0xFFFF_FFFF);
     }
 
     #[test]

@@ -278,13 +278,18 @@ impl Linux64Guest {
             let area_id = machine.map_ivshmem(IVSHMEM_BAR2_GPA, IVSHMEM_SIZE_BYTES)?;
             if let Some(aid) = area_id {
                 let tmp_path = PathBuf::from(format!("{}.tmp", info_path.display()));
-                std::fs::write(&tmp_path, format!("{aid} {IVSHMEM_SIZE_BYTES}\n"))?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ =
-                        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
-                }
+                let mut f = {
+                    let mut opts = std::fs::OpenOptions::new();
+                    opts.write(true).create(true).truncate(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        opts.mode(0o600);
+                    }
+                    opts.open(&tmp_path)?
+                };
+                io::Write::write_all(&mut f, format!("{aid} {IVSHMEM_SIZE_BYTES}\n").as_bytes())?;
+                drop(f);
                 std::fs::rename(&tmp_path, info_path)?;
                 info!(
                     "IVSHMEM GUI framebuffer mapped at GPA {IVSHMEM_BAR2_GPA:#x} ({IVSHMEM_SIZE_BYTES} B, area_id={aid}) -> '{}'",

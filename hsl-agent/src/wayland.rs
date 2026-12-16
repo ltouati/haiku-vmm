@@ -459,6 +459,7 @@ struct SharedHostBridge {
     ivshmem: Mutex<Option<IvshmemRing>>,
     host_shm_size: AtomicU32,
     host_supports_ack: AtomicBool,
+    in_flight_shm: AtomicU32,
     next_window_id: AtomicU32,
     window_routes: Mutex<HashMap<u32, Arc<ClientEventQueue>>>,
     client_queues: Mutex<Vec<Weak<ClientEventQueue>>>,
@@ -491,6 +492,7 @@ impl SharedHostBridge {
             ivshmem: Mutex::new(ivshmem),
             host_shm_size: AtomicU32::new(0),
             host_supports_ack: AtomicBool::new(false),
+            in_flight_shm: AtomicU32::new(0),
             next_window_id: AtomicU32::new(1),
             window_routes: Mutex::new(HashMap::new()),
             client_queues: Mutex::new(Vec::new()),
@@ -503,8 +505,8 @@ impl SharedHostBridge {
     }
 
     /// Attempt zero-copy frame transmission through the IVSHMEM PCI BAR ring.
-    /// Returns `true` if all strips were written to IVSHMEM and queued as 45-byte
-    /// `WindowFrameShm` descriptors; returns `false` if SHM is unavailable.
+    /// Returns `Some(strips_sent)` if all strips were written to IVSHMEM and queued as 45-byte
+    /// `WindowFrameShm` descriptors; returns `None` if SHM is unavailable or saturated.
     fn try_send_frame_shm(
         self: &Arc<Self>,
         wid: u32,
@@ -513,44 +515,41 @@ impl SharedHostBridge {
         src_origin: (u32, u32),
         src_pixels: &[u8],
         src_stride: usize,
-    ) -> bool {
+    ) -> Option<u32> {
         let host_sz = self.host_shm_size.load(Ordering::Acquire) as usize;
         if host_sz == 0 {
-            return false;
+            return None;
         }
         let (buf_w, buf_h) = buf_size;
         let (dx, dy, dw, dh) = damage;
         let (src_x, src_y) = src_origin;
         if dw == 0 || dh == 0 {
-            return true;
+            return Some(0);
         }
         let row_bytes = (dw as usize) * 4;
-        let mut guard = match self.ivshmem.lock() {
-            Ok(g) => g,
-            Err(_) => return false,
-        };
-        let Some(ring) = guard.as_mut() else {
-            return false;
-        };
+        let mut guard = self.ivshmem.lock().ok()?;
+        let ring = guard.as_mut()?;
         let effective_len = ring.len.min(host_sz);
         if effective_len < ring.slot_bytes || row_bytes > ring.slot_bytes {
-            return false;
+            return None;
         }
         let max_rows = (ring.slot_bytes / row_bytes).max(1) as u32;
-        // Refuse to wrap around the ring within a single multi-strip frame; fall back to vsock.
-        if (dh.div_ceil(max_rows) as usize) > ring.num_slots {
-            return false;
+        let num_strips = dh.div_ceil(max_rows);
+        // Never overwrite an un-acked IVSHMEM slot or wrap within a single multi-strip frame.
+        let in_flight = self.in_flight_shm.load(Ordering::Acquire) as usize;
+        if (num_strips as usize) > ring.num_slots
+            || in_flight.saturating_add(num_strips as usize) > ring.num_slots
+        {
+            return None;
         }
-        let mut msgs = Vec::new();
+        let mut msgs = Vec::with_capacity(num_strips as usize);
         let mut y_off = 0u32;
         while y_off < dh {
             let strip_h = (dh - y_off).min(max_rows);
             let needed = row_bytes * (strip_h as usize);
-            let Some((shm_off, seq, dst)) = ring.alloc_slot(needed) else {
-                return false;
-            };
+            let (shm_off, seq, dst) = ring.alloc_slot(needed)?;
             if (shm_off as usize) + needed > effective_len {
-                return false;
+                return None;
             }
             if src_x == 0 && src_stride == row_bytes {
                 let src_off = ((src_y + y_off) as usize) * src_stride;
@@ -583,11 +582,23 @@ impl SharedHostBridge {
             y_off += strip_h;
         }
         std::sync::atomic::fence(Ordering::Release);
+        self.in_flight_shm.fetch_add(num_strips, Ordering::AcqRel);
         drop(guard);
+        let mut sent = 0u32;
         for m in msgs {
-            let _ = self.send(m);
+            if self.send(m).is_ok() {
+                sent += 1;
+            }
         }
-        true
+        if sent < num_strips {
+            let unsent = num_strips - sent;
+            let _ = self
+                .in_flight_shm
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                    Some(v.saturating_sub(unsent))
+                });
+        }
+        Some(sent)
     }
 
     fn register_client(&self, queue: &Arc<ClientEventQueue>) {
@@ -763,6 +774,16 @@ impl SharedHostBridge {
                     self.host_shm_size.store(seq, Ordering::Release);
                 }
                 Ok(msg) => {
+                    if let GuiHostMsg::FrameAck { window_id, seq } = msg
+                        && window_id != 0
+                        && seq != 0
+                    {
+                        let _ = self.in_flight_shm.try_update(
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                            |v| Some(v.saturating_sub(1)),
+                        );
+                    }
                     let target_id = match &msg {
                         GuiHostMsg::WindowConfigure { window_id, .. }
                         | GuiHostMsg::WindowClose { window_id }
@@ -791,7 +812,10 @@ impl SharedHostBridge {
                 Err(_) => break,
             }
         }
-        // Mark writer inactive so subsequent windows can reconnect cleanly if host restarts.
+        // Mark writer inactive and reset negotiated capabilities so reconnect starts clean.
+        self.host_supports_ack.store(false, Ordering::Release);
+        self.host_shm_size.store(0, Ordering::Release);
+        self.in_flight_shm.store(0, Ordering::Release);
         if let Ok(mut q) = self.tx.lock() {
             q.writer_active = false;
             self.tx_data_cv.notify_all();
@@ -800,6 +824,12 @@ impl SharedHostBridge {
     }
 
     fn send(self: &Arc<Self>, msg: GuiGuestMsg) -> io::Result<()> {
+        self.send_tracked(msg).map(|_| ())
+    }
+
+    /// Enqueue `msg` for the host writer thread. Returns `Ok(true)` if a new wire message
+    /// was queued, or `Ok(false)` if an identical-rect `WindowFrame` was coalesced in-place.
+    fn send_tracked(self: &Arc<Self>, msg: GuiGuestMsg) -> io::Result<bool> {
         self.ensure_connected()?;
         let msg_bytes = msg_frame_bytes(&msg);
         let mut q = self
@@ -845,7 +875,7 @@ impl SharedHostBridge {
             && prev_pixels.len() == pixels.len()
         {
             prev_pixels.copy_from_slice(pixels);
-            return Ok(());
+            return Ok(false);
         }
 
         if msg_bytes > 0 {
@@ -869,7 +899,7 @@ impl SharedHostBridge {
         q.queued_frame_bytes = q.queued_frame_bytes.saturating_add(msg_bytes);
         q.msgs.push_back(msg);
         self.tx_data_cv.notify_one();
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -1025,6 +1055,7 @@ struct XdgToplevelState {
     last_sent_size: (u32, u32),
     last_crop: (i32, i32),
     pending_frame_cbs: Vec<u32>,
+    pending_acks: u32,
     awaiting_ack: Option<Instant>,
     title: String,
     app_id: String,
@@ -1517,6 +1548,7 @@ impl WaylandClient {
                 && now.duration_since(sent_at) >= FRAME_ACK_TIMEOUT
             {
                 tl.awaiting_ack = None;
+                tl.pending_acks = 0;
                 to_fire.append(&mut tl.pending_frame_cbs);
             }
         }
@@ -1954,6 +1986,7 @@ impl WaylandClient {
                         last_sent_size: (0, 0),
                         last_crop: (0, 0),
                         pending_frame_cbs: Vec::new(),
+                        pending_acks: 0,
                         awaiting_ack: None,
                         title: String::from("Linux App"),
                         app_id: String::new(),
@@ -2485,22 +2518,23 @@ impl WaylandClient {
         src_origin: (u32, u32),
         src_pixels: &[u8],
         src_stride: usize,
-    ) {
+    ) -> u32 {
         let (buf_w, buf_h) = buf_size;
         let (dx, dy, dw, dh) = damage;
         let (src_x, src_y) = src_origin;
         if dw == 0 || dh == 0 {
-            return;
+            return 0;
         }
-        if self
+        if let Some(strips) = self
             .bridge
             .try_send_frame_shm(wid, buf_size, damage, src_origin, src_pixels, src_stride)
         {
-            return;
+            return strips;
         }
         let row_bytes = (dw as usize) * 4;
         let max_rows_per_strip = (MAX_FRAME_STRIP_BYTES / row_bytes).max(1) as u32;
         let mut y_off = 0u32;
+        let mut sent_strips = 0u32;
         while y_off < dh {
             let strip_h = (dh - y_off).min(max_rows_per_strip);
             let mut pixels = vec![0u8; row_bytes * (strip_h as usize)];
@@ -2512,7 +2546,7 @@ impl WaylandClient {
                         .copy_from_slice(&src_pixels[src_off..src_off + row_bytes]);
                 }
             }
-            let _ = self.bridge.send(GuiGuestMsg::WindowFrame {
+            if let Ok(true) = self.bridge.send_tracked(GuiGuestMsg::WindowFrame {
                 window_id: wid,
                 buf_width: buf_w,
                 buf_height: buf_h,
@@ -2522,16 +2556,19 @@ impl WaylandClient {
                 damage_h: strip_h,
                 stride: row_bytes as u32,
                 pixels,
-            });
+            }) {
+                sent_strips += 1;
+            }
             y_off += strip_h;
         }
+        sent_strips
     }
 
     fn present_toplevel(
         &mut self,
         tl_id: u32,
         window_damage: Option<&[(i32, i32, i32, i32)]>,
-    ) -> io::Result<bool> {
+    ) -> io::Result<u32> {
         let Some((root_surf_id, root_xs_id, wid, created, last_size, last_crop)) =
             self.toplevels.get(&tl_id).map(|t| {
                 (
@@ -2544,7 +2581,7 @@ impl WaylandClient {
                 )
             })
         else {
-            return Ok(false);
+            return Ok(0);
         };
 
         let mut sub_layers: Vec<(u32, i32, i32)> = Vec::new();
@@ -2575,7 +2612,7 @@ impl WaylandClient {
         base_w = base_w.min(MAX_GUI_DIM);
         base_h = base_h.min(MAX_GUI_DIM);
         if base_w <= 1 || base_h <= 1 {
-            return Ok(false);
+            return Ok(0);
         }
 
         let has_popup_frames = popup_layers.iter().any(|(sid, _, _)| {
@@ -2612,7 +2649,7 @@ impl WaylandClient {
             (0, 0, out_w, out_h)
         };
         if dw == 0 || dh == 0 {
-            return Ok(false);
+            return Ok(0);
         }
 
         self.ensure_host_window_created(tl_id, out_w, out_h);
@@ -2630,7 +2667,7 @@ impl WaylandClient {
             {
                 let src_x = (crop_x as u32).saturating_add(dx);
                 let src_y = (crop_y as u32).saturating_add(dy);
-                self.send_frame_strips(
+                let strips = self.send_frame_strips(
                     wid,
                     (out_w, out_h),
                     (dx, dy, dw, dh),
@@ -2638,9 +2675,9 @@ impl WaylandClient {
                     &frame.pixels,
                     (frame.width as usize) * 4,
                 );
-                return Ok(true);
+                return Ok(strips);
             }
-            return Ok(false);
+            return Ok(0);
         }
 
         // Composite ONLY the dirty rectangle `(dx, dy, dw, dh)` into a minimal region buffer.
@@ -2698,7 +2735,7 @@ impl WaylandClient {
             }
         }
 
-        self.send_frame_strips(
+        let strips = self.send_frame_strips(
             wid,
             (out_w, out_h),
             (dx, dy, dw, dh),
@@ -2706,7 +2743,7 @@ impl WaylandClient {
             &region,
             region_stride,
         );
-        Ok(true)
+        Ok(strips)
     }
 
     fn window_geometry_offset(&self, window_id: u32) -> (f32, f32) {
@@ -2906,7 +2943,7 @@ impl WaylandClient {
         }
 
         // Present owning toplevel using ONLY the translated dirty rectangle for sub-ms updates!
-        let mut presented_tl: Option<u32> = None;
+        let mut presented_tl: Option<(u32, u32)> = None;
         if (committed_new_frame || !damage_rects.is_empty() || subsurface_moved)
             && let Some(tl_id) = self.find_owning_toplevel(surf_id)
         {
@@ -2924,8 +2961,9 @@ impl WaylandClient {
             } else {
                 self.translate_surface_damage(tl_id, surf_id, &damage_rects)
             };
-            if self.present_toplevel(tl_id, translated_damage.as_deref())? {
-                presented_tl = Some(tl_id);
+            let strips = self.present_toplevel(tl_id, translated_damage.as_deref())?;
+            if strips > 0 {
+                presented_tl = Some((tl_id, strips));
             }
         }
 
@@ -2933,10 +2971,11 @@ impl WaylandClient {
         // (e.g. YouTube) render at display cadence instead of queueing redundant frames.
         if !frame_cbs.is_empty() {
             if self.bridge.host_supports_ack()
-                && let Some(tl_id) = presented_tl
+                && let Some((tl_id, strips)) = presented_tl
                 && let Some(tl) = self.toplevels.get_mut(&tl_id)
             {
                 tl.pending_frame_cbs.extend(frame_cbs);
+                tl.pending_acks = tl.pending_acks.saturating_add(strips);
                 tl.awaiting_ack = Some(Instant::now());
             } else {
                 self.fire_frame_callbacks(frame_cbs)?;
@@ -3230,9 +3269,12 @@ impl WaylandClient {
                 if let Some(&tl_id) = self.window_to_toplevel.get(&window_id)
                     && let Some(tl) = self.toplevels.get_mut(&tl_id)
                 {
-                    tl.awaiting_ack = None;
-                    let cbs = std::mem::take(&mut tl.pending_frame_cbs);
-                    self.fire_frame_callbacks(cbs)?;
+                    tl.pending_acks = tl.pending_acks.saturating_sub(1);
+                    if tl.pending_acks == 0 {
+                        tl.awaiting_ack = None;
+                        let cbs = std::mem::take(&mut tl.pending_frame_cbs);
+                        self.fire_frame_callbacks(cbs)?;
+                    }
                 }
             }
             GuiHostMsg::HelloAck { .. } | GuiHostMsg::ClipboardUpdate { .. } => {}
@@ -5078,6 +5120,133 @@ mod tests {
         drop(client);
         host_thread.join().unwrap();
         drop(bridge);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_ivshmem_multistrip_ack_and_ring_saturation_fallback() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "hsl-wl-ivshmem-sat-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let host_sock = tmp_dir.join("host-gui.sock");
+        let shm_file_path = tmp_dir.join("ivshmem.bin");
+        // 2 slots x 4096 B = 8192 B
+        fs::write(&shm_file_path, vec![0u8; 8192]).unwrap();
+        let ring = IvshmemRing::from_path(&shm_file_path, 4096).unwrap();
+
+        let host_listener = UnixListener::bind(&host_sock).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let bridge = SharedHostBridge::new_with_ivshmem(
+            GuiHostEndpoint::Unix(host_sock.clone()),
+            Arc::clone(&stop),
+            Some(ring),
+        );
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let host_thread = thread::spawn(move || {
+            let (mut conn, _) = host_listener.accept().unwrap();
+            let _ = read_gui_guest_msg(&mut conn).unwrap();
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::HelloAck {
+                    version: GUI_PROTOCOL_VERSION,
+                    ok: true,
+                    screen_width: 1280,
+                    screen_height: 720,
+                },
+            )
+            .unwrap();
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::FrameAck {
+                    window_id: 0,
+                    seq: 8192,
+                },
+            )
+            .unwrap();
+            ready_tx.send(()).unwrap();
+
+            // Expect 2 WindowFrameShm strips filling both ring slots
+            let m1 = read_gui_guest_msg(&mut conn).unwrap();
+            let m2 = read_gui_guest_msg(&mut conn).unwrap();
+            let seq1 = match m1 {
+                GuiGuestMsg::WindowFrameShm { seq, .. } => seq,
+                other => panic!("expected WindowFrameShm #1, got {other:?}"),
+            };
+            let seq2 = match m2 {
+                GuiGuestMsg::WindowFrameShm { seq, .. } => seq,
+                other => panic!("expected WindowFrameShm #2, got {other:?}"),
+            };
+
+            // Ack both strips to release both IVSHMEM slots
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::FrameAck {
+                    window_id: 1,
+                    seq: seq1,
+                },
+            )
+            .unwrap();
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::FrameAck {
+                    window_id: 1,
+                    seq: seq2,
+                },
+            )
+            .unwrap();
+
+            // Expect 3rd frame to resume using IVSHMEM after slots freed
+            let m3 = read_gui_guest_msg(&mut conn).unwrap();
+            assert!(matches!(m3, GuiGuestMsg::WindowFrameShm { .. }));
+            let _ = done_rx.recv();
+        });
+
+        bridge.ensure_connected().unwrap();
+        ready_rx.recv().unwrap();
+        // Wait briefly for host_reader_loop to apply FrameAck(0, 8192).
+        for _ in 0..50 {
+            if bridge.host_shm_size.load(Ordering::Acquire) == 8192 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        // Frame 1: 64x32 = 8192 B -> splits into 2 x 4096 B strips -> saturates 2-slot ring!
+        let pixels = vec![0xAAu8; 64 * 32 * 4];
+        assert_eq!(
+            bridge.try_send_frame_shm(1, (64, 32), (0, 0, 64, 32), (0, 0), &pixels, 64 * 4),
+            Some(2)
+        );
+        // Ring is now saturated (2/2 in-flight): must refuse overwrite and return None (vsock fallback)!
+        assert_eq!(
+            bridge.try_send_frame_shm(1, (64, 32), (0, 0, 32, 16), (0, 0), &pixels, 64 * 4),
+            None
+        );
+
+        // Wait for host acks to release both in-flight slots
+        for _ in 0..100 {
+            if bridge.in_flight_shm.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(bridge.in_flight_shm.load(Ordering::Acquire), 0);
+
+        // Now IVSHMEM must succeed again!
+        assert_eq!(
+            bridge.try_send_frame_shm(1, (64, 32), (0, 0, 32, 16), (0, 0), &pixels, 64 * 4),
+            Some(1)
+        );
+
+        done_tx.send(()).unwrap();
+        stop.store(true, Ordering::SeqCst);
+        bridge.notify_stop();
+        host_thread.join().unwrap();
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

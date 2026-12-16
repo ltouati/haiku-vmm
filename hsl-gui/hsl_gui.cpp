@@ -575,17 +575,18 @@ public:
                 uint32_t shm_off = static_cast<uint32_t>(msg->GetUInt32("off", 0));
                 uint32_t seq = static_cast<uint32_t>(msg->GetUInt32("seq", 0));
                 std::atomic_thread_fence(std::memory_order_acquire);
-                const uint8_t* base = shm_ptr_.load(std::memory_order_acquire);
-                size_t total_sz = shm_size_.load(std::memory_order_acquire);
-                uint64_t need = static_cast<uint64_t>(shm_off)
-                    + static_cast<uint64_t>(stride) * dh;
-                if (base != nullptr && need <= total_sz) {
-                    auto it = windows_.find(wid);
-                    if (it != windows_.end() && it->second->LockLooper()) {
-                        it->second->SurfaceView()->ApplyFrame(
-                            w, h, dx, dy, dw, dh, stride,
-                            base + shm_off, total_sz - shm_off);
-                        it->second->UnlockLooper();
+                {
+                    std::lock_guard<std::mutex> shm_lock(shm_mu_);
+                    uint64_t need = static_cast<uint64_t>(shm_off)
+                        + static_cast<uint64_t>(stride) * dh;
+                    if (shm_ptr_ != nullptr && need <= shm_size_) {
+                        auto it = windows_.find(wid);
+                        if (it != windows_.end() && it->second->LockLooper()) {
+                            it->second->SurfaceView()->ApplyFrame(
+                                w, h, dx, dy, dw, dh, stride,
+                                shm_ptr_ + shm_off, shm_size_ - shm_off);
+                            it->second->UnlockLooper();
+                        }
                     }
                 }
                 HostMsg ack;
@@ -729,11 +730,11 @@ private:
         }
         sender_->SetFd(fd);
         SyncHostKeymap(true);
-        TryAttachShmArea();
+        size_t attached_shm = TryAttachShmArea();
         HostMsg cap;
         cap.tag = kTagFrameAck;
         cap.window_id = 0;
-        cap.code = static_cast<uint32_t>(shm_size_.load(std::memory_order_acquire));
+        cap.code = static_cast<uint32_t>(attached_shm);
         sender_->Send(cap);
 
         while (!gStopRequested.load()) {
@@ -831,38 +832,58 @@ private:
         }
     }
 
-    void TryAttachShmArea() {
-        if (shm_area_file_.empty() || shm_ptr_.load(std::memory_order_acquire) != nullptr) {
-            return;
+    size_t TryAttachShmArea() {
+        std::lock_guard<std::mutex> lock(shm_mu_);
+        if (shm_area_file_.empty()) {
+            return shm_size_;
         }
         FILE* f = std::fopen(shm_area_file_.c_str(), "r");
-        if (f == nullptr) return;
+        if (f == nullptr) return shm_size_;
         int32 source_id = -1;
         unsigned long long sz = 0;
         int parsed = std::fscanf(f, "%d %llu", &source_id, &sz);
         std::fclose(f);
         if (parsed != 2 || source_id < 0 || sz < 4096 || sz > (256ull * 1024ull * 1024ull)) {
-            return;
+            return shm_size_;
         }
+        if (shm_ptr_ != nullptr && shm_source_id_ == source_id) {
+            return shm_size_;
+        }
+        DetachShmAreaLocked();
         void* cloned_addr = nullptr;
         area_id aid = ::clone_area("hsl_gui_fb", &cloned_addr, B_ANY_ADDRESS,
                                    B_READ_AREA, static_cast<area_id>(source_id));
         if (aid < 0 || cloned_addr == nullptr) {
             std::fprintf(stderr, "hsl-gui: clone_area(%d) failed: %d\n", source_id, aid);
-            return;
+            return 0;
         }
+        area_info info{};
+        if (::get_area_info(aid, &info) != B_OK || info.size < 4096) {
+            std::fprintf(stderr, "hsl-gui: get_area_info(%d) failed\n", aid);
+            ::delete_area(aid);
+            return 0;
+        }
+        size_t safe_size = std::min(static_cast<size_t>(sz), info.size);
         shm_area_ = aid;
-        shm_size_.store(static_cast<size_t>(sz), std::memory_order_release);
-        shm_ptr_.store(static_cast<const uint8_t*>(cloned_addr), std::memory_order_release);
+        shm_source_id_ = source_id;
+        shm_size_ = safe_size;
+        shm_ptr_ = static_cast<const uint8_t*>(cloned_addr);
+        return shm_size_;
     }
 
-    void DetachShmArea() {
-        shm_ptr_.store(nullptr, std::memory_order_release);
-        shm_size_.store(0, std::memory_order_release);
+    void DetachShmAreaLocked() {
+        shm_ptr_ = nullptr;
+        shm_size_ = 0;
+        shm_source_id_ = -1;
         if (shm_area_ >= 0) {
             ::delete_area(shm_area_);
             shm_area_ = -1;
         }
+    }
+
+    void DetachShmArea() {
+        std::lock_guard<std::mutex> lock(shm_mu_);
+        DetachShmAreaLocked();
     }
 
     void SyncHostKeymap(bool force) {
@@ -885,9 +906,11 @@ private:
     int listen_fd_ = -1;
     uint32_t screen_w_ = 1920;
     uint32_t screen_h_ = 1080;
+    std::mutex shm_mu_;
     area_id shm_area_ = -1;
-    std::atomic<const uint8_t*> shm_ptr_{nullptr};
-    std::atomic<size_t> shm_size_{0};
+    int32 shm_source_id_ = -1;
+    const uint8_t* shm_ptr_ = nullptr;
+    size_t shm_size_ = 0;
     std::shared_ptr<HostSender> sender_;
     std::thread server_thread_;
     std::unordered_map<uint32_t, HslGuestWindow*> windows_;
