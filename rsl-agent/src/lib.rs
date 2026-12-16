@@ -630,6 +630,8 @@ fn handle_connection_with_options(
     let port_watcher_join = if watch_ports {
         let alive = Arc::clone(&conn_alive);
         let w = Arc::clone(&writer);
+        let container_sockets =
+            docker::default_container_sockets(defaults.default_user.as_ref().map(|u| u.uid));
         thread::Builder::new()
             .name("rsl-port-watch".to_string())
             .spawn(move || {
@@ -676,10 +678,10 @@ fn handle_connection_with_options(
                         }
                     }
 
-                    // Poll VM + Docker container routes every 1s (and immediately on tick 0).
+                    // Poll VM + Docker/Podman container routes every 1s (and immediately on tick 0).
                     if tick.is_multiple_of(4) {
-                        let routes = docker::scan_all_routes(
-                            Path::new(docker::DEFAULT_DOCKER_SOCK),
+                        let routes = docker::scan_all_routes_from_sockets(
+                            &container_sockets,
                             &[exclude_port, DEFAULT_TUNNEL_PORT],
                         );
                         if last_routes.as_ref() != Some(&routes) {

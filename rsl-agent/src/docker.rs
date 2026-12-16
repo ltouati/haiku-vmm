@@ -8,7 +8,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpStream};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
@@ -22,6 +22,21 @@ use rsl_proto::{
 use crate::ports::{scan_pid_listening_ports, scan_vm_route_ports};
 
 pub const DEFAULT_DOCKER_SOCK: &str = "/var/run/docker.sock";
+pub const DEFAULT_PODMAN_SOCK: &str = "/run/podman/podman.sock";
+
+/// Candidate Docker-compatible container runtime sockets to poll (Docker, rootful Podman,
+/// and optionally rootless Podman for the default Linux user).
+#[must_use]
+pub fn default_container_sockets(default_uid: Option<u32>) -> Vec<PathBuf> {
+    let mut sockets = vec![
+        PathBuf::from(DEFAULT_DOCKER_SOCK),
+        PathBuf::from(DEFAULT_PODMAN_SOCK),
+    ];
+    if let Some(uid) = default_uid {
+        sockets.push(PathBuf::from(format!("/run/user/{uid}/podman/podman.sock")));
+    }
+    sockets
+}
 const MAX_DOCKER_HTTP_BYTES: usize = 2 * 1024 * 1024;
 const MAX_JSON_DEPTH: usize = 32;
 const DOCKER_IO_TIMEOUT: Duration = Duration::from_secs(2);
@@ -480,10 +495,13 @@ pub fn parse_container_pid_json(body: &str) -> Option<u32> {
     u32::try_from(pid).ok().filter(|&p| p > 0)
 }
 
-/// Scan the VM + all running Docker containers (if `/var/run/docker.sock` is available)
-/// and return a deterministic `Vec<RouteEntry>` snapshot.
+/// Scan the VM + all running containers across the given Docker-compatible sockets
+/// (Docker, rootful Podman, rootless Podman) and return a deterministic `Vec<RouteEntry>` snapshot.
 #[must_use]
-pub fn scan_all_routes(docker_sock: &Path, exclude_vm_ports: &[u16]) -> Vec<RouteEntry> {
+pub fn scan_all_routes_from_sockets(
+    sockets: &[PathBuf],
+    exclude_vm_ports: &[u16],
+) -> Vec<RouteEntry> {
     let mut routes = Vec::new();
 
     // 1. Always emit the VM route (`127.0.0.1`) with all VM listening ports (including < 1024).
@@ -498,18 +516,38 @@ pub fn scan_all_routes(docker_sock: &Path, exclude_vm_ports: &[u16]) -> Vec<Rout
         ports: vm_ports,
     });
 
-    // 2. Discover running Docker containers if dockerd is running.
-    if let Some(body) = docker_http_get(docker_sock, "/containers/json") {
+    // 2. Discover running containers across every live Docker-compatible runtime socket.
+    let mut seen_canon_socks: HashSet<PathBuf> = HashSet::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut container_routes: Vec<RouteEntry> = Vec::new();
+
+    for sock in sockets {
+        if container_routes.len() >= MAX_ROUTES.saturating_sub(1) {
+            break;
+        }
+        let canon = fs::canonicalize(sock).unwrap_or_else(|_| sock.clone());
+        if !seen_canon_socks.insert(canon) {
+            continue;
+        }
+        let Some(body) = docker_http_get(sock, "/containers/json") else {
+            continue;
+        };
         for c in parse_docker_containers_json(&body) {
+            if container_routes.len() >= MAX_ROUTES.saturating_sub(1) {
+                break;
+            }
+            if !seen_ids.insert(c.short_id.clone()) {
+                continue;
+            }
             let mut ports = c.declared_ports;
             if let Some(inspect_body) =
-                docker_http_get(docker_sock, &format!("/containers/{}/json", c.full_id))
+                docker_http_get(sock, &format!("/containers/{}/json", c.full_id))
                 && let Some(pid) = parse_container_pid_json(&inspect_body)
             {
                 ports.extend(scan_pid_listening_ports(pid, &[]));
             }
             let port_list: Vec<u16> = ports.into_iter().take(MAX_ROUTE_PORTS).collect();
-            routes.push(RouteEntry {
+            container_routes.push(RouteEntry {
                 id: c.short_id,
                 names: c.names,
                 target_ip: c.target_ip,
@@ -518,7 +556,16 @@ pub fn scan_all_routes(docker_sock: &Path, exclude_vm_ports: &[u16]) -> Vec<Rout
         }
     }
 
+    container_routes.sort_by(|a, b| a.id.cmp(&b.id));
+    routes.extend(container_routes);
     routes
+}
+
+/// Scan the VM + all running Docker containers (if `docker_sock` is available)
+/// and return a deterministic `Vec<RouteEntry>` snapshot.
+#[must_use]
+pub fn scan_all_routes(docker_sock: &Path, exclude_vm_ports: &[u16]) -> Vec<RouteEntry> {
+    scan_all_routes_from_sockets(&[docker_sock.to_path_buf()], exclude_vm_ports)
 }
 
 /// Sync the fenced `# BEGIN RSL CONTAINERS` section in Linux `/etc/hosts` so container
@@ -895,5 +942,70 @@ mod tests {
 
         backend_thr.join().unwrap();
         srv_thr.join().unwrap();
+    }
+
+    #[test]
+    fn test_scan_all_routes_merges_docker_and_podman_and_deduplicates_symlinks() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("rsl-podman-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let docker_sock = dir.join("docker.sock");
+        let podman_sock = dir.join("podman.sock");
+        let podman_symlink = dir.join("podman-link.sock");
+        let missing_sock = dir.join("nonexistent.sock");
+
+        let docker_json = r#"[{"Id":"111111111111aaaaaaaaaaaaaaaaaaaa","Names":["/docker_web"],"Ports":[{"PrivatePort":80,"Type":"tcp"}],"NetworkSettings":{"Networks":{"bridge":{"IPAddress":"172.17.0.2"}}}}]"#;
+        let podman_json = r#"[{"Id":"222222222222bbbbbbbbbbbbbbbbbbbb","Names":["/podman_api"],"Ports":[{"PrivatePort":3000,"Type":"tcp"}],"NetworkSettings":{"Networks":{"podman":{"IPAddress":"10.88.0.5"}}}}]"#;
+
+        let spawn_mock_runtime = |sock_path: PathBuf, list_json: &'static str| {
+            let listener = UnixListener::bind(&sock_path).unwrap();
+            thread::spawn(move || {
+                // Handle 2 requests: GET /containers/json + GET /containers/<id>/json
+                for _ in 0..2 {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut req = [0u8; 512];
+                    let n = stream.read(&mut req).unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&req[..n]);
+                    let body = if req_str.starts_with("GET /containers/json") {
+                        list_json
+                    } else {
+                        r#"{"State":{"Pid":0}}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            })
+        };
+
+        let t1 = spawn_mock_runtime(docker_sock.clone(), docker_json);
+        let t2 = spawn_mock_runtime(podman_sock.clone(), podman_json);
+        std::os::unix::fs::symlink(&podman_sock, &podman_symlink).unwrap();
+
+        let routes = scan_all_routes_from_sockets(
+            &[docker_sock, podman_sock, podman_symlink, missing_sock],
+            &[],
+        );
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        assert_eq!(routes.len(), 3);
+        assert_eq!(routes[0].id, "vm");
+        assert_eq!(routes[1].id, "111111111111");
+        assert_eq!(routes[1].target_ip, [172, 17, 0, 2]);
+        assert_eq!(routes[1].names, vec!["docker_web", "docker-web"]);
+        assert_eq!(routes[1].ports, vec![80]);
+        assert_eq!(routes[2].id, "222222222222");
+        assert_eq!(routes[2].target_ip, [10, 88, 0, 5]);
+        assert_eq!(routes[2].names, vec!["podman_api", "podman-api"]);
+        assert_eq!(routes[2].ports, vec![3000]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
