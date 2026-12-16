@@ -102,7 +102,25 @@ jobs:
           HAIKU_AR: /bin/x86_64-unknown-haiku-ar
         run: |
           set -euo pipefail
-          if ! RUSTFLAGS="-C linker=x86_64-unknown-haiku-gcc -C link-arg=-B/system/develop/lib -C link-arg=-L/system/develop/lib -C link-arg=-L/system/lib -C link-arg=-Wl,-rpath-link,/system/lib -C link-arg=-lroot -C link-arg=-lnetwork -C link-arg=-lbsd" \
+          # Build an ELF linker stub for libnvmm.so (DT_SONAME=libnvmm.so) covering
+          # the IRQCHIP/MSI/SMP symbols; at runtime on RenkuOS, dynamic linking
+          # resolves against the real /boot/system/lib/libnvmm.so.
+          mkdir -p /tmp/nvmm-stub
+          cat > /tmp/nvmm-stub/nvmm_stub.c << 'EOF'
+          #define S(fn) int fn(void) { return 0; }
+          S(nvmm_init) S(nvmm_machine_create) S(nvmm_machine_destroy)
+          S(nvmm_vcpu_create) S(nvmm_vcpu_destroy) S(nvmm_vcpu_configure)
+          S(nvmm_vcpu_run) S(nvmm_hva_map) S(nvmm_gpa_map)
+          S(nvmm_vcpu_getstate) S(nvmm_vcpu_setstate) S(nvmm_vcpu_inject)
+          S(nvmm_vcpu_intwin) S(nvmm_vcpu_dump)
+          S(nvmm_vlapic_read) S(nvmm_vlapic_write) S(nvmm_vlapic_msi)
+          S(nvmm_vioapic_read) S(nvmm_vioapic_write) S(nvmm_vioapic_set_irq)
+          S(nvmm_vpic_read) S(nvmm_vpic_write) S(nvmm_vpic_set_irq)
+          EOF
+          x86_64-unknown-haiku-gcc -shared -fPIC -Wl,-soname,libnvmm.so \
+            -o /tmp/nvmm-stub/libnvmm.so /tmp/nvmm-stub/nvmm_stub.c
+
+          if ! RUSTFLAGS="-C linker=x86_64-unknown-haiku-gcc -C link-arg=-B/system/develop/lib -C link-arg=-L/tmp/nvmm-stub -C link-arg=-L/system/develop/lib -C link-arg=-L/system/lib -C link-arg=-Wl,-rpath-link,/system/lib -C link-arg=-lroot -C link-arg=-lnetwork -C link-arg=-lbsd" \
             cargo build --release -Z build-std=std,panic_abort \
               --target x86_64-unknown-haiku \
               -p vmm-cli -p rsl -p rsl-gui --bins 2>&1 | tee /tmp/ci-renku.log; then
