@@ -101,7 +101,7 @@ def main() -> None:
     tray_bin = renku_rel / "rsl-tray"
     if not tray_bin.is_file():
         candidates = sorted(
-            renku_rel.glob("build/rsl-gui-*/out/rsl-tray"),
+            (p for p in (VMM_ROOT / "target").rglob("rsl-tray") if p.is_file()),
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         )
