@@ -282,6 +282,18 @@ impl DistroRegistry {
 
     pub fn upsert(&mut self, mut entry: DistroEntry, make_default: bool) -> Result<()> {
         validate_distro_name(&entry.name)?;
+        let kind = entry.distro_kind.trim();
+        if kind.is_empty() || kind.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            bail!("distro kind cannot be empty or contain control characters");
+        }
+        entry.distro_kind = kind.to_owned();
+        let disk_str = entry
+            .disk_path
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("distro disk path must be valid UTF-8"))?;
+        if disk_str.trim().is_empty() || disk_str.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            bail!("distro disk path cannot be empty or contain control characters");
+        }
         entry.cpus = entry.cpus.clamp(1, 15);
         entry.memory_mib = entry.memory_mib.clamp(128, 65_536);
         let name = entry.name.clone();
@@ -381,6 +393,26 @@ mod tests {
         reloaded.unregister("alpine", true).unwrap();
         assert!(!alpine.disk_path.exists());
         assert_eq!(reloaded.default_name(), Some("ubuntu"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_upsert_rejects_control_char_and_newline_injection() {
+        let dir = temp_cfg_dir("inject");
+        let mut reg = DistroRegistry::load(&dir).unwrap();
+
+        let mut bad_disk = DistroEntry::new_managed(&dir, "ubuntu", "ubuntu");
+        bad_disk.disk_path = PathBuf::from("/boot/home/a.qcow2\n[distro.pwn]\nkind=alpine");
+        assert!(reg.upsert(bad_disk, true).is_err());
+
+        let mut bad_kind = DistroEntry::new_managed(&dir, "ubuntu", "ubuntu\nmemory_mib=65536");
+        bad_kind.disk_path = PathBuf::from("/boot/home/a.qcow2");
+        assert!(reg.upsert(bad_kind, true).is_err());
+
+        let mut empty_disk = DistroEntry::new_managed(&dir, "ubuntu", "ubuntu");
+        empty_disk.disk_path = PathBuf::from("");
+        assert!(reg.upsert(empty_disk, true).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rsl_proto::interop::{
     InteropRequest, InteropResponse, MAX_CLIP_LEN, MAX_INTEROP_ARGS, ValidatedOpenTarget,
@@ -19,6 +19,7 @@ use rsl_proto::{DEFAULT_HOST_MOUNT, linux_to_haiku_path};
 
 const MAX_CONCURRENT_INTEROP_WORKERS: usize = 16;
 const MAX_CMD_OUTPUT_BYTES: usize = 1024 * 1024;
+const DEFAULT_HOST_CMD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Platform executor abstraction for host-side interop actions (mockable in Linux unit tests).
 pub trait HostInteropExecutor: Send + Sync + 'static {
@@ -37,12 +38,14 @@ pub trait HostInteropExecutor: Send + Sync + 'static {
 /// `/boot/system/bin/clipboard`, and host binaries.
 pub struct HaikuHostExecutor {
     pub allow_host_exec: bool,
+    pub cmd_timeout: Duration,
 }
 
 impl Default for HaikuHostExecutor {
     fn default() -> Self {
         Self {
             allow_host_exec: true,
+            cmd_timeout: DEFAULT_HOST_CMD_TIMEOUT,
         }
     }
 }
@@ -51,6 +54,31 @@ fn read_bounded<R: Read>(mut reader: R, limit: usize) -> Vec<u8> {
     let mut out = Vec::new();
     let _ = (&mut reader).take(limit as u64).read_to_end(&mut out);
     out
+}
+
+fn wait_with_timeout(
+    child: &mut std::process::Child,
+    timeout: Duration,
+    program: &str,
+) -> Result<std::process::ExitStatus, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "host command '{program}' timed out after {}s",
+                        timeout.as_secs()
+                    ));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(format!("failed waiting for '{program}': {e}")),
+        }
+    }
 }
 
 impl HostInteropExecutor for HaikuHostExecutor {
@@ -112,11 +140,10 @@ impl HostInteropExecutor for HaikuHostExecutor {
                 .map(|p| read_bounded(p, MAX_CMD_OUTPUT_BYTES))
                 .unwrap_or_default()
         });
-        let status = child
-            .wait()
-            .map_err(|e| format!("failed waiting for '{program}': {e}"))?;
+        let wait_res = wait_with_timeout(&mut child, self.cmd_timeout, program);
         let stdout = out_t.join().unwrap_or_default();
         let stderr = err_t.join().unwrap_or_default();
+        let status = wait_res?;
         Ok((status.code().unwrap_or(1), stdout, stderr))
     }
 
@@ -258,6 +285,14 @@ pub fn interop_vsock_socket_path(vsock_socket: &Path, port: u32) -> PathBuf {
     PathBuf::from(format!("{}_{port}", vsock_socket.display()))
 }
 
+struct WorkerGuard(Arc<AtomicUsize>);
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Background Unix listener serving `InteropRequest`s forwarded by `VirtioVsock`.
 pub struct InteropServer {
     socket_path: PathBuf,
@@ -298,12 +333,17 @@ impl InteropServer {
                             let exec = Arc::clone(&executor);
                             let workers = Arc::clone(&active_workers);
                             workers.fetch_add(1, Ordering::AcqRel);
-                            let _ = thread::Builder::new().name("rsld-iop-w".into()).spawn(
-                                move || {
+                            let guard = WorkerGuard(workers);
+                            if thread::Builder::new()
+                                .name("rsld-iop-w".into())
+                                .spawn(move || {
+                                    let _guard = guard;
                                     Self::serve_connection(stream, exec.as_ref());
-                                    workers.fetch_sub(1, Ordering::AcqRel);
-                                },
-                            );
+                                })
+                                .is_err()
+                            {
+                                // `guard` is dropped here if spawn failed, decrementing `active_workers`.
+                            }
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(15));
@@ -475,5 +515,24 @@ mod tests {
 
         srv.stop();
         assert!(!sock.exists());
+    }
+
+    #[test]
+    fn test_haiku_host_executor_policy_and_timeout() {
+        let denied = HaikuHostExecutor {
+            allow_host_exec: false,
+            cmd_timeout: Duration::from_secs(1),
+        };
+        let err = denied.run_host_command("echo", &["hi".into()], None).unwrap_err();
+        assert!(err.contains("disabled"));
+
+        let timed = HaikuHostExecutor {
+            allow_host_exec: true,
+            cmd_timeout: Duration::from_millis(120),
+        };
+        let err = timed
+            .run_host_command("/bin/sh", &["-c".into(), "sleep 5".into()], None)
+            .unwrap_err();
+        assert!(err.contains("timed out"), "unexpected error: {err}");
     }
 }

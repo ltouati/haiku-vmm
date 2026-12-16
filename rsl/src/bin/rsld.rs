@@ -213,6 +213,10 @@ struct Args {
     /// Default Linux username for `rsl` sessions (defaults to host `$USER`; pass `root` to stay root)
     #[arg(long)]
     user: Option<String>,
+
+    /// Disable guest-to-host command execution (`haiku-run` / `renku-run`) while keeping `haiku-open` and clipboard sync
+    #[arg(long)]
+    no_host_exec: bool,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -435,6 +439,9 @@ fn main() -> anyhow::Result<()> {
             saved_args.push("--user".into());
             saved_args.push(u.clone());
         }
+        if args.no_host_exec {
+            saved_args.push("--no-host-exec".into());
+        }
         if let Ok(self_exe) = std::env::current_exe().and_then(std::fs::canonicalize) {
             let _ = write_daemon_autostart_script(
                 Path::new(DEFAULT_DAEMON_AUTOSTART_SCRIPT),
@@ -491,6 +498,7 @@ fn main() -> anyhow::Result<()> {
         let rootfs_tar_p = rootfs_tar_abs.clone();
         let import_raw_p = import_raw_abs.clone();
         let user_p = args.user.clone();
+        let no_host_exec_p = args.no_host_exec;
         let cfg_dir_p = config_dir.clone();
         Some(Arc::new(move |snap: &rsl_proto::VmConfigSnapshot| {
             // Also persist updated resources to the active distro entry in distros.conf.
@@ -580,6 +588,9 @@ fn main() -> anyhow::Result<()> {
                 saved.push("--user".into());
                 saved.push(u.clone());
             }
+            if no_host_exec_p {
+                saved.push("--no-host-exec".into());
+            }
             if let Ok(self_exe) = std::env::current_exe().and_then(std::fs::canonicalize) {
                 let _ = write_daemon_autostart_script(
                     Path::new(DEFAULT_DAEMON_AUTOSTART_SCRIPT),
@@ -625,6 +636,7 @@ fn main() -> anyhow::Result<()> {
         on_config_updated,
         active_distro,
         config_dir: use_registry.then_some(config_dir),
+        allow_host_exec: !args.no_host_exec,
     }));
 
     let idle_timeout = if resolved_idle == 0 {

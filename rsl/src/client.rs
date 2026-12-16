@@ -152,6 +152,22 @@ pub fn client_exec_buffered(
     req: ExecRequest,
     stdin_data: &[u8],
 ) -> anyhow::Result<(i32, Vec<u8>, Vec<u8>)> {
+    let mut stdout = Vec::new();
+    let (code, _, stderr) = client_exec_to_writer(socket_path, req, stdin_data, &mut stdout)?;
+    Ok((code, stdout, stderr))
+}
+
+/// Run a non-interactive command through `rsld`, streaming guest stdout directly to `stdout_writer`
+/// (constant RAM for arbitrarily large outputs such as `rsl --export`) and returning
+/// `(exit_code, stdout_bytes_written, bounded_stderr)`.
+pub fn client_exec_to_writer<W: Write>(
+    socket_path: &Path,
+    req: ExecRequest,
+    stdin_data: &[u8],
+    stdout_writer: &mut W,
+) -> anyhow::Result<(i32, u64, Vec<u8>)> {
+    const MAX_STDERR_BYTES: usize = 64 * 1024;
+
     let mut s = connect_and_hello(socket_path)?;
     write_frame(
         &mut s,
@@ -184,13 +200,24 @@ pub fn client_exec_buffered(
     // Signal stdin EOF for piped command
     write_frame(&mut s, &Frame::Stdin { id: 1, data: vec![] })?;
 
-    let mut stdout = Vec::new();
+    let mut written: u64 = 0;
     let mut stderr = Vec::new();
     while let Some(frame) = read_frame(&mut s)? {
         match frame {
-            Frame::Stdout { data, .. } => stdout.extend_from_slice(&data),
-            Frame::Stderr { data, .. } => stderr.extend_from_slice(&data),
-            Frame::Exit { code, .. } => return Ok((code, stdout, stderr)),
+            Frame::Stdout { data, .. } => {
+                stdout_writer.write_all(&data)?;
+                written = written.saturating_add(data.len() as u64);
+            }
+            Frame::Stderr { data, .. } => {
+                if stderr.len() < MAX_STDERR_BYTES {
+                    let take = data.len().min(MAX_STDERR_BYTES - stderr.len());
+                    stderr.extend_from_slice(&data[..take]);
+                }
+            }
+            Frame::Exit { code, .. } => {
+                stdout_writer.flush()?;
+                return Ok((code, written, stderr));
+            }
             _ => {}
         }
     }

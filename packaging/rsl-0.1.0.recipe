@@ -46,13 +46,13 @@ BUILD()
 
 INSTALL()
 {
-	mkdir -p "$binDir" "$dataDir/rsl" "$dataDir/launch"
+	mkdir -p "$binDir" "$dataDir/rsl" "$dataDir/user_launch"
 	cp target/release/vmm-cli "$binDir/vmm-cli"
 	cp target/release/rsld "$binDir/rsld"
 	cp target/release/rsl "$binDir/rsl"
 	cp target/release/rsl-gui "$binDir/rsl-gui"
 	cp target/release/rsl-tray "$dataDir/rsl/rsl-tray"
-	cp packaging/rsl.launch "$dataDir/launch/rsl"
+	cp packaging/rsl.launch "$dataDir/user_launch/rsl"
 
 	# Optional prebuilt guest assets (if staged alongside sources)
 	if [ -f target/x86_64-unknown-linux-musl/release/rsl-agent ]; then

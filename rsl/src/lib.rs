@@ -17,8 +17,8 @@ use std::time::Duration;
 use rsl_proto::{VmConfigSnapshot, WinSize};
 
 pub use client::{
-    client_exec_buffered, client_exec_stdio, client_ping, client_shutdown, client_switch_distro,
-    client_vm_control, client_vm_set_config,
+    client_exec_buffered, client_exec_stdio, client_exec_to_writer, client_ping, client_shutdown,
+    client_switch_distro, client_vm_control, client_vm_set_config,
 };
 pub use daemon::RslDaemon;
 
@@ -69,6 +69,9 @@ pub trait VmLauncher: Send + Sync + 'static {
     }
     fn update_config(&self, _cfg: &VmConfigSnapshot) -> anyhow::Result<()> {
         Ok(())
+    }
+    fn validate_distro(&self, _name: &str) -> anyhow::Result<()> {
+        anyhow::bail!("multi-distro switching is not configured on this launcher")
     }
     fn switch_distro(&self, _name: &str) -> anyhow::Result<u64> {
         anyhow::bail!("multi-distro switching is not configured on this launcher")
@@ -725,6 +728,30 @@ mod tests {
         assert_eq!(st.config.cpus, 4);
         assert_eq!(st.config.idle_timeout_secs, 0);
         assert_eq!(launches.load(Ordering::SeqCst), 2);
+
+        // 5b) Switching to an unregistered distro must fail WITHOUT killing the running VM
+        let bad = client_switch_distro(&sock, "nonexistent", true).unwrap();
+        assert!(!bad.ok);
+        assert_eq!(bad.state, VmRunState::Running);
+        assert_eq!(launches.load(Ordering::SeqCst), 2);
+
+        // 5c) Streaming client_exec_to_writer writes stdout directly to arbitrary Write sink
+        let mut streamed = Vec::new();
+        let (code, written, _) = client_exec_to_writer(
+            &sock,
+            ExecRequest {
+                argv: vec!["/bin/sh".into(), "-c".into(), "printf 'stream-ok'".into()],
+                env: vec![],
+                cwd: "/tmp".into(),
+                pty: None,
+            },
+            &[],
+            &mut streamed,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(written, 9);
+        assert_eq!(streamed, b"stream-ok");
 
         // 6) Stop while Paused cleanly resumes & stops VM
         let _ = client_vm_control(&sock, VmControlAction::Pause).unwrap();

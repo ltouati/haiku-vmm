@@ -186,11 +186,21 @@ fn send_clip_set(text: String) -> i32 {
 }
 
 fn cmd_wl_copy(args: &[String]) -> i32 {
-    // Skip common wl-copy flags (`-n`, `--clear`, `-t <mime>`).
+    // Skip common wl-copy flags (`-n`, `--clear`, `-t <mime>`, `--`).
     let mut text_parts = Vec::new();
     let mut i = 0;
+    let mut end_of_opts = false;
     while i < args.len() {
+        if end_of_opts {
+            text_parts.push(args[i].as_str());
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
+            "--" => {
+                end_of_opts = true;
+                i += 1;
+            }
             "-c" | "--clear" => return send_clip_set(String::new()),
             "-t" | "--type" => {
                 i += 2;
@@ -262,6 +272,12 @@ pub fn parse_wav_prefix(buf: &[u8]) -> Option<(AudioStreamHeader, usize)> {
             sample_rate = u32::from_le_bytes(buf[data_start + 4..data_start + 8].try_into().ok()?);
             bits = u16::from_le_bytes(buf[data_start + 14..data_start + 16].try_into().ok()?);
         } else if id == b"data" {
+            if !(8_000..=192_000).contains(&sample_rate)
+                || !(1..=2).contains(&channels)
+                || bits != 16
+            {
+                return None;
+            }
             return Some((
                 AudioStreamHeader {
                     sample_rate,
@@ -271,7 +287,7 @@ pub fn parse_wav_prefix(buf: &[u8]) -> Option<(AudioStreamHeader, usize)> {
                 data_start,
             ));
         }
-        pos = data_start.saturating_add(size + (size & 1));
+        pos = data_start.saturating_add(size.saturating_add(size & 1));
     }
     None
 }
@@ -415,5 +431,10 @@ mod tests {
         assert_eq!(off, 44);
 
         assert!(parse_wav_prefix(&[0u8; 64]).is_none());
+
+        // Malformed sample rate (0 Hz) must be rejected rather than forwarded to host.
+        let mut bad_wav = wav.clone();
+        bad_wav[24..28].copy_from_slice(&0u32.to_le_bytes());
+        assert!(parse_wav_prefix(&bad_wav).is_none());
     }
 }

@@ -935,6 +935,17 @@ private:
         if (distro_menu_ == nullptr || distro_field_ == nullptr) return;
         distro_field_->SetEnabled(!busy && !avail.empty());
         if (avail == last_avail_distros_ && active == last_active_distro_) {
+            // Re-sync the marked item in case a failed SwitchDistro left the user's
+            // clicked item marked in BPopUpMenu while the daemon kept `active`.
+            BMenuItem* marked = distro_menu_->FindMarked();
+            if (!active.empty() && (marked == nullptr || active != marked->Label())) {
+                for (int32 i = 0; i < distro_menu_->CountItems(); ++i) {
+                    BMenuItem* it = distro_menu_->ItemAt(i);
+                    if (it != nullptr) {
+                        it->SetMarked(active == it->Label());
+                    }
+                }
+            }
             return;
         }
         last_avail_distros_ = avail;
@@ -1335,15 +1346,59 @@ public:
 
     RslAudioPlayer() : ring_(kRingSize, 0) {}
 
-    ~RslAudioPlayer() { StopPlayer(); }
+    ~RslAudioPlayer() {
+        std::lock_guard<std::mutex> plock(player_mu_);
+        StopPlayerLocked();
+    }
 
     void Configure(uint32_t sample_rate, uint16_t channels) {
+        std::lock_guard<std::mutex> plock(player_mu_);
+        ConfigureLocked(sample_rate, channels);
+    }
+
+    void WritePcm(const uint8_t* data, size_t len) {
+        if (data == nullptr || len == 0) return;
+        std::lock_guard<std::mutex> plock(player_mu_);
+        if (player_ == nullptr) {
+            ConfigureLocked(rate_, channels_);
+        }
+        std::lock_guard<std::mutex> lock(mu_);
+        size_t avail = kRingSize - count_;
+        size_t to_write = std::min(len, avail);
+        if (to_write == 0) return;
+        size_t first = std::min(to_write, kRingSize - wpos_);
+        std::memcpy(ring_.data() + wpos_, data, first);
+        if (to_write > first) {
+            std::memcpy(ring_.data(), data + first, to_write - first);
+        }
+        wpos_ = (wpos_ + to_write) % kRingSize;
+        count_ += to_write;
+    }
+
+    void Flush() {
+        std::lock_guard<std::mutex> plock(player_mu_);
+        // Wait briefly for buffered samples to drain (up to 400ms), then stop to save CPU.
+        for (int i = 0; i < 20; ++i) {
+            size_t rem = 0;
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                rem = count_;
+            }
+            if (rem == 0) break;
+            snooze(20000);
+        }
+        StopPlayerLocked();
+    }
+
+private:
+    // Caller must hold `player_mu_` (and MUST NOT hold `mu_`).
+    void ConfigureLocked(uint32_t sample_rate, uint16_t channels) {
         uint32_t rate = std::clamp<uint32_t>(sample_rate, 8000u, 192000u);
         uint16_t ch = (channels == 1) ? 1 : 2;
         if (player_ != nullptr && rate == rate_ && ch == channels_) {
             return;
         }
-        StopPlayer();
+        StopPlayerLocked();
         {
             std::lock_guard<std::mutex> lock(mu_);
             rpos_ = 0;
@@ -1372,40 +1427,8 @@ public:
         player_ = p;
     }
 
-    void WritePcm(const uint8_t* data, size_t len) {
-        if (data == nullptr || len == 0) return;
-        if (player_ == nullptr) {
-            Configure(rate_, channels_);
-        }
-        std::lock_guard<std::mutex> lock(mu_);
-        size_t avail = kRingSize - count_;
-        size_t to_write = std::min(len, avail);
-        if (to_write == 0) return;
-        size_t first = std::min(to_write, kRingSize - wpos_);
-        std::memcpy(ring_.data() + wpos_, data, first);
-        if (to_write > first) {
-            std::memcpy(ring_.data(), data + first, to_write - first);
-        }
-        wpos_ = (wpos_ + to_write) % kRingSize;
-        count_ += to_write;
-    }
-
-    void Flush() {
-        // Wait briefly for buffered samples to drain (up to 400ms), then stop to save CPU.
-        for (int i = 0; i < 20; ++i) {
-            size_t rem = 0;
-            {
-                std::lock_guard<std::mutex> lock(mu_);
-                rem = count_;
-            }
-            if (rem == 0) break;
-            snooze(20000);
-        }
-        StopPlayer();
-    }
-
-private:
-    void StopPlayer() {
+    // Caller must hold `player_mu_` (and MUST NOT hold `mu_` so `Stop` cannot deadlock with `PlayCallback`).
+    void StopPlayerLocked() {
         if (player_ != nullptr) {
             player_->Stop(true, true);
             delete player_;
@@ -1436,6 +1459,7 @@ private:
         }
     }
 
+    std::mutex player_mu_;
     BSoundPlayer* player_ = nullptr;
     std::mutex mu_;
     std::vector<uint8_t> ring_;

@@ -4,7 +4,7 @@
 
 Stages cross-compiled host binaries (`vmm-cli`, `rsld`, `rsl`, `rsl-gui`, `rsl-tray`),
 guest assets (`rsl-agent`, `rsl-bootstrap.cpio.gz`, slim `vmlinux-6.6.14`), and the
-`launch_daemon` job (`data/launch/rsl`), then invokes Haiku's `package create` tool.
+user-session `launch_daemon` job (`data/user_launch/rsl`), then invokes Haiku's `package create` tool.
 """
 
 import argparse
@@ -113,9 +113,9 @@ def main() -> None:
         for rel_dst, src in required_bins.items():
             copy_exec(src, stage / rel_dst)
 
-        # Install launch_daemon user job
+        # Install user-session launch_daemon job (`data/user_launch/` is read by Haiku's user launch_daemon)
         launch_src = VMM_ROOT / "packaging/rsl.launch"
-        launch_dst = stage / "data/launch/rsl"
+        launch_dst = stage / "data/user_launch/rsl"
         launch_dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(launch_src, launch_dst)
 

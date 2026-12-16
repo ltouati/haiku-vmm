@@ -388,6 +388,10 @@ impl DaemonInner {
         if current.active_distro == name {
             return self.vm_status_frame(true, format!("Already using distro '{name}'"));
         }
+        // Validate the target distro exists before tearing down any running VM.
+        if let Err(e) = self.launcher.validate_distro(name) {
+            return self.vm_status_frame(false, e.to_string());
+        }
         let was_running = self
             .vm_state
             .lock()

@@ -131,11 +131,14 @@ pub struct VmmCliConfig {
     pub active_distro: String,
     /// Config directory containing `distros.conf` (optional; enables multi-distro listing & switching).
     pub config_dir: Option<PathBuf>,
+    /// Allow guest-to-host command execution via `haiku-run` / `renku-run` (default `true`).
+    pub allow_host_exec: bool,
 }
 
 struct PersistentGui {
     child: Child,
     gui_socket: PathBuf,
+    audio_socket: PathBuf,
     shm_info: PathBuf,
 }
 
@@ -161,6 +164,7 @@ impl PersistentGui {
             let _ = self.child.wait();
         }
         let _ = std::fs::remove_file(&self.gui_socket);
+        let _ = std::fs::remove_file(&self.audio_socket);
         let _ = std::fs::remove_file(&self.shm_info);
     }
 }
@@ -184,7 +188,10 @@ impl VmmCliLauncher {
     }
 
     fn ensure_interop_server(&self) {
-        let vsock_path = self.cfg.read().ok().and_then(|c| c.vsock_socket.clone());
+        let (vsock_path, allow_host_exec) = match self.cfg.read() {
+            Ok(c) => (c.vsock_socket.clone(), c.allow_host_exec),
+            Err(_) => return,
+        };
         let Some(vsock_path) = vsock_path else {
             return;
         };
@@ -196,7 +203,10 @@ impl VmmCliLauncher {
         }
         let sock =
             interop_vsock_socket_path(&vsock_path, rsl_proto::interop::DEFAULT_INTEROP_PORT);
-        let exec = Arc::new(HaikuHostExecutor::default());
+        let exec = Arc::new(HaikuHostExecutor {
+            allow_host_exec,
+            ..HaikuHostExecutor::default()
+        });
         if let Ok(srv) = InteropServer::start(sock, exec) {
             *slot = Some(srv);
         }
@@ -264,6 +274,7 @@ impl VmmCliLauncher {
         *slot = Some(PersistentGui {
             child: gchild,
             gui_socket: gui_sock,
+            audio_socket: audio_sock,
             shm_info: shm_info.clone(),
         });
         Ok(Some(shm_info))
@@ -436,6 +447,21 @@ impl VmLauncher for VmmCliLauncher {
             active_distro: cfg.active_distro.clone(),
             available_distros,
         }
+    }
+
+    fn validate_distro(&self, name: &str) -> anyhow::Result<()> {
+        let cfg = self
+            .cfg
+            .read()
+            .map_err(|_| anyhow::anyhow!("poisoned VmmCliConfig lock"))?;
+        let Some(ref config_dir) = cfg.config_dir else {
+            anyhow::bail!("multi-distro registry is not configured");
+        };
+        let reg = DistroRegistry::load(config_dir)?;
+        if reg.get(name).is_none() {
+            anyhow::bail!("distro '{name}' is not registered");
+        }
+        Ok(())
     }
 
     fn switch_distro(&self, name: &str) -> anyhow::Result<u64> {

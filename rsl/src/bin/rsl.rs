@@ -20,8 +20,8 @@ use rsl::shortcuts::{
     ShortcutSpec, create_shortcut, list_shortcuts, remove_shortcut, sync_desktop_entries,
 };
 use rsl::{
-    DEFAULT_SOCKET_PATH, ExecRequest, client_exec_buffered, client_exec_stdio, client_ping,
-    client_shutdown, client_switch_distro, client_vm_control,
+    DEFAULT_SOCKET_PATH, ExecRequest, client_exec_buffered, client_exec_stdio,
+    client_exec_to_writer, client_ping, client_shutdown, client_switch_distro, client_vm_control,
 };
 use rsl_proto::{DEFAULT_HOST_MOUNT, VmControlAction, VmRunState, haiku_to_linux_path};
 
@@ -516,12 +516,41 @@ fn cmd_import_distro(args: &Args, name: &str, source: &Path) -> ExitCode {
 
 fn cmd_export_distro(sock: &Path, name: &str, out_path: &Path) -> ExitCode {
     ensure_rsld_running(sock);
-    if let Ok(st) = client_switch_distro(sock, name, true)
-        && !st.ok
+    match client_switch_distro(sock, name, true) {
+        Ok(st) if !st.ok => {
+            eprintln!("rsl --export: failed to switch to '{name}': {}", st.message);
+            return ExitCode::from(1);
+        }
+        Err(e) => {
+            eprintln!("rsl --export: failed to contact rsld to select '{name}': {e}");
+            return ExitCode::from(1);
+        }
+        Ok(_) => {}
+    }
+
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(e) = fs::create_dir_all(parent)
     {
-        eprintln!("rsl --export: failed to switch to '{name}': {}", st.message);
+        eprintln!("rsl --export: failed creating parent directory: {e}");
         return ExitCode::from(1);
     }
+
+    let mut tmp_os = out_path.as_os_str().to_os_string();
+    tmp_os.push(format!(".export.tmp.{}", std::process::id()));
+    let tmp_path = PathBuf::from(tmp_os);
+    let file = match fs::File::create(&tmp_path) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!(
+                "rsl --export: failed creating temporary output '{}': {e}",
+                tmp_path.display()
+            );
+            return ExitCode::from(1);
+        }
+    };
+    let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+
     let req = ExecRequest {
         argv: vec![
             "/bin/sh".into(),
@@ -532,22 +561,28 @@ fn cmd_export_distro(sock: &Path, name: &str, out_path: &Path) -> ExitCode {
         cwd: "/".into(),
         pty: None,
     };
-    match client_exec_buffered(sock, req, &[]) {
-        Ok((0, data, _)) => match fs::write(out_path, &data) {
-            Ok(()) => {
-                println!(
-                    "Exported '{name}' to {} ({} MiB)",
-                    out_path.display(),
-                    data.len() / (1024 * 1024)
-                );
-                ExitCode::SUCCESS
+    match client_exec_to_writer(sock, req, &[], &mut writer) {
+        Ok((0, written, _)) => {
+            drop(writer);
+            match fs::rename(&tmp_path, out_path) {
+                Ok(()) => {
+                    println!(
+                        "Exported '{name}' to {} ({} MiB)",
+                        out_path.display(),
+                        written / (1024 * 1024)
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    eprintln!("rsl --export failed writing '{}': {e}", out_path.display());
+                    ExitCode::from(1)
+                }
             }
-            Err(e) => {
-                eprintln!("rsl --export failed writing '{}': {e}", out_path.display());
-                ExitCode::from(1)
-            }
-        },
+        }
         Ok((code, _, stderr)) => {
+            drop(writer);
+            let _ = fs::remove_file(&tmp_path);
             eprintln!(
                 "rsl --export failed (tar exit {code}): {}",
                 String::from_utf8_lossy(&stderr)
@@ -555,6 +590,8 @@ fn cmd_export_distro(sock: &Path, name: &str, out_path: &Path) -> ExitCode {
             ExitCode::from(1)
         }
         Err(e) => {
+            drop(writer);
+            let _ = fs::remove_file(&tmp_path);
             eprintln!("rsl --export failed: {e}");
             ExitCode::from(1)
         }
