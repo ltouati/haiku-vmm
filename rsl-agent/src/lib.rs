@@ -858,6 +858,13 @@ fn build_base_command(
         if Path::new("/tmp/.X11-unix/X0").exists() {
             cmd.env("DISPLAY", ":0");
         }
+        let pulse_dir = xdg_dir.join("pulse");
+        let pulse_sock = pulse_dir.join("native");
+        if pulse_sock.exists()
+            || (pulse_dir.is_dir() && Path::new("/usr/bin/pulseaudio").exists())
+        {
+            cmd.env("PULSE_SERVER", format!("unix:{}", pulse_sock.display()));
+        }
     }
     #[cfg(not(target_os = "linux"))]
     let _ = xdg_runtime_dir;

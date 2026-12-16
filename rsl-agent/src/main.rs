@@ -363,6 +363,84 @@ fn main() -> std::io::Result<()> {
     };
 
     #[cfg(target_os = "linux")]
+    let mut _audio_fifo: Option<rsl_agent::interop::AudioFifoBridge> = if init_mode || enable_gui {
+        match rsl_agent::interop::AudioFifoBridge::start(PathBuf::from(
+            rsl_agent::interop::DEFAULT_AUDIO_FIFO_PATH,
+        )) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                eprintln!("rsl-agent audio FIFO bridge disabled: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // If PulseAudio is installed, auto-start a lightweight user PulseAudio server routing
+    // real-time mixed 48 kHz stereo PCM into `/run/rsl-audio.pcm` (used by Chrome's sandboxed
+    // AudioService and all PulseAudio-native Linux apps).
+    #[cfg(target_os = "linux")]
+    let mut pulseaudio_child: Option<Child> =
+        if _audio_fifo.is_some() && Path::new("/usr/bin/pulseaudio").exists() {
+            use std::os::unix::process::CommandExt;
+            let pulse_dir = xdg_runtime_dir.join("pulse");
+            let _ = fs::create_dir_all(&pulse_dir);
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&pulse_dir, fs::Permissions::from_mode(0o700));
+            }
+            if let Some(ref u) = default_user {
+                use std::ffi::CString;
+                use std::os::unix::ffi::OsStrExt;
+                if let Ok(c) = CString::new(pulse_dir.as_os_str().as_bytes()) {
+                    unsafe {
+                        let _ = libc::chown(c.as_ptr(), u.uid as libc::uid_t, u.gid as libc::gid_t);
+                    }
+                }
+            }
+            let pulse_sock = pulse_dir.join("native");
+            let _ = fs::remove_file(&pulse_sock);
+            let mut pa_cmd = Command::new("/usr/bin/pulseaudio");
+            pa_cmd
+                .args([
+                    "--daemonize=no",
+                    "--disallow-exit",
+                    "--exit-idle-time=-1",
+                    "--disable-shm=yes",
+                    "-n",
+                    "--load",
+                    &format!(
+                        "module-native-protocol-unix auth-anonymous=1 socket={}",
+                        pulse_sock.display()
+                    ),
+                    "--load",
+                    &format!(
+                        "module-pipe-sink file={} format=s16le rate=48000 channels=2 sink_name=rsl_sink use_system_clock_for_timing=yes",
+                        rsl_agent::interop::DEFAULT_AUDIO_FIFO_PATH
+                    ),
+                    "--load",
+                    "module-suspend-on-idle timeout=1",
+                ])
+                .env("XDG_RUNTIME_DIR", &xdg_runtime_dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if let Some(ref u) = default_user {
+                pa_cmd.env("HOME", &u.home).env("USER", &u.name);
+                if let Some(creds) = PreExecCreds::from_user(u) {
+                    // SAFETY: `PreExecCreds::apply` uses only async-signal-safe syscalls.
+                    unsafe {
+                        pa_cmd.pre_exec(move || creds.apply());
+                    }
+                }
+            }
+            pa_cmd.spawn().ok()
+        } else {
+            None
+        };
+
+    #[cfg(target_os = "linux")]
     let mut xwayland_child: Option<Child> =
         if _wayland_bridge.is_some() && Path::new("/usr/bin/Xwayland").exists() {
             use std::os::unix::process::CommandExt;
@@ -445,6 +523,15 @@ fn main() -> std::io::Result<()> {
 
     let res = server.run_until_stopped();
 
+    #[cfg(target_os = "linux")]
+    if let Some(mut pa) = pulseaudio_child.take() {
+        let _ = pa.kill();
+        let _ = pa.wait();
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(mut af) = _audio_fifo.take() {
+        af.stop();
+    }
     #[cfg(target_os = "linux")]
     if let Some(mut xw) = xwayland_child.take() {
         let _ = xw.kill();

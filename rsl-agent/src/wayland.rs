@@ -44,6 +44,7 @@ const CLIPBOARD_IO_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_WL_CLIENTS: usize = 64;
 const MAX_PENDING_DAMAGE: usize = 256;
 const MAX_PENDING_FRAME_CBS: usize = 128;
+const MAX_REGION_RECTS: usize = 64;
 const MAX_CLIENT_SHM_POOLS: usize = 64;
 const MAX_CLIENT_SHM_BYTES: usize = 512 * 1024 * 1024;
 
@@ -1172,6 +1173,8 @@ struct SurfaceFrame {
     pixels: Vec<u8>,
 }
 
+type RegionRects = Vec<(i32, i32, i32, i32)>;
+
 #[derive(Default)]
 struct SurfaceState {
     pending_buffer: Option<Option<u32>>,
@@ -1179,6 +1182,11 @@ struct SurfaceState {
     pending_damage: Vec<(i32, i32, i32, i32)>,
     pending_frame_cbs: Vec<u32>,
     xdg_surface_id: Option<u32>,
+    /// Double-buffered `wl_surface.set_input_region` (`None` = no change, `Some(None)` = full surface,
+    /// `Some(Some(rects))` = explicit union of rects; empty vec = input pass-through).
+    pending_input_region: Option<Option<RegionRects>>,
+    /// Committed input region (`None` = full surface accepts input, `Some(rects)` = explicit rects).
+    input_region: Option<RegionRects>,
 }
 
 struct SubsurfaceState {
@@ -1232,6 +1240,7 @@ struct XdgToplevelState {
     pending_frame_cbs: Vec<u32>,
     pending_acks: u32,
     awaiting_ack: Option<Instant>,
+    close_requested_count: u32,
     title: String,
     app_id: String,
 }
@@ -1560,9 +1569,151 @@ fn create_keymap_memfd(keymap_text: &str) -> io::Result<(OwnedFd, u32)> {
     Ok((fd, total_len as u32))
 }
 
+/// Query the peer PID of a Unix domain socket via `SO_PEERCRED` (Linux only).
+#[cfg(target_os = "linux")]
+fn unix_peer_pid(fd: RawFd) -> Option<i32> {
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast::<libc::c_void>(),
+            &raw mut len,
+        )
+    };
+    if rc == 0 && cred.pid > 1 {
+        Some(cred.pid)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn unix_peer_pid(_fd: RawFd) -> Option<i32> {
+    None
+}
+
+/// Gracefully terminate a Wayland client process on repeated/force host window close.
+/// Sends `SIGTERM` first (to the process group if `pid` is its own group leader, like apps
+/// spawned by `rsl-agent`, otherwise to `pid` alone), and pins the exact process instance
+/// with `pidfd_open` so a wedged client that ignores `SIGTERM` is escalated to `SIGKILL`
+/// after `grace` with zero PID-reuse race.
+#[cfg(target_os = "linux")]
+fn terminate_peer_process(pid: i32) {
+    terminate_peer_process_with_grace(pid, Duration::from_secs(3));
+}
+
+#[cfg(target_os = "linux")]
+fn terminate_peer_process_with_grace(pid: i32, grace: Duration) {
+    let self_pid = std::process::id() as i32;
+    if pid <= 1 || pid == self_pid {
+        return;
+    }
+
+    // Pin the exact process instance BEFORE sending SIGTERM so the watchdog cannot kill a
+    // recycled PID even if the original process exits immediately.
+    let pidfd_raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) as RawFd };
+    let pidfd = if pidfd_raw >= 0 {
+        Some(unsafe { OwnedFd::from_raw_fd(pidfd_raw) })
+    } else {
+        None
+    };
+
+    let pgid = unsafe { libc::getpgid(pid) };
+    let self_pgid = unsafe { libc::getpgid(0) };
+    unsafe {
+        if pgid == pid && pgid != self_pgid && pgid > 1 {
+            libc::kill(-pid, libc::SIGTERM);
+        } else {
+            libc::kill(pid, libc::SIGTERM);
+        }
+    }
+
+    if let Some(pfd) = pidfd {
+        let _ = thread::Builder::new()
+            .name("rsl-wl-reap".into())
+            .spawn(move || {
+                let deadline = Instant::now() + grace;
+                loop {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        unsafe {
+                            let _ = libc::syscall(
+                                libc::SYS_pidfd_send_signal,
+                                pfd.as_raw_fd(),
+                                libc::SIGKILL,
+                                std::ptr::null::<libc::c_void>(),
+                                0u32,
+                            );
+                        }
+                        break;
+                    }
+                    let timeout_ms = rem.as_millis().min(i32::MAX as u128) as i32;
+                    let mut pollfd = libc::pollfd {
+                        fd: pfd.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let rc = unsafe { libc::poll(&raw mut pollfd, 1, timeout_ms) };
+                    if rc > 0 {
+                        // Process exited cleanly on SIGTERM.
+                        break;
+                    }
+                    if rc < 0 && io::Error::last_os_error().kind() != ErrorKind::Interrupted {
+                        break;
+                    }
+                }
+            });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn terminate_peer_process(_pid: i32) {}
+
+/// Compute `xdg_popup` `(x, y)` relative to its parent's window geometry per `xdg_positioner`
+/// `anchor` (0..=8) and `gravity` (0..=8) enums + `(offset_x, offset_y)`.
+fn compute_positioner_origin(pos: &XdgPositionerState, pw: i32, ph: i32) -> (i32, i32) {
+    // xdg_positioner.anchor:
+    // 0=none, 1=top, 2=bottom, 3=left, 4=right, 5=top_left, 6=bottom_left, 7=top_right, 8=bottom_right
+    let ax = match pos.anchor {
+        3 | 5 | 6 => pos.anchor_x,
+        4 | 7 | 8 => pos.anchor_x.saturating_add(pos.anchor_w),
+        _ => pos.anchor_x.saturating_add(pos.anchor_w / 2),
+    };
+    let ay = match pos.anchor {
+        1 | 5 | 7 => pos.anchor_y,
+        2 | 6 | 8 => pos.anchor_y.saturating_add(pos.anchor_h),
+        // Preserve legacy bottom-anchor default when client leaves anchor=0 & gravity=0
+        0 if pos.gravity == 0 => pos.anchor_y.saturating_add(pos.anchor_h),
+        _ => pos.anchor_y.saturating_add(pos.anchor_h / 2),
+    };
+    // xdg_positioner.gravity:
+    // 0=none, 1=top, 2=bottom, 3=left, 4=right, 5=top_left, 6=bottom_left, 7=top_right, 8=bottom_right
+    let gx = match pos.gravity {
+        4 | 7 | 8 => ax,
+        3 | 5 | 6 => ax.saturating_sub(pw),
+        0 if pos.anchor == 0 => pos.anchor_x,
+        _ => ax.saturating_sub(pw / 2),
+    };
+    let gy = match pos.gravity {
+        2 | 6 | 8 => ay,
+        1 | 5 | 7 => ay.saturating_sub(ph),
+        0 if pos.anchor == 0 => ay,
+        _ => ay.saturating_sub(ph / 2),
+    };
+    (
+        gx.saturating_add(pos.offset_x),
+        gy.saturating_add(pos.offset_y),
+    )
+}
+
 /// Per-client Wayland protocol state machine.
 struct WaylandClient {
     stream: UnixStream,
+    peer_pid: Option<i32>,
+    force_disconnect: bool,
     bridge: Arc<SharedHostBridge>,
     host_events: Arc<ClientEventQueue>,
     start_time: Instant,
@@ -1570,6 +1721,7 @@ struct WaylandClient {
     objects: HashMap<u32, ObjKind>,
     pools: HashMap<u32, Rc<RefCell<ShmPool>>>,
     buffers: HashMap<u32, BufferInfo>,
+    regions: HashMap<u32, RegionRects>,
     surfaces: HashMap<u32, SurfaceState>,
     subsurfaces: HashMap<u32, SubsurfaceState>,
     surface_to_subsurface: HashMap<u32, u32>,
@@ -1597,12 +1749,15 @@ struct WaylandClient {
 
 impl WaylandClient {
     fn new(stream: UnixStream, bridge: Arc<SharedHostBridge>) -> io::Result<Self> {
+        let peer_pid = unix_peer_pid(stream.as_raw_fd());
         let mut objects = HashMap::new();
         objects.insert(1, ObjKind::Display);
         let host_events = Arc::new(ClientEventQueue::new()?);
         bridge.register_client(&host_events);
         Ok(Self {
             stream,
+            peer_pid,
+            force_disconnect: false,
             bridge,
             host_events,
             start_time: Instant::now(),
@@ -1610,6 +1765,7 @@ impl WaylandClient {
             objects,
             pools: HashMap::new(),
             buffers: HashMap::new(),
+            regions: HashMap::new(),
             surfaces: HashMap::new(),
             subsurfaces: HashMap::new(),
             surface_to_subsurface: HashMap::new(),
@@ -1774,7 +1930,7 @@ impl WaylandClient {
 
             if (pfds[1].revents & libc::POLLIN) != 0 {
                 for ev in self.host_events.drain() {
-                    if self.handle_host_event(ev).is_err() {
+                    if self.handle_host_event(ev).is_err() || self.force_disconnect {
                         self.cleanup_windows();
                         return;
                     }
@@ -1984,12 +2140,48 @@ impl WaylandClient {
             (ObjKind::Compositor, 1) => {
                 let reg_id = r.u32()?;
                 self.insert_obj(reg_id, ObjKind::Region)?;
+                self.regions.insert(reg_id, Vec::new());
             }
 
             // wl_region
             (ObjKind::Region, 0) => {
+                self.regions.remove(&obj_id);
                 self.objects.remove(&obj_id);
                 self.send_delete_id(obj_id)?;
+            }
+            (ObjKind::Region, 1) => {
+                // add(x, y, width, height)
+                let x = r.i32()?;
+                let y = r.i32()?;
+                let w = r.i32()?;
+                let h = r.i32()?;
+                if w > 0
+                    && h > 0
+                    && let Some(rects) = self.regions.get_mut(&obj_id)
+                    && rects.len() < MAX_REGION_RECTS
+                {
+                    rects.push((x, y, w, h));
+                }
+            }
+            (ObjKind::Region, 2) => {
+                // subtract(x, y, width, height): drop any rect completely covered by (x,y,w,h)
+                let sx = r.i32()?;
+                let sy = r.i32()?;
+                let sw = r.i32()?;
+                let sh = r.i32()?;
+                if sw > 0
+                    && sh > 0
+                    && let Some(rects) = self.regions.get_mut(&obj_id)
+                {
+                    let sx2 = sx.saturating_add(sw);
+                    let sy2 = sy.saturating_add(sh);
+                    rects.retain(|&(rx, ry, rw, rh)| {
+                        !(rx >= sx
+                            && ry >= sy
+                            && rx.saturating_add(rw) <= sx2
+                            && ry.saturating_add(rh) <= sy2)
+                    });
+                }
             }
 
             // wl_shm.create_pool
@@ -2124,6 +2316,12 @@ impl WaylandClient {
 
             // wl_surface
             (ObjKind::Surface, 0) => {
+                if self.focused_ptr_surface == Some(obj_id) {
+                    self.focused_ptr_surface = None;
+                }
+                if self.focused_kb_surface == Some(obj_id) {
+                    self.focused_kb_surface = None;
+                }
                 self.surfaces.remove(&obj_id);
                 if let Some(sub_id) = self.surface_to_subsurface.remove(&obj_id)
                     && let Some(sub) = self.subsurfaces.remove(&sub_id)
@@ -2164,6 +2362,18 @@ impl WaylandClient {
                     && surf.pending_frame_cbs.len() < MAX_PENDING_FRAME_CBS
                 {
                     surf.pending_frame_cbs.push(cb_id);
+                }
+            }
+            (ObjKind::Surface, 5) => {
+                // set_input_region(region: object) — 0 means infinite (default full surface)
+                let reg_id = r.u32()?;
+                let region_val = if reg_id == 0 {
+                    None
+                } else {
+                    Some(self.regions.get(&reg_id).cloned().unwrap_or_default())
+                };
+                if let Some(surf) = self.surfaces.get_mut(&obj_id) {
+                    surf.pending_input_region = Some(region_val);
                 }
             }
             (ObjKind::Surface, 6) => {
@@ -2292,6 +2502,7 @@ impl WaylandClient {
                         pending_frame_cbs: Vec::new(),
                         pending_acks: 0,
                         awaiting_ack: None,
+                        close_requested_count: 0,
                         title: String::from("Linux App"),
                         app_id: String::new(),
                     },
@@ -2316,11 +2527,7 @@ impl WaylandClient {
                 let pos = self.positioners.get(&pos_id).copied().unwrap_or_default();
                 let pw = if pos.width > 0 { pos.width } else { 200 };
                 let ph = if pos.height > 0 { pos.height } else { 150 };
-                let mut px = pos.anchor_x.saturating_add(pos.offset_x);
-                let mut py = pos
-                    .anchor_y
-                    .saturating_add(pos.anchor_h)
-                    .saturating_add(pos.offset_y);
+                let (mut px, mut py) = compute_positioner_origin(&pos, pw, ph);
                 // Keep constrained popups (e.g. right-click context menus) inside the toplevel window.
                 if pos.constraint_adjustment != 0
                     && let Some(tl_id) = self.find_toplevel_for_xdg_surface(parent_xs)
@@ -2552,6 +2759,9 @@ impl WaylandClient {
                     self.translate_surface_damage(tl_id, sub.surface_id, &rects)
                 });
                 if let Some(sub) = self.subsurfaces.remove(&obj_id) {
+                    if self.focused_ptr_surface == Some(sub.surface_id) {
+                        self.focused_ptr_surface = None;
+                    }
                     self.surface_to_subsurface.remove(&sub.surface_id);
                     if let Some(ch) = self.surface_children.get_mut(&sub.parent_id) {
                         ch.retain(|&id| id != obj_id);
@@ -3303,6 +3513,9 @@ impl WaylandClient {
             let pb = surf.pending_buffer.take();
             let dmg = std::mem::take(&mut surf.pending_damage);
             let cbs = std::mem::take(&mut surf.pending_frame_cbs);
+            if let Some(reg) = surf.pending_input_region.take() {
+                surf.input_region = reg;
+            }
             (pb, dmg, cbs, surf.xdg_surface_id)
         };
 
@@ -3424,8 +3637,26 @@ impl WaylandClient {
         Ok(())
     }
 
+    fn surface_accepts_input(&self, surf_id: u32, local_x: f32, local_y: f32) -> bool {
+        let Some(surf) = self.surfaces.get(&surf_id) else {
+            return false;
+        };
+        let Some(rects) = surf.input_region.as_deref() else {
+            return true;
+        };
+        rects.iter().any(|&(rx, ry, rw, rh)| {
+            rw > 0
+                && rh > 0
+                && local_x >= rx as f32
+                && local_x < (rx.saturating_add(rw)) as f32
+                && local_y >= ry as f32
+                && local_y < (ry.saturating_add(rh)) as f32
+        })
+    }
+
     /// Hit-test a pointer position `(wx, wy)` in window coordinates against topmost open
-    /// popups first, falling back to the toplevel root surface.
+    /// popups first, then interactive child `wl_subsurface`s (e.g. Chrome's "Restore pages?"
+    /// bubble), falling back to the toplevel root surface.
     /// Returns `(target_surface_id, surface_local_x, surface_local_y, hit_popup_id)`.
     fn hit_test_pointer(
         &self,
@@ -3436,6 +3667,7 @@ impl WaylandClient {
         let &tl_id = self.window_to_toplevel.get(&window_id)?;
         let tl = self.toplevels.get(&tl_id)?;
 
+        // 1. Check topmost open xdg_popups (and any child subsurfaces they own).
         for &pop_id in self.popup_order.iter().rev() {
             let Some(pop) = self.popups.get(&pop_id) else {
                 continue;
@@ -3443,13 +3675,42 @@ impl WaylandClient {
             if self.find_toplevel_for_xdg_surface(pop.xdg_surface_id) != Some(tl_id) {
                 continue;
             }
-            let Some(frame) = self
+            let (surf_ox, surf_oy) = self.popup_surface_window_origin(pop_id);
+            let mut pop_subs = Vec::new();
+            self.collect_subsurface_layers(pop.surface_id, surf_ox, surf_oy, 1, &mut pop_subs);
+            for &(sub_surf_id, sub_ox, sub_oy) in pop_subs.iter().rev() {
+                if let Some(sf) = self
+                    .surfaces
+                    .get(&sub_surf_id)
+                    .and_then(|s| s.last_frame.as_ref())
+                {
+                    let lx = wx - sub_ox as f32;
+                    let ly = wy - sub_oy as f32;
+                    if lx >= 0.0
+                        && lx < sf.width as f32
+                        && ly >= 0.0
+                        && ly < sf.height as f32
+                        && self.surface_accepts_input(sub_surf_id, lx, ly)
+                    {
+                        return Some((sub_surf_id, lx, ly, Some(pop_id)));
+                    }
+                }
+            }
+
+            let root_frame = self
                 .surfaces
                 .get(&pop.surface_id)
-                .and_then(|s| s.last_frame.as_ref())
-            else {
+                .and_then(|s| s.last_frame.as_ref());
+            let has_any_frame = root_frame.is_some()
+                || pop_subs.iter().any(|&(sid, _, _)| {
+                    self.surfaces
+                        .get(&sid)
+                        .and_then(|s| s.last_frame.as_ref())
+                        .is_some()
+                });
+            if !has_any_frame {
                 continue;
-            };
+            }
             let (win_x, win_y) = self.xdg_surface_window_origin(pop.xdg_surface_id);
             let (vis_w, vis_h) = match self
                 .xdg_surfaces
@@ -3457,24 +3718,50 @@ impl WaylandClient {
                 .and_then(|xs| xs.window_geometry)
             {
                 Some((_, _, gw, gh)) if gw > 0 && gh > 0 => (gw as i32, gh as i32),
-                _ => (frame.width as i32, frame.height as i32),
+                _ => match root_frame {
+                    Some(frame) => (frame.width as i32, frame.height as i32),
+                    None => continue,
+                },
             };
             if wx >= win_x as f32
                 && wx < (win_x + vis_w) as f32
                 && wy >= win_y as f32
                 && wy < (win_y + vis_h) as f32
             {
-                let (surf_ox, surf_oy) = self.popup_surface_window_origin(pop_id);
-                return Some((
-                    pop.surface_id,
-                    wx - surf_ox as f32,
-                    wy - surf_oy as f32,
-                    Some(pop_id),
-                ));
+                let lx = wx - surf_ox as f32;
+                let ly = wy - surf_oy as f32;
+                if self.surface_accepts_input(pop.surface_id, lx, ly) {
+                    return Some((pop.surface_id, lx, ly, Some(pop_id)));
+                }
             }
         }
 
+        // 2. Check interactive child wl_subsurfaces of the toplevel (topmost first).
+        // Chrome renders modeless bubbles ("Restore pages?", bookmarks, downloads, extensions)
+        // as child wl_subsurfaces positioned over the main window surface.
         let (ox, oy) = self.window_geometry_offset(window_id);
+        let mut sub_layers = Vec::new();
+        self.collect_subsurface_layers(tl.surface_id, -(ox as i32), -(oy as i32), 1, &mut sub_layers);
+        for &(sub_surf_id, sub_wx, sub_wy) in sub_layers.iter().rev() {
+            let Some(sf) = self
+                .surfaces
+                .get(&sub_surf_id)
+                .and_then(|s| s.last_frame.as_ref())
+            else {
+                continue;
+            };
+            let lx = wx - sub_wx as f32;
+            let ly = wy - sub_wy as f32;
+            if lx >= 0.0
+                && lx < sf.width as f32
+                && ly >= 0.0
+                && ly < sf.height as f32
+                && self.surface_accepts_input(sub_surf_id, lx, ly)
+            {
+                return Some((sub_surf_id, lx, ly, None));
+            }
+        }
+
         Some((tl.surface_id, wx + ox, wy + oy, None))
     }
 
@@ -3561,8 +3848,34 @@ impl WaylandClient {
             }
             GuiHostMsg::WindowClose { window_id } => {
                 if let Some(&tl_id) = self.window_to_toplevel.get(&window_id) {
+                    let count = if let Some(tl) = self.toplevels.get_mut(&tl_id) {
+                        tl.close_requested_count = tl.close_requested_count.saturating_add(1);
+                        tl.close_requested_count
+                    } else {
+                        1
+                    };
                     let close = WlMsgWriter::new(tl_id, 1);
-                    self.send_wl(close.finish())?;
+                    let _ = self.send_wl(close.finish());
+                    // On a repeated close request (host force-closed the BWindow because the
+                    // client ignored or hung on the first xdg_toplevel.close), tear down the
+                    // window and terminate the client process cleanly if no windows remain.
+                    if count >= 2 {
+                        if let Some(tl) = self.toplevels.remove(&tl_id) {
+                            self.window_to_toplevel.remove(&tl.window_id);
+                            self.bridge.unregister_window(tl.window_id);
+                            if tl.created_on_host {
+                                let _ = self.bridge.send(GuiGuestMsg::WindowDestroy {
+                                    window_id: tl.window_id,
+                                });
+                            }
+                        }
+                        if self.toplevels.is_empty() {
+                            if let Some(pid) = self.peer_pid {
+                                terminate_peer_process(pid);
+                            }
+                            self.force_disconnect = true;
+                        }
+                    }
                 }
             }
             GuiHostMsg::PointerEnter { window_id, x, y } => {
@@ -6123,5 +6436,296 @@ mod tests {
         bridge.set_clipboard_from_host("Newer RenkuOS Copy".into());
         assert!(!bridge.set_clipboard_from_client(&origin, b"Stale Linux Copy", stale_epoch));
         assert_eq!(bridge.current_clipboard().1, "Newer RenkuOS Copy");
+    }
+
+    #[test]
+    fn test_positioner_anchor_gravity_and_subsurface_bubble_hit_testing() {
+        // 1. Verify xdg_positioner anchor=BOTTOM_RIGHT(8) + gravity=BOTTOM_LEFT(6) + offset.
+        let pos = XdgPositionerState {
+            width: 320,
+            height: 140,
+            anchor_x: 1000,
+            anchor_y: 40,
+            anchor_w: 32,
+            anchor_h: 28,
+            anchor: 8,  // bottom_right -> (1032, 68)
+            gravity: 6, // bottom_left  -> (1032 - 320, 68) = (712, 68)
+            constraint_adjustment: 0,
+            offset_x: -4,
+            offset_y: 2,
+        };
+        assert_eq!(compute_positioner_origin(&pos, 320, 140), (708, 70));
+
+        // 2. End-to-end Chrome-style wl_subsurface bubble ("Restore pages?") hit testing
+        //    + empty input_region pass-through + repeated WindowClose force-disconnect.
+        let tmp_dir = std::env::temp_dir().join(format!("rsl-wl-bubble-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let host_sock = tmp_dir.join("host.sock");
+        let wl_sock = tmp_dir.join("wayland-0");
+        let host_listener = UnixListener::bind(&host_sock).unwrap();
+
+        let host_thread = thread::spawn(move || {
+            let (mut conn, _) = host_listener.accept().unwrap();
+            let _ = read_gui_guest_msg(&mut conn).unwrap(); // Hello
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::HelloAck {
+                    version: GUI_PROTOCOL_VERSION,
+                    ok: true,
+                    screen_width: 1280,
+                    screen_height: 800,
+                },
+            )
+            .unwrap();
+            let wid = loop {
+                if let GuiGuestMsg::WindowCreate { window_id, .. } =
+                    read_gui_guest_msg(&mut conn).unwrap()
+                {
+                    break window_id;
+                }
+            };
+            // Wait for the bubble subsurface frame to be presented.
+            let _ = read_gui_guest_msg(&mut conn).unwrap();
+
+            // Click inside the interactive bubble subsurface:
+            // toplevel crop=(16, 10), bubble positioned at (216, 60) -> window coords (200, 50), size 100x50.
+            // Window coords (225, 65) -> bubble-local (25, 15).
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::PointerMotion {
+                    window_id: wid,
+                    x: 225.0,
+                    y: 65.0,
+                },
+            )
+            .unwrap();
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::PointerButton {
+                    window_id: wid,
+                    button: BTN_LEFT,
+                    pressed: true,
+                },
+            )
+            .unwrap();
+
+            // Click on the pass-through overlay (empty input_region) at window coords (30, 30) ->
+            // must pass through to root toplevel surface (46, 40)!
+            write_gui_host_msg(
+                &mut conn,
+                &GuiHostMsg::PointerMotion {
+                    window_id: wid,
+                    x: 30.0,
+                    y: 30.0,
+                },
+            )
+            .unwrap();
+
+            // Two consecutive WindowClose requests must force-destroy the window.
+            write_gui_host_msg(&mut conn, &GuiHostMsg::WindowClose { window_id: wid }).unwrap();
+            write_gui_host_msg(&mut conn, &GuiHostMsg::WindowClose { window_id: wid }).unwrap();
+
+            let mut got_destroy = false;
+            for _ in 0..8 {
+                match read_gui_guest_msg(&mut conn) {
+                    Ok(GuiGuestMsg::WindowDestroy { window_id }) if window_id == wid => {
+                        got_destroy = true;
+                        break;
+                    }
+                    Ok(_) => continue,
+                    Err(_) => break,
+                }
+            }
+            assert!(got_destroy, "repeated WindowClose must emit WindowDestroy");
+        });
+
+        let bridge = WaylandBridge::start(wl_sock.clone(), GuiHostEndpoint::Unix(host_sock)).unwrap();
+        let client = UnixStream::connect(&wl_sock).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let cfd = client.as_raw_fd();
+
+        // Bind compositor(3), shm(4), xdg_wm_base(5), seat(6), subcompositor(7), pointer(8)
+        let mut reg = WlMsgWriter::new(1, 1);
+        reg.u32(2);
+        send_with_opt_fd(cfd, &reg.finish(), None).unwrap();
+        for (glob, id, iface, ver) in [
+            (GLOBAL_COMPOSITOR, 3u32, "wl_compositor", 4u32),
+            (GLOBAL_SHM, 4, "wl_shm", 1),
+            (GLOBAL_XDG_WM_BASE, 5, "xdg_wm_base", 2),
+            (GLOBAL_SEAT, 6, "wl_seat", 5),
+            (GLOBAL_SUBCOMPOSITOR, 7, "wl_subcompositor", 1),
+        ] {
+            let mut b = WlMsgWriter::new(2, 0);
+            b.u32(glob).string(iface).u32(ver).u32(id);
+            send_with_opt_fd(cfd, &b.finish(), None).unwrap();
+        }
+        let mut gp = WlMsgWriter::new(6, 0);
+        gp.u32(8);
+        send_with_opt_fd(cfd, &gp.finish(), None).unwrap();
+
+        // Create SHM pool (400x200 root + 100x50 bubble + 60x60 overlay)
+        let pool_path = tmp_dir.join("shm.bin");
+        let root_bytes = 400 * 200 * 4;
+        let bubble_bytes = 100 * 50 * 4;
+        let overlay_bytes = 60 * 60 * 4;
+        fs::write(&pool_path, vec![0xFFu8; root_bytes + bubble_bytes + overlay_bytes]).unwrap();
+        let pool_file = fs::File::open(&pool_path).unwrap();
+        let mut cp = WlMsgWriter::new(4, 0);
+        cp.u32(9)
+            .i32((root_bytes + bubble_bytes + overlay_bytes) as i32);
+        send_with_opt_fd(cfd, &cp.finish(), Some(pool_file.as_raw_fd())).unwrap();
+
+        // Buffers: 10 (root 400x200), 11 (bubble 100x50), 12 (overlay 60x60)
+        for (bid, off, w, h) in [
+            (10u32, 0i32, 400i32, 200i32),
+            (11, root_bytes as i32, 100, 50),
+            (12, (root_bytes + bubble_bytes) as i32, 60, 60),
+        ] {
+            let mut cb = WlMsgWriter::new(9, 0);
+            cb.u32(bid).i32(off).i32(w).i32(h).i32(w * 4).u32(WL_SHM_FORMAT_XRGB8888);
+            send_with_opt_fd(cfd, &cb.finish(), None).unwrap();
+        }
+
+        // Surfaces: 13 (root), 14 (interactive bubble), 15 (pass-through overlay)
+        for sid in [13u32, 14, 15] {
+            let mut cs = WlMsgWriter::new(3, 0);
+            cs.u32(sid);
+            send_with_opt_fd(cfd, &cs.finish(), None).unwrap();
+        }
+        // Empty wl_region(16) -> set_input_region on overlay surface 15
+        let mut cr = WlMsgWriter::new(3, 1);
+        cr.u32(16);
+        send_with_opt_fd(cfd, &cr.finish(), None).unwrap();
+        let mut sir = WlMsgWriter::new(15, 5);
+        sir.u32(16);
+        send_with_opt_fd(cfd, &sir.finish(), None).unwrap();
+
+        // xdg_surface(17) + xdg_toplevel(18) on root surface 13 with window_geometry(16, 10, 368, 180)
+        let mut gxs = WlMsgWriter::new(5, 2);
+        gxs.u32(17).u32(13);
+        send_with_opt_fd(cfd, &gxs.finish(), None).unwrap();
+        let mut gtl = WlMsgWriter::new(17, 1);
+        gtl.u32(18);
+        send_with_opt_fd(cfd, &gtl.finish(), None).unwrap();
+        let mut wg = WlMsgWriter::new(17, 3);
+        wg.i32(16).i32(10).i32(368).i32(180);
+        send_with_opt_fd(cfd, &wg.finish(), None).unwrap();
+
+        // Subsurface 19 (bubble surf 14 -> parent 13 at 216, 60) & 20 (overlay surf 15 -> parent 13 at 16, 10)
+        for (sub_id, surf_id, sx, sy) in [(19u32, 14u32, 216i32, 60i32), (20, 15, 16, 10)] {
+            let mut gs = WlMsgWriter::new(7, 1);
+            gs.u32(sub_id).u32(surf_id).u32(13);
+            send_with_opt_fd(cfd, &gs.finish(), None).unwrap();
+            let mut sp = WlMsgWriter::new(sub_id, 1);
+            sp.i32(sx).i32(sy);
+            send_with_opt_fd(cfd, &sp.finish(), None).unwrap();
+        }
+
+        // Attach & commit overlay(15), bubble(14), then root(13)
+        for (sid, bid) in [(15u32, 12u32), (14, 11), (13, 10)] {
+            let mut at = WlMsgWriter::new(sid, 1);
+            at.u32(bid).i32(0).i32(0);
+            send_with_opt_fd(cfd, &at.finish(), None).unwrap();
+            send_with_opt_fd(cfd, &WlMsgWriter::new(sid, 6).finish(), None).unwrap();
+        }
+
+        // Collect Wayland events until socket closes on 2nd WindowClose
+        let mut entered_bubble = false;
+        let mut entered_root_passthrough = false;
+        let mut got_bubble_click = false;
+        let mut rx = Vec::new();
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = recv_with_fds(cfd, &mut buf, &mut VecDeque::new()) {
+            if n == 0 {
+                break;
+            }
+            rx.extend_from_slice(&buf[..n]);
+            while rx.len() >= 8 {
+                let obj = u32::from_le_bytes(rx[0..4].try_into().unwrap());
+                let word = u32::from_le_bytes(rx[4..8].try_into().unwrap());
+                let op = (word & 0xffff) as u16;
+                let sz = (word >> 16) as usize;
+                if rx.len() < sz {
+                    break;
+                }
+                let msg: Vec<u8> = rx.drain(..sz).collect();
+                if obj == 8 && op == 0 && msg.len() >= 24 {
+                    // wl_pointer.enter(serial, surface, x_fixed, y_fixed)
+                    let surf = u32::from_le_bytes(msg[12..16].try_into().unwrap());
+                    let fx = i32::from_le_bytes(msg[16..20].try_into().unwrap()) / 256;
+                    let fy = i32::from_le_bytes(msg[20..24].try_into().unwrap()) / 256;
+                    if surf == 14 && fx == 25 && fy == 15 {
+                        entered_bubble = true;
+                    }
+                    if surf == 13 && fx == 46 && fy == 40 {
+                        entered_root_passthrough = true;
+                    }
+                } else if obj == 8 && op == 3 && entered_bubble {
+                    got_bubble_click = true;
+                }
+            }
+        }
+
+        host_thread.join().unwrap();
+        drop(bridge);
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        assert!(entered_bubble, "pointer must enter wl_subsurface bubble at exact local (25, 15)");
+        assert!(got_bubble_click, "click must be delivered to wl_subsurface bubble");
+        assert!(
+            entered_root_passthrough,
+            "empty input_region overlay subsurface must pass pointer events to root surface"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_terminate_peer_process_sigterm_and_pidfd_sigkill_escalation() {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        use std::process::{Command, Stdio};
+
+        // 1. Normal process exits cleanly on SIGTERM.
+        let mut normal = Command::new("/bin/sh");
+        normal
+            .args(["-c", "sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        unsafe {
+            normal.pre_exec(|| {
+                let _ = libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
+        let mut child1 = normal.spawn().unwrap();
+        let pid1 = child1.id() as i32;
+        terminate_peer_process_with_grace(pid1, Duration::from_millis(500));
+        let st1 = child1.wait().unwrap();
+        assert_eq!(st1.signal(), Some(libc::SIGTERM));
+
+        // 2. Wedged process ignoring SIGTERM is escalated cleanly via pidfd_send_signal(SIGKILL).
+        let mut wedged = Command::new("/bin/sh");
+        wedged
+            .args(["-c", "trap '' TERM; echo ready; sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        unsafe {
+            wedged.pre_exec(|| {
+                let _ = libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
+        let mut child2 = wedged.spawn().unwrap();
+        // Wait until shell has installed the SIGTERM trap before signaling.
+        let mut ready_buf = [0u8; 16];
+        let _ = child2.stdout.as_mut().unwrap().read(&mut ready_buf);
+        let pid2 = child2.id() as i32;
+        terminate_peer_process_with_grace(pid2, Duration::from_millis(150));
+        let st2 = child2.wait().unwrap();
+        assert_eq!(st2.signal(), Some(libc::SIGKILL));
     }
 }

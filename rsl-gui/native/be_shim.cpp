@@ -1451,6 +1451,7 @@ public:
     RslAudioPlayer() : ring_(kRingSize, 0) {}
 
     ~RslAudioPlayer() {
+        stopping_.store(true, std::memory_order_release);
         std::lock_guard<std::mutex> plock(player_mu_);
         StopPlayerLocked();
     }
@@ -1466,23 +1467,42 @@ public:
         if (player_ == nullptr) {
             ConfigureLocked(rate_, channels_);
         }
-        std::lock_guard<std::mutex> lock(mu_);
-        size_t avail = kRingSize - count_;
-        size_t to_write = std::min(len, avail);
-        if (to_write == 0) return;
-        size_t first = std::min(to_write, kRingSize - wpos_);
-        std::memcpy(ring_.data() + wpos_, data, first);
-        if (to_write > first) {
-            std::memcpy(ring_.data(), data + first, to_write - first);
+        if (player_ == nullptr) return;
+
+        size_t offset = 0;
+        int wait_iters = 0;
+        while (offset < len && !stopping_.load(std::memory_order_acquire)) {
+            size_t wrote = 0;
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                size_t avail = kRingSize - count_;
+                size_t to_write = std::min(len - offset, avail);
+                if (to_write > 0) {
+                    size_t first = std::min(to_write, kRingSize - wpos_);
+                    std::memcpy(ring_.data() + wpos_, data + offset, first);
+                    if (to_write > first) {
+                        std::memcpy(ring_.data(), data + offset + first, to_write - first);
+                    }
+                    wpos_ = (wpos_ + to_write) % kRingSize;
+                    count_ += to_write;
+                    wrote = to_write;
+                }
+            }
+            if (wrote > 0) {
+                offset += wrote;
+                wait_iters = 0;
+            } else {
+                // Pace unthrottled ALSA/raw writers to hardware playback speed without hanging.
+                if (++wait_iters > 50) break;
+                snooze(5000);
+            }
         }
-        wpos_ = (wpos_ + to_write) % kRingSize;
-        count_ += to_write;
     }
 
     void Flush() {
         std::lock_guard<std::mutex> plock(player_mu_);
-        // Wait briefly for buffered samples to drain (up to 400ms), then stop to save CPU.
-        for (int i = 0; i < 20; ++i) {
+        // Wait briefly for buffered samples to drain (up to 1.2s), then stop to save CPU.
+        for (int i = 0; i < 60 && !stopping_.load(std::memory_order_acquire); ++i) {
             size_t rem = 0;
             {
                 std::lock_guard<std::mutex> lock(mu_);
@@ -1516,15 +1536,21 @@ private:
         fmt.channel_count = ch;
         fmt.format = media_raw_audio_format::B_AUDIO_SHORT;
         fmt.byte_order = B_MEDIA_LITTLE_ENDIAN;
-        fmt.buffer_size = 4096;
 
         auto* p = new BSoundPlayer(&fmt, "RSL Audio", &RslAudioPlayer::PlayCallback, nullptr, this);
-        if (p->InitCheck() != B_OK) {
+        status_t init_err = p->InitCheck();
+        if (init_err != B_OK) {
+            std::fprintf(stderr, "rsl-gui: BSoundPlayer::InitCheck failed (%d)\n",
+                         static_cast<int>(init_err));
             delete p;
             return;
         }
+        p->SetVolume(1.0f);
         p->SetHasData(true);
-        if (p->Start() != B_OK) {
+        status_t start_err = p->Start();
+        if (start_err != B_OK) {
+            std::fprintf(stderr, "rsl-gui: BSoundPlayer::Start failed (%d)\n",
+                         static_cast<int>(start_err));
             delete p;
             return;
         }
@@ -1563,6 +1589,7 @@ private:
         }
     }
 
+    std::atomic<bool> stopping_{false};
     std::mutex player_mu_;
     BSoundPlayer* player_ = nullptr;
     std::mutex mu_;
