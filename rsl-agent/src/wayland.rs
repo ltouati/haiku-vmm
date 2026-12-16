@@ -18,8 +18,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rsl_proto::gui::{
-    GUI_PROTOCOL_VERSION, GuiGuestMsg, GuiHostMsg, MAX_GUI_CLIPBOARD_LEN, MAX_GUI_DIM,
-    read_gui_host_msg, write_gui_guest_msg,
+    GUI_PROTOCOL_VERSION, GuiGuestMsg, GuiHostMsg, MAX_GUI_APP_ID_LEN, MAX_GUI_CLIPBOARD_LEN,
+    MAX_GUI_DIM, MAX_GUI_ICON_BYTES, PNG_SIGNATURE, read_gui_host_msg, write_gui_guest_msg,
 };
 
 pub const DEFAULT_XDG_RUNTIME_DIR: &str = "/run/user/0";
@@ -474,6 +474,7 @@ struct OutboundQueue {
 fn msg_frame_bytes(msg: &GuiGuestMsg) -> usize {
     match msg {
         GuiGuestMsg::WindowFrame { pixels, .. } => pixels.len(),
+        GuiGuestMsg::WindowIcon { png_bytes, .. } => png_bytes.len(),
         _ => 0,
     }
 }
@@ -1243,6 +1244,176 @@ struct XdgToplevelState {
     close_requested_count: u32,
     title: String,
     app_id: String,
+    icon_sent: bool,
+}
+
+const MAX_DESKTOP_FILE_BYTES: u64 = 64 * 1024;
+
+fn is_safe_icon_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.starts_with('.')
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
+}
+
+fn read_valid_png(path: &Path) -> Option<Vec<u8>> {
+    let file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() < PNG_SIGNATURE.len() as u64 {
+        return None;
+    }
+    if meta.len() > MAX_GUI_ICON_BYTES as u64 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_GUI_ICON_BYTES));
+    file.take((MAX_GUI_ICON_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() < PNG_SIGNATURE.len() || bytes.len() > MAX_GUI_ICON_BYTES {
+        return None;
+    }
+    if &bytes[..PNG_SIGNATURE.len()] != PNG_SIGNATURE {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn parse_desktop_icon_entry(path: &Path) -> Option<String> {
+    let file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(MAX_DESKTOP_FILE_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
+    let mut in_desktop_entry = false;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_desktop_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if in_desktop_entry && let Some(val) = line.strip_prefix("Icon=") {
+            let icon = val.trim();
+            if !icon.is_empty() && icon.len() <= 256 && !icon.contains('\0') {
+                return Some(icon.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn is_allowed_abs_icon_path(icon_path: &str) -> bool {
+    let allowed_prefix = icon_path.starts_with("/usr/share/")
+        || icon_path.starts_with("/usr/local/share/")
+        || icon_path.starts_with("/opt/");
+    if !allowed_prefix || icon_path.contains("..") || icon_path.contains('\0') {
+        return false;
+    }
+    icon_path
+        .rsplit('.')
+        .next()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+}
+
+fn push_unique_token(list: &mut Vec<String>, token: &str) {
+    let trimmed = token
+        .strip_suffix(".png")
+        .or_else(|| token.strip_suffix(".PNG"))
+        .unwrap_or(token);
+    if is_safe_icon_token(trimmed) && !list.iter().any(|existing| existing == trimmed) {
+        list.push(trimmed.to_owned());
+    }
+}
+
+fn resolve_app_icon_png_in_root(root: &Path, raw_app_id: &str) -> Option<Vec<u8>> {
+    let base_id = raw_app_id
+        .trim()
+        .strip_suffix(".desktop")
+        .unwrap_or(raw_app_id.trim());
+    if !is_safe_icon_token(base_id) {
+        return None;
+    }
+
+    let mut icon_tokens: Vec<String> = Vec::new();
+    let lower_id = base_id.to_ascii_lowercase();
+    let desktop_dirs = [
+        root.join("usr/share/applications"),
+        root.join("usr/local/share/applications"),
+    ];
+    let mut desktop_names = vec![format!("{base_id}.desktop")];
+    if lower_id != base_id {
+        desktop_names.push(format!("{lower_id}.desktop"));
+    }
+
+    'desktop_lookup: for dir in &desktop_dirs {
+        for fname in &desktop_names {
+            if let Some(icon_val) = parse_desktop_icon_entry(&dir.join(fname)) {
+                if icon_val.starts_with('/') {
+                    if is_allowed_abs_icon_path(&icon_val)
+                        && let Some(png) = read_valid_png(&root.join(icon_val.trim_start_matches('/')))
+                    {
+                        return Some(png);
+                    }
+                } else {
+                    push_unique_token(&mut icon_tokens, &icon_val);
+                }
+                break 'desktop_lookup;
+            }
+        }
+    }
+
+    push_unique_token(&mut icon_tokens, base_id);
+    if lower_id != base_id {
+        push_unique_token(&mut icon_tokens, &lower_id);
+    }
+    if let Some(last_seg) = base_id.rsplit('.').next()
+        && last_seg != base_id
+    {
+        push_unique_token(&mut icon_tokens, last_seg);
+        let last_lower = last_seg.to_ascii_lowercase();
+        if last_lower != last_seg {
+            push_unique_token(&mut icon_tokens, &last_lower);
+        }
+    }
+
+    const SIZES: [&str; 7] = [
+        "48x48", "64x64", "32x32", "128x128", "24x24", "16x16", "256x256",
+    ];
+    let icon_roots = [
+        root.join("usr/share/icons/hicolor"),
+        root.join("usr/local/share/icons/hicolor"),
+    ];
+
+    for token in &icon_tokens {
+        let filename = format!("{token}.png");
+        for icon_root in &icon_roots {
+            for size in SIZES {
+                let candidate = icon_root.join(size).join("apps").join(&filename);
+                if let Some(png) = read_valid_png(&candidate) {
+                    return Some(png);
+                }
+            }
+        }
+        for fallback_dir in [root.join("usr/share/pixmaps"), root.join("usr/share/icons")] {
+            let candidate = fallback_dir.join(&filename);
+            if let Some(png) = read_valid_png(&candidate) {
+                return Some(png);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_app_icon_png(app_id: &str) -> Option<Vec<u8>> {
+    resolve_app_icon_png_in_root(Path::new("/"), app_id)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2505,6 +2676,7 @@ impl WaylandClient {
                         close_requested_count: 0,
                         title: String::from("Linux App"),
                         app_id: String::new(),
+                        icon_sent: false,
                     },
                 );
                 self.window_to_toplevel.insert(wid, tl_id);
@@ -2616,8 +2788,18 @@ impl WaylandClient {
             (ObjKind::XdgToplevel, 3) => {
                 // set_app_id
                 let app_id = r.string()?;
-                if let Some(tl) = self.toplevels.get_mut(&obj_id) {
-                    tl.app_id = app_id;
+                let should_send_icon = if let Some(tl) = self.toplevels.get_mut(&obj_id) {
+                    let changed = tl.app_id != app_id;
+                    if changed {
+                        tl.app_id = app_id;
+                        tl.icon_sent = false;
+                    }
+                    tl.created_on_host && !tl.icon_sent && !tl.app_id.is_empty()
+                } else {
+                    false
+                };
+                if should_send_icon {
+                    self.send_window_icon_if_available(obj_id);
                 }
             }
 
@@ -3432,6 +3614,30 @@ impl WaylandClient {
         };
         if let Some(msg) = create_msg {
             let _ = self.bridge.send(msg);
+            self.send_window_icon_if_available(tl_id);
+        }
+    }
+
+    fn send_window_icon_if_available(&mut self, tl_id: u32) {
+        let lookup = self.toplevels.get_mut(&tl_id).and_then(|tl| {
+            if !tl.created_on_host || tl.icon_sent || tl.app_id.is_empty() {
+                return None;
+            }
+            tl.icon_sent = true;
+            Some((tl.window_id, tl.app_id.clone()))
+        });
+        let Some((window_id, mut app_id)) = lookup else {
+            return;
+        };
+        if let Some(png_bytes) = resolve_app_icon_png(&app_id) {
+            if app_id.len() > MAX_GUI_APP_ID_LEN {
+                app_id.truncate(MAX_GUI_APP_ID_LEN);
+            }
+            let _ = self.bridge.send(GuiGuestMsg::WindowIcon {
+                window_id,
+                app_id,
+                png_bytes,
+            });
         }
     }
 
@@ -6727,5 +6933,66 @@ mod tests {
         terminate_peer_process_with_grace(pid2, Duration::from_millis(150));
         let st2 = child2.wait().unwrap();
         assert_eq!(st2.signal(), Some(libc::SIGKILL));
+    }
+
+    #[test]
+    fn test_resolve_app_icon_png_desktop_hicolor_and_traversal_rejection() {
+        let root = std::env::temp_dir().join(format!(
+            "rsl-icon-test-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let apps_dir = root.join("usr/share/applications");
+        let hicolor_48 = root.join("usr/share/icons/hicolor/48x48/apps");
+        let hicolor_16 = root.join("usr/share/icons/hicolor/16x16/apps");
+        let opt_dir = root.join("opt/demo");
+        fs::create_dir_all(&apps_dir).unwrap();
+        fs::create_dir_all(&hicolor_48).unwrap();
+        fs::create_dir_all(&hicolor_16).unwrap();
+        fs::create_dir_all(&opt_dir).unwrap();
+
+        let png48 = b"\x89PNG\r\n\x1a\n48x48-chrome".to_vec();
+        let png16 = b"\x89PNG\r\n\x1a\n16x16-chrome".to_vec();
+        let png_opt = b"\x89PNG\r\n\x1a\nopt-demo-icon".to_vec();
+
+        fs::write(
+            apps_dir.join("google-chrome.desktop"),
+            "[Desktop Entry]\nName=Google Chrome\nIcon=google-chrome\n",
+        )
+        .unwrap();
+        fs::write(hicolor_48.join("google-chrome.png"), &png48).unwrap();
+        fs::write(hicolor_16.join("google-chrome.png"), &png16).unwrap();
+
+        // Prefers 48x48 over 16x16 via .desktop Icon= lookup.
+        assert_eq!(
+            resolve_app_icon_png_in_root(&root, "google-chrome"),
+            Some(png48.clone())
+        );
+
+        // Absolute icon path inside /opt/ works when valid PNG.
+        fs::write(
+            apps_dir.join("opt-app.desktop"),
+            "[Desktop Entry]\nIcon=/opt/demo/logo.png\n",
+        )
+        .unwrap();
+        fs::write(opt_dir.join("logo.png"), &png_opt).unwrap();
+        assert_eq!(
+            resolve_app_icon_png_in_root(&root, "opt-app"),
+            Some(png_opt)
+        );
+
+        // Rejects path traversal, non-PNG files, and disallowed absolute paths.
+        assert_eq!(resolve_app_icon_png_in_root(&root, "../etc/passwd"), None);
+        assert_eq!(resolve_app_icon_png_in_root(&root, "a/b"), None);
+        fs::write(hicolor_48.join("bad-format.png"), b"not-a-png-header").unwrap();
+        assert_eq!(resolve_app_icon_png_in_root(&root, "bad-format"), None);
+        fs::write(
+            apps_dir.join("evil.desktop"),
+            "[Desktop Entry]\nIcon=/etc/secret.png\n",
+        )
+        .unwrap();
+        assert_eq!(resolve_app_icon_png_in_root(&root, "evil"), None);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

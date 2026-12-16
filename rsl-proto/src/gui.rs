@@ -16,7 +16,10 @@ pub const MAX_GUI_DIM: u32 = 8192;
 pub const MAX_GUI_STRING_LEN: usize = 4096;
 pub const MAX_GUI_KEYMAP_LEN: usize = 256 * 1024;
 pub const MAX_GUI_CLIPBOARD_LEN: usize = 1024 * 1024;
+pub const MAX_GUI_ICON_BYTES: usize = 256 * 1024;
+pub const MAX_GUI_APP_ID_LEN: usize = 256;
 pub const MAX_GUI_FRAME_LEN: usize = 32 * 1024 * 1024 + 64;
+pub const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
 pub const TAG_GUI_HELLO: u8 = 0x01;
 pub const TAG_GUI_WINDOW_CREATE: u8 = 0x02;
@@ -25,6 +28,7 @@ pub const TAG_GUI_WINDOW_FRAME: u8 = 0x04;
 pub const TAG_GUI_WINDOW_DESTROY: u8 = 0x05;
 pub const TAG_GUI_CLIPBOARD_SET: u8 = 0x06;
 pub const TAG_GUI_WINDOW_FRAME_SHM: u8 = 0x07;
+pub const TAG_GUI_WINDOW_ICON: u8 = 0x08;
 
 pub const TAG_GUI_HELLO_ACK: u8 = 0x81;
 pub const TAG_GUI_WINDOW_CONFIGURE: u8 = 0x82;
@@ -92,6 +96,12 @@ pub enum GuiGuestMsg {
         stride: u32,
         shm_offset: u32,
         seq: u32,
+    },
+    /// Application PNG icon bytes resolved in the Linux guest for `window_id` / `app_id`.
+    WindowIcon {
+        window_id: u32,
+        app_id: String,
+        png_bytes: Vec<u8>,
     },
 }
 
@@ -304,6 +314,16 @@ fn validate_frame_geometry(g: FrameGeometry) -> io::Result<()> {
     Ok(())
 }
 
+fn validate_icon_bytes(png_bytes: &[u8]) -> io::Result<()> {
+    if png_bytes.len() < PNG_SIGNATURE.len() || png_bytes.len() > MAX_GUI_ICON_BYTES {
+        return Err(invalid_data("gui icon payload length out of range"));
+    }
+    if &png_bytes[..PNG_SIGNATURE.len()] != PNG_SIGNATURE {
+        return Err(invalid_data("gui icon payload is not a valid PNG"));
+    }
+    Ok(())
+}
+
 /// Encode a `GuiGuestMsg` into its payload bytes (starting with the 1-byte tag).
 pub fn encode_guest_msg(msg: &GuiGuestMsg) -> io::Result<Vec<u8>> {
     let mut out = Vec::with_capacity(64);
@@ -412,6 +432,19 @@ pub fn encode_guest_msg(msg: &GuiGuestMsg) -> io::Result<Vec<u8>> {
             push_u32(&mut out, *stride);
             push_u32(&mut out, *shm_offset);
             push_u32(&mut out, *seq);
+        }
+        GuiGuestMsg::WindowIcon {
+            window_id,
+            app_id,
+            png_bytes,
+        } => {
+            validate_icon_bytes(png_bytes)?;
+            out.reserve(13 + app_id.len() + png_bytes.len());
+            out.push(TAG_GUI_WINDOW_ICON);
+            push_u32(&mut out, *window_id);
+            push_str(&mut out, app_id, MAX_GUI_APP_ID_LEN)?;
+            push_u32(&mut out, png_bytes.len() as u32);
+            out.extend_from_slice(png_bytes);
         }
     }
     if out.len() > MAX_GUI_FRAME_LEN {
@@ -528,6 +561,21 @@ pub fn decode_guest_msg(payload: &[u8]) -> io::Result<GuiGuestMsg> {
                 stride,
                 shm_offset,
                 seq,
+            }
+        }
+        TAG_GUI_WINDOW_ICON => {
+            let window_id = r.read_u32()?;
+            let app_id = r.read_str(MAX_GUI_APP_ID_LEN)?;
+            let png_len = r.read_u32()? as usize;
+            if png_len < PNG_SIGNATURE.len() || png_len > MAX_GUI_ICON_BYTES {
+                return Err(invalid_data("gui icon payload length out of range"));
+            }
+            let png_bytes = r.take(png_len)?.to_vec();
+            validate_icon_bytes(&png_bytes)?;
+            GuiGuestMsg::WindowIcon {
+                window_id,
+                app_id,
+                png_bytes,
             }
         }
         _ => return Err(invalid_data(format!("unknown gui guest tag {tag:#x}"))),
@@ -839,6 +887,11 @@ mod tests {
             GuiGuestMsg::ClipboardSet {
                 text: "hello renku".into(),
             },
+            GuiGuestMsg::WindowIcon {
+                window_id: 7,
+                app_id: "google-chrome".into(),
+                png_bytes: b"\x89PNG\r\n\x1a\nfake-png-body".to_vec(),
+            },
         ];
 
         let mut buf = Vec::new();
@@ -1025,5 +1078,32 @@ mod tests {
             pixels: vec![0; 16],
         };
         assert!(encode_guest_msg(&empty_dmg).is_err());
+
+        // WindowIcon rejects non-PNG header, empty payload, and oversized payload
+        let bad_png = GuiGuestMsg::WindowIcon {
+            window_id: 1,
+            app_id: "google-chrome".into(),
+            png_bytes: b"NOT_A_PNG_DATA".to_vec(),
+        };
+        assert!(encode_guest_msg(&bad_png).is_err());
+
+        let mut oversized_png = PNG_SIGNATURE.to_vec();
+        oversized_png.resize(MAX_GUI_ICON_BYTES + 1, 0);
+        let too_big_icon = GuiGuestMsg::WindowIcon {
+            window_id: 1,
+            app_id: "google-chrome".into(),
+            png_bytes: oversized_png,
+        };
+        assert!(encode_guest_msg(&too_big_icon).is_err());
+
+        // Raw decode rejects malformed PNG signature even with valid length
+        let mut raw_bad_icon = Vec::new();
+        raw_bad_icon.push(TAG_GUI_WINDOW_ICON);
+        raw_bad_icon.extend_from_slice(&1u32.to_le_bytes());
+        raw_bad_icon.extend_from_slice(&4u32.to_le_bytes());
+        raw_bad_icon.extend_from_slice(b"test");
+        raw_bad_icon.extend_from_slice(&8u32.to_le_bytes());
+        raw_bad_icon.extend_from_slice(b"12345678");
+        assert!(decode_guest_msg(&raw_bad_icon).is_err());
     }
 }

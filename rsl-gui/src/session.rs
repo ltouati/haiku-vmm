@@ -366,6 +366,19 @@ impl GuiSession {
                 GuiGuestMsg::WindowTitle { window_id, title } => {
                     self.backend.set_title(window_id, &title);
                 }
+                GuiGuestMsg::WindowIcon {
+                    window_id,
+                    png_bytes,
+                    ..
+                } => {
+                    let known = self
+                        .open_windows
+                        .lock()
+                        .is_ok_and(|ow| ow.contains(&window_id));
+                    if known {
+                        self.backend.set_window_icon(window_id, &png_bytes);
+                    }
+                }
                 GuiGuestMsg::WindowFrame {
                     window_id,
                     buf_width,
@@ -637,6 +650,7 @@ mod tests {
     #[derive(Default)]
     struct MockBackend {
         created: Mutex<Vec<(u32, u32, u32, String)>>,
+        icons: Mutex<Vec<(u32, Vec<u8>)>>,
         blits: Mutex<Vec<(u32, BlitRect, Vec<u8>)>>,
         destroyed: Mutex<Vec<u32>>,
         clipboard: Mutex<Option<String>>,
@@ -651,6 +665,9 @@ mod tests {
                 .push((wid, width, height, title.to_owned()));
         }
         fn set_title(&self, _wid: u32, _title: &str) {}
+        fn set_window_icon(&self, wid: u32, png_bytes: &[u8]) {
+            self.icons.lock().unwrap().push((wid, png_bytes.to_vec()));
+        }
         fn blit_window(&self, wid: u32, rect: BlitRect, pixels: &[u8]) {
             let need = (rect.stride as usize) * (rect.dh as usize);
             self.blits
@@ -755,7 +772,7 @@ mod tests {
             }
         );
 
-        // 2) WindowCreate + WindowFrameShm -> blits from SHM offset 4096 + returns FrameAck(7, 42)
+        // 2) WindowCreate + WindowIcon + WindowFrameShm -> blits from SHM offset 4096 + returns FrameAck(7, 42)
         write_gui_guest_msg(
             &mut client,
             &GuiGuestMsg::WindowCreate {
@@ -764,6 +781,16 @@ mod tests {
                 height: 2,
                 title: "Chrome".into(),
                 app_id: "chrome".into(),
+            },
+        )
+        .unwrap();
+        let fake_png = b"\x89PNG\r\n\x1a\nchrome-icon".to_vec();
+        write_gui_guest_msg(
+            &mut client,
+            &GuiGuestMsg::WindowIcon {
+                window_id: 7,
+                app_id: "google-chrome".into(),
+                png_bytes: fake_png.clone(),
             },
         )
         .unwrap();
@@ -791,6 +818,7 @@ mod tests {
             }
         );
         assert_eq!(mock.created.lock().unwrap().len(), 1);
+        assert_eq!(mock.icons.lock().unwrap().as_slice(), &[(7, fake_png)]);
         let blits = mock.blits.lock().unwrap();
         assert_eq!(blits.len(), 1);
         assert_eq!(blits[0].2, [0xAA, 0xBB, 0xCC, 0xFF].repeat(4));

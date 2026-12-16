@@ -11,6 +11,7 @@
 #include <CheckBox.h>
 #include <Clipboard.h>
 #include <ControlLook.h>
+#include <DataIO.h>
 #include <Deskbar.h>
 #include <Entry.h>
 #include <IconUtils.h>
@@ -31,6 +32,7 @@
 #include <String.h>
 #include <StringView.h>
 #include <TextControl.h>
+#include <TranslationUtils.h>
 #include <View.h>
 #include <Window.h>
 
@@ -40,6 +42,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -135,6 +138,9 @@ namespace {
 
 constexpr uint32_t kMaxDim = 8192;
 constexpr size_t kMaxWindows = 64;
+constexpr size_t kMaxIconPngBytes = 256 * 1024;
+constexpr int32_t kMaxIconSourceDim = 1024;
+constexpr int32_t kMaxDeskbarIconDim = 64;
 constexpr size_t kMaxTotalBitmapBytes = 512ULL * 1024ULL * 1024ULL;
 constexpr uint8_t kPtrEnter = 0;
 constexpr uint8_t kPtrLeave = 1;
@@ -155,6 +161,142 @@ constexpr uint32_t kMsgPopApply = 'PApp';
 constexpr uint32_t kMsgPopClose = 'PCls';
 constexpr uint32_t kMsgPopUpdate = 'PUpd';
 constexpr uint32_t kMsgPopSelectDistro = 'PDst';
+
+struct WindowIconData {
+    int32_t width = 0;
+    int32_t height = 0;
+    std::vector<uint8_t> bgra;
+    uint64_t hash = 0;
+};
+
+uint64_t HashIconData(int32_t w, int32_t h, const std::vector<uint8_t>& bgra) {
+    uint64_t hval = 14695981039346656037ULL;
+    auto mix = [&](uint8_t b) {
+        hval ^= static_cast<uint64_t>(b);
+        hval *= 1099511628211ULL;
+    };
+    for (int shift = 0; shift < 32; shift += 8) {
+        mix(static_cast<uint8_t>((static_cast<uint32_t>(w) >> shift) & 0xFFu));
+        mix(static_cast<uint8_t>((static_cast<uint32_t>(h) >> shift) & 0xFFu));
+    }
+    for (uint8_t b : bgra) {
+        mix(b);
+    }
+    return hval == 0 ? 1ULL : hval;
+}
+
+bool DecodePngToIcon(const uint8_t* png_bytes, size_t png_len, WindowIconData* out) {
+    if (png_bytes == nullptr || out == nullptr || png_len < 8 || png_len > kMaxIconPngBytes) {
+        return false;
+    }
+    BMemoryIO mem(png_bytes, png_len);
+    BBitmap* decoded = BTranslationUtils::GetBitmap(&mem);
+    if (decoded == nullptr || decoded->InitCheck() != B_OK) {
+        delete decoded;
+        return false;
+    }
+    const int32_t src_w = decoded->Bounds().IntegerWidth() + 1;
+    const int32_t src_h = decoded->Bounds().IntegerHeight() + 1;
+    if (src_w <= 0 || src_h <= 0 || src_w > kMaxIconSourceDim || src_h > kMaxIconSourceDim) {
+        delete decoded;
+        return false;
+    }
+
+    BBitmap* rgba_bmp = decoded;
+    bool force_opaque = false;
+    const color_space cs = decoded->ColorSpace();
+    if (cs == B_RGB32) {
+        force_opaque = true;
+    } else if (cs != B_RGBA32) {
+        auto* converted = new (std::nothrow) BBitmap(
+            BRect(0, 0, static_cast<float>(src_w - 1), static_cast<float>(src_h - 1)), B_RGBA32);
+        if (converted == nullptr || converted->InitCheck() != B_OK
+            || converted->ImportBits(decoded) != B_OK) {
+            delete converted;
+            delete decoded;
+            return false;
+        }
+        delete decoded;
+        rgba_bmp = converted;
+    }
+
+    const auto* src_bits = static_cast<const uint8_t*>(rgba_bmp->Bits());
+    const int32_t src_bpr = rgba_bmp->BytesPerRow();
+    const int32_t src_len = rgba_bmp->BitsLength();
+    if (src_bits == nullptr || src_bpr < src_w * 4
+        || static_cast<int64_t>(src_h) * src_bpr > static_cast<int64_t>(src_len)) {
+        delete rgba_bmp;
+        return false;
+    }
+
+    int32_t dst_w = src_w;
+    int32_t dst_h = src_h;
+    if (src_w > kMaxDeskbarIconDim || src_h > kMaxDeskbarIconDim) {
+        const int32_t max_side = std::max(src_w, src_h);
+        dst_w = std::max<int32_t>(1, (src_w * kMaxDeskbarIconDim + max_side / 2) / max_side);
+        dst_h = std::max<int32_t>(1, (src_h * kMaxDeskbarIconDim + max_side / 2) / max_side);
+    }
+
+    std::vector<uint8_t> bgra(static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h) * 4u, 0);
+    if (dst_w == src_w && dst_h == src_h) {
+        for (int32_t y = 0; y < dst_h; ++y) {
+            const uint8_t* srow = src_bits + static_cast<size_t>(y) * static_cast<size_t>(src_bpr);
+            uint8_t* drow = bgra.data() + static_cast<size_t>(y) * static_cast<size_t>(dst_w) * 4u;
+            std::memcpy(drow, srow, static_cast<size_t>(dst_w) * 4u);
+            if (force_opaque) {
+                for (int32_t x = 0; x < dst_w; ++x) {
+                    drow[static_cast<size_t>(x) * 4u + 3u] = 255u;
+                }
+            }
+        }
+    } else {
+        // Premultiplied-alpha box/area downsampling for crisp edges without dark halos.
+        for (int32_t dy = 0; dy < dst_h; ++dy) {
+            const int32_t y0 = (dy * src_h) / dst_h;
+            const int32_t y1 = std::max(y0 + 1, ((dy + 1) * src_h + dst_h - 1) / dst_h);
+            const int32_t cy1 = std::min(y1, src_h);
+            for (int32_t dx = 0; dx < dst_w; ++dx) {
+                const int32_t x0 = (dx * src_w) / dst_w;
+                const int32_t x1 = std::max(x0 + 1, ((dx + 1) * src_w + dst_w - 1) / dst_w);
+                const int32_t cx1 = std::min(x1, src_w);
+                uint64_t sum_b = 0;
+                uint64_t sum_g = 0;
+                uint64_t sum_r = 0;
+                uint64_t sum_a = 0;
+                uint64_t count = 0;
+                for (int32_t sy = y0; sy < cy1; ++sy) {
+                    const uint8_t* srow =
+                        src_bits + static_cast<size_t>(sy) * static_cast<size_t>(src_bpr);
+                    for (int32_t sx = x0; sx < cx1; ++sx) {
+                        const uint8_t* px = srow + static_cast<size_t>(sx) * 4u;
+                        const uint64_t a = force_opaque ? 255ULL : static_cast<uint64_t>(px[3]);
+                        sum_b += static_cast<uint64_t>(px[0]) * a;
+                        sum_g += static_cast<uint64_t>(px[1]) * a;
+                        sum_r += static_cast<uint64_t>(px[2]) * a;
+                        sum_a += a;
+                        ++count;
+                    }
+                }
+                uint8_t* dst = bgra.data()
+                    + (static_cast<size_t>(dy) * static_cast<size_t>(dst_w)
+                       + static_cast<size_t>(dx)) * 4u;
+                if (count > 0 && sum_a > 0) {
+                    dst[0] = static_cast<uint8_t>(std::min<uint64_t>(255ULL, (sum_b + sum_a / 2) / sum_a));
+                    dst[1] = static_cast<uint8_t>(std::min<uint64_t>(255ULL, (sum_g + sum_a / 2) / sum_a));
+                    dst[2] = static_cast<uint8_t>(std::min<uint64_t>(255ULL, (sum_r + sum_a / 2) / sum_a));
+                    dst[3] = static_cast<uint8_t>(std::min<uint64_t>(255ULL, (sum_a + count / 2) / count));
+                }
+            }
+        }
+    }
+
+    delete rgba_bmp;
+    out->width = dst_w;
+    out->height = dst_h;
+    out->hash = HashIconData(dst_w, dst_h, bgra);
+    out->bgra = std::move(bgra);
+    return true;
+}
 
 struct OwnedVmStatus {
     int32_t state = kVmStateStopped;
@@ -1118,7 +1260,7 @@ public:
                 return false;
             }
         }
-        UpdateDeskbarTeamEntry("");
+        UpdateDeskbarTeamEntry("", nullptr);
         RemoveFromDeskbar();
         CloseConfigPopup();
         StopClipboardWatch();
@@ -1347,6 +1489,7 @@ public:
                 if (looper == expected || !it->second.IsValid()) {
                     windows_.erase(it);
                     window_titles_.erase(wid);
+                    window_icons_.erase(wid);
                     erased = true;
                 }
             }
@@ -1373,6 +1516,24 @@ public:
             if (looper != nullptr) looper->Unlock();
         }
         SyncDeskbarTaskbar();
+    }
+
+    void SetWindowIcon(uint32_t wid, const uint8_t* png_bytes, size_t png_len) {
+        {
+            std::lock_guard<std::mutex> lock(win_mu_);
+            if (windows_.find(wid) == windows_.end()) return;
+        }
+        WindowIconData decoded;
+        if (!DecodePngToIcon(png_bytes, png_len, &decoded)) return;
+        bool updated = false;
+        {
+            std::lock_guard<std::mutex> lock(win_mu_);
+            if (windows_.find(wid) != windows_.end()) {
+                window_icons_[wid] = std::move(decoded);
+                updated = true;
+            }
+        }
+        if (updated) SyncDeskbarTaskbar();
     }
 
     void BlitWindow(uint32_t wid, uint32_t buf_w, uint32_t buf_h, uint32_t dx, uint32_t dy,
@@ -1405,6 +1566,7 @@ public:
             msgr = it->second;
             windows_.erase(it);
             window_titles_.erase(wid);
+            window_icons_.erase(wid);
         }
         if (msgr.LockTarget()) {
             BLooper* looper = nullptr;
@@ -1425,6 +1587,7 @@ public:
             std::lock_guard<std::mutex> lock(win_mu_);
             copy.swap(windows_);
             window_titles_.clear();
+            window_icons_.clear();
         }
         for (auto& kv : copy) {
             if (kv.second.LockTarget()) {
@@ -1462,9 +1625,15 @@ private:
 
     void SyncDeskbarTaskbar() {
         std::string desired;
+        WindowIconData desired_icon;
+        bool has_icon = false;
         {
             std::lock_guard<std::mutex> lock(win_mu_);
             if (!windows_.empty()) {
+                bool mixed_apps = false;
+                bool icon_conflict = false;
+                uint64_t common_hash = 0;
+                uint32_t icon_wid = 0;
                 for (const auto& kv : windows_) {
                     auto tit = window_titles_.find(kv.first);
                     std::string app = ExtractAppLabel(tit != window_titles_.end() ? tit->second : "");
@@ -1472,18 +1641,36 @@ private:
                         desired = app;
                     } else if (desired != app) {
                         desired = "Linux Apps";
-                        break;
+                        mixed_apps = true;
+                    }
+                    auto iit = window_icons_.find(kv.first);
+                    if (iit != window_icons_.end()) {
+                        if (common_hash == 0) {
+                            common_hash = iit->second.hash;
+                            icon_wid = kv.first;
+                        } else if (common_hash != iit->second.hash) {
+                            icon_conflict = true;
+                        }
                     }
                 }
                 if (desired.empty()) desired = "Linux Apps";
+                if (!mixed_apps && !icon_conflict && common_hash != 0) {
+                    auto iit = window_icons_.find(icon_wid);
+                    if (iit != window_icons_.end()) {
+                        desired_icon = iit->second;
+                        has_icon = true;
+                    }
+                }
             }
         }
-        UpdateDeskbarTeamEntry(desired);
+        UpdateDeskbarTeamEntry(desired, has_icon ? &desired_icon : nullptr);
     }
 
-    void UpdateDeskbarTeamEntry(const std::string& desired_label) {
+    void UpdateDeskbarTeamEntry(const std::string& desired_label,
+                                const WindowIconData* desired_icon) {
         std::lock_guard<std::mutex> lock(taskbar_mu_);
-        if (desired_label == taskbar_label_) return;
+        const uint64_t desired_hash = (desired_icon != nullptr) ? desired_icon->hash : 0;
+        if (desired_label == taskbar_label_ && desired_hash == taskbar_icon_hash_) return;
 
         app_info info{};
         if (GetAppInfo(&info) != B_OK) return;
@@ -1504,9 +1691,17 @@ private:
             launch_msg.AddInt32("be:flags", static_cast<int32>(B_SINGLE_LAUNCH));
             launch_msg.AddString("be:signature", info.signature);
             launch_msg.AddRef("be:ref", &ref);
+            if (desired_icon != nullptr && desired_icon->width > 0 && desired_icon->height > 0
+                && !desired_icon->bgra.empty()) {
+                launch_msg.AddInt32("be:icon_width", desired_icon->width);
+                launch_msg.AddInt32("be:icon_height", desired_icon->height);
+                launch_msg.AddData("be:icon_rgba", B_RAW_TYPE,
+                                   desired_icon->bgra.data(), desired_icon->bgra.size());
+            }
             deskbar.SendMessage(&launch_msg);
         }
         taskbar_label_ = desired_label;
+        taskbar_icon_hash_ = desired_hash;
     }
 
     static void PushStatusToTray(BMessenger& tray, const OwnedVmStatus& snap) {
@@ -1528,8 +1723,10 @@ private:
     std::mutex win_mu_;
     std::unordered_map<uint32_t, BMessenger> windows_;
     std::unordered_map<uint32_t, std::string> window_titles_;
+    std::unordered_map<uint32_t, WindowIconData> window_icons_;
     std::mutex taskbar_mu_;
     std::string taskbar_label_;
+    uint64_t taskbar_icon_hash_ = 0;
     std::atomic<bool> allow_app_quit_{false};
     std::mutex popup_mu_;
     ConfigPopupWindow* config_popup_ = nullptr;
@@ -1769,6 +1966,12 @@ void be_win_create(BeAppHandle* app, uint32_t wid, uint32_t w, uint32_t h, const
 
 void be_win_set_title(BeAppHandle* app, uint32_t wid, const char* title) {
     if (app != nullptr) reinterpret_cast<ShimApp*>(app)->SetWindowTitle(wid, title);
+}
+
+void be_win_set_icon(BeAppHandle* app, uint32_t wid, const uint8_t* png_bytes, size_t png_len) {
+    if (app != nullptr) {
+        reinterpret_cast<ShimApp*>(app)->SetWindowIcon(wid, png_bytes, png_len);
+    }
 }
 
 void be_win_blit(BeAppHandle* app, uint32_t wid, uint32_t buf_w, uint32_t buf_h,

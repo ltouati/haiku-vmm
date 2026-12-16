@@ -33,6 +33,7 @@ pub struct BlitRect {
 pub trait GuiBackend: Send + Sync {
     fn create_window(&self, wid: u32, width: u32, height: u32, title: &str);
     fn set_title(&self, wid: u32, title: &str);
+    fn set_window_icon(&self, _wid: u32, _png_bytes: &[u8]) {}
     fn blit_window(&self, wid: u32, rect: BlitRect, pixels: &[u8]);
     fn destroy_window(&self, wid: u32);
     fn destroy_all_windows(&self);
@@ -191,6 +192,12 @@ pub mod renku {
         );
         fn be_win_create(app: *mut BeAppHandle, wid: u32, w: u32, h: u32, title: *const c_char);
         fn be_win_set_title(app: *mut BeAppHandle, wid: u32, title: *const c_char);
+        fn be_win_set_icon(
+            app: *mut BeAppHandle,
+            wid: u32,
+            png_bytes: *const u8,
+            png_len: usize,
+        );
         fn be_win_blit(
             app: *mut BeAppHandle,
             wid: u32,
@@ -539,6 +546,15 @@ pub mod renku {
         fn set_title(&self, wid: u32, title: &str) {
             let c_title = CString::new(title.replace('\0', " ")).unwrap_or_default();
             self.with_app(|app| unsafe { be_win_set_title(app, wid, c_title.as_ptr()) });
+        }
+
+        fn set_window_icon(&self, wid: u32, png_bytes: &[u8]) {
+            if png_bytes.is_empty() {
+                return;
+            }
+            self.with_app(|app| unsafe {
+                be_win_set_icon(app, wid, png_bytes.as_ptr(), png_bytes.len());
+            });
         }
 
         fn blit_window(&self, wid: u32, rect: BlitRect, pixels: &[u8]) {
