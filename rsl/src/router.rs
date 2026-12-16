@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -126,6 +126,15 @@ impl TunnelStream {
             Self::Tcp(s) => {
                 let _ = s.shutdown(Shutdown::Write);
             }
+        }
+    }
+}
+
+impl AsRawFd for TunnelStream {
+    fn as_raw_fd(&self) -> RawFd {
+        match self {
+            Self::Unix(s) => s.as_raw_fd(),
+            Self::Tcp(s) => s.as_raw_fd(),
         }
     }
 }
@@ -390,10 +399,17 @@ impl LoopbackAliasBackend for NoopLoopbackBackend {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ListenerTarget {
+    guest_ip: [u8; 4],
+    guest_port: u16,
+    is_tls: bool,
+}
+
 struct ActiveListener {
     host_ip: Ipv4Addr,
     port: u16,
-    guest_ip: [u8; 4],
+    target: ListenerTarget,
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
@@ -474,12 +490,13 @@ impl RouterState {
     }
 }
 
-/// Manages host loopback aliases, `/boot/system/settings/network/hosts`, and TCP tunnel
-/// listeners for `*.rsl.local` VM & Docker container routes.
+/// Manages host loopback aliases, `/boot/system/settings/network/hosts`, and TCP/HTTPS tunnel
+/// listeners for `*.rsl.local` VM & Docker/Podman container routes.
 pub struct RouteManager {
     endpoint: TunnelEndpoint,
     hosts_path: PathBuf,
     loopback: Box<dyn LoopbackAliasBackend>,
+    tls_config: Option<Arc<rustls::ServerConfig>>,
     state: Mutex<RouterState>,
 }
 
@@ -494,8 +511,15 @@ impl RouteManager {
             endpoint,
             hosts_path,
             loopback,
+            tls_config: None,
             state: Mutex::new(RouterState::new()),
         }
+    }
+
+    #[must_use]
+    pub fn with_tls_config(mut self, tls_config: Option<Arc<rustls::ServerConfig>>) -> Self {
+        self.tls_config = tls_config;
+        self
     }
 
     #[must_use]
@@ -505,6 +529,10 @@ impl RouteManager {
         #[cfg(not(target_os = "haiku"))]
         let loopback: Box<dyn LoopbackAliasBackend> = Box::new(NoopLoopbackBackend);
 
+        let tls_config = crate::tls::ensure_local_tls_certs(&crate::distro::default_config_dir())
+            .and_then(|p| crate::tls::build_server_config(&p))
+            .ok();
+
         Self::new(
             TunnelEndpoint::VsockUnix {
                 socket_path: vsock_socket,
@@ -513,6 +541,7 @@ impl RouteManager {
             PathBuf::from(DEFAULT_HOST_HOSTS_PATH),
             loopback,
         )
+        .with_tls_config(tls_config)
     }
 
     fn write_hosts_file(&self, entries: &[([u8; 4], Vec<String>)]) {
@@ -533,16 +562,17 @@ impl RouteManager {
 
     fn spawn_listener(
         host_ip: Ipv4Addr,
-        port: u16,
-        guest_ip: [u8; 4],
+        listen_port: u16,
+        target: ListenerTarget,
         endpoint: TunnelEndpoint,
+        tls_config: Option<Arc<rustls::ServerConfig>>,
     ) -> io::Result<ActiveListener> {
-        let listener = TcpListener::bind(SocketAddrV4::new(host_ip, port))?;
+        let listener = TcpListener::bind(SocketAddrV4::new(host_ip, listen_port))?;
         listener.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thr = Arc::clone(&stop);
         let join = thread::Builder::new()
-            .name(format!("rsl-rt-{host_ip}:{port}"))
+            .name(format!("rsl-rt-{host_ip}:{listen_port}"))
             .spawn(move || {
                 while !stop_thr.load(Ordering::Acquire) {
                     let mut pfd = libc::pollfd {
@@ -566,9 +596,29 @@ impl RouteManager {
                                 let _ = client.set_nonblocking(false);
                                 let _ = client.set_nodelay(true);
                                 let ep = endpoint.clone();
+                                let tls_c = tls_config.clone();
                                 let _ = thread::Builder::new()
                                     .name("rsl-rt-proxy".to_owned())
-                                    .spawn(move || proxy_tcp_via_tunnel(client, guest_ip, port, &ep));
+                                    .spawn(move || {
+                                        if target.is_tls
+                                            && let Some(cfg) = tls_c
+                                        {
+                                            proxy_tls_via_tunnel(
+                                                client,
+                                                target.guest_ip,
+                                                target.guest_port,
+                                                &ep,
+                                                cfg,
+                                            );
+                                        } else {
+                                            proxy_tcp_via_tunnel(
+                                                client,
+                                                target.guest_ip,
+                                                target.guest_port,
+                                                &ep,
+                                            );
+                                        }
+                                    });
                             }
                             Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -580,12 +630,45 @@ impl RouteManager {
             .map_err(io::Error::other)?;
         Ok(ActiveListener {
             host_ip,
-            port,
-            guest_ip,
+            port: listen_port,
+            target,
             stop,
             join: Some(join),
         })
     }
+}
+
+fn pick_auto_https_backend_port(ports: &[u16]) -> Option<u16> {
+    if ports.contains(&443) {
+        return None;
+    }
+    [80u16, 8080, 3000, 8000]
+        .into_iter()
+        .find(|&cand| ports.contains(&cand))
+}
+
+fn proxy_tls_via_tunnel(
+    client: TcpStream,
+    guest_ip: [u8; 4],
+    guest_port: u16,
+    endpoint: &TunnelEndpoint,
+    tls_cfg: Arc<rustls::ServerConfig>,
+) {
+    let Some(_slot) = ProxySlotGuard::try_acquire() else {
+        return;
+    };
+    let Ok(mut tunnel) = TunnelStream::connect(endpoint) else {
+        return;
+    };
+    let hdr = encode_tunnel_open(guest_ip, guest_port);
+    if tunnel.write_all(&hdr).is_err() || tunnel.flush().is_err() {
+        return;
+    }
+    let mut status = [1u8; 1];
+    if tunnel.read_exact(&mut status).is_err() || status[0] != 0 {
+        return;
+    }
+    crate::tls::splice_tls_stream(client, tunnel, tls_cfg);
 }
 
 fn proxy_tcp_via_tunnel(
@@ -634,7 +717,7 @@ impl RouteSink for RouteManager {
         st.id_to_ip.retain(|id, _| active_ids.contains(id.as_str()));
 
         let mut desired_aliases: HashSet<Ipv4Addr> = HashSet::new();
-        let mut desired_listeners: BTreeMap<(Ipv4Addr, u16), [u8; 4]> = BTreeMap::new();
+        let mut desired_listeners: BTreeMap<(Ipv4Addr, u16), ListenerTarget> = BTreeMap::new();
         let mut host_entries: Vec<([u8; 4], Vec<String>)> = Vec::new();
         let mut next_snapshot: Vec<ActiveRouteInfo> = Vec::new();
 
@@ -662,9 +745,29 @@ impl RouteSink for RouteManager {
             let mut active_ports = Vec::new();
             for &port in &route.ports {
                 if port != 0 {
-                    desired_listeners.insert((host_ip, port), route.target_ip);
+                    desired_listeners.insert(
+                        (host_ip, port),
+                        ListenerTarget {
+                            guest_ip: route.target_ip,
+                            guest_port: port,
+                            is_tls: false,
+                        },
+                    );
                     active_ports.push(port);
                 }
+            }
+            if self.tls_config.is_some()
+                && let Some(http_port) = pick_auto_https_backend_port(&route.ports)
+            {
+                desired_listeners.insert(
+                    (host_ip, 443),
+                    ListenerTarget {
+                        guest_ip: route.target_ip,
+                        guest_port: http_port,
+                        is_tls: true,
+                    },
+                );
+                active_ports.push(443);
             }
             next_snapshot.push(ActiveRouteInfo {
                 id: route.id.clone(),
@@ -675,11 +778,11 @@ impl RouteSink for RouteManager {
             });
         }
 
-        // 1. Stop listeners no longer present or whose guest target IP changed.
+        // 1. Stop listeners no longer present or whose guest target/TLS mode changed.
         let stale_keys: Vec<(Ipv4Addr, u16)> = st
             .listeners
             .iter()
-            .filter(|(k, active)| desired_listeners.get(k) != Some(&active.guest_ip))
+            .filter(|(k, active)| desired_listeners.get(k) != Some(&active.target))
             .map(|(k, _)| *k)
             .collect();
         for key in stale_keys {
@@ -711,15 +814,21 @@ impl RouteSink for RouteManager {
             }
         }
 
-        // 3. Spawn new TCP listeners on active loopback aliases.
-        for ((host_ip, port), guest_ip) in desired_listeners {
+        // 3. Spawn new TCP/HTTPS listeners on active loopback aliases.
+        for ((host_ip, port), target) in desired_listeners {
             if !st.active_aliases.contains(&host_ip) {
                 continue;
             }
             if let std::collections::btree_map::Entry::Vacant(slot) =
                 st.listeners.entry((host_ip, port))
             {
-                match Self::spawn_listener(host_ip, port, guest_ip, self.endpoint.clone()) {
+                match Self::spawn_listener(
+                    host_ip,
+                    port,
+                    target,
+                    self.endpoint.clone(),
+                    self.tls_config.clone(),
+                ) {
                     Ok(active) => {
                         slot.insert(active);
                     }

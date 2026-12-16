@@ -11,6 +11,7 @@ pub mod router;
 pub mod shortcuts;
 pub mod snapshots;
 pub mod terminal;
+pub mod tls;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};

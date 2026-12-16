@@ -122,6 +122,10 @@ struct Args {
     #[arg(long)]
     routes: bool,
 
+    /// Generate and install the local RSL Root CA into RenkuOS's trust store for `https://*.rsl.local`
+    #[arg(long)]
+    trust_ca: bool,
+
     /// Save a named QCOW2 disk snapshot of the target/default distro (stops VM cleanly first)
     #[arg(long, value_name = "NAME")]
     snapshot: Option<String>,
@@ -752,6 +756,32 @@ fn main() -> ExitCode {
             }
             Err(e) => {
                 eprintln!("rsl --unregister failed: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
+    if args.trust_ca {
+        let cfg_dir = default_config_dir();
+        return match rsl::tls::ensure_local_tls_certs(&cfg_dir) {
+            Ok(paths) => match rsl::tls::install_ca_in_renku_trust_store(&paths.ca_cert) {
+                Ok(installed) => {
+                    println!(
+                        "Installed RSL Local Development CA -> {}",
+                        installed.display()
+                    );
+                    println!("CA certificate: {}", paths.ca_cert.display());
+                    println!("Auto-HTTPS is now trusted for https://*.rsl.local");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    println!("Generated CA certificate: {}", paths.ca_cert.display());
+                    eprintln!("Note: could not install into RenkuOS trust store: {e}");
+                    ExitCode::from(1)
+                }
+            },
+            Err(e) => {
+                eprintln!("rsl --trust-ca failed: {e}");
                 ExitCode::from(1)
             }
         };
