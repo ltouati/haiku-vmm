@@ -279,6 +279,8 @@ pub const PCI_SLOT_VSOCK: u8 = 9;
 pub const PCI_IRQ_VSOCK: u8 = 10;
 pub const PCI_SLOT_FS: u8 = 10;
 pub const PCI_IRQ_FS: u8 = 11;
+pub const PCI_SLOT_SND: u8 = 12;
+pub const PCI_IRQ_SND: u8 = 5;
 
 // AML source (for reference):
 //   Scope(_SB) {
@@ -286,7 +288,7 @@ pub const PCI_IRQ_FS: u8 = 11;
 //       Name(_HID, EisaId("PNP0A03"))
 //       Name(_ADR, 0)
 //       Name(_BBN, 0)
-//       Name(_PRT, Package(9) {
+//       Name(_PRT, Package(10) {
 //         Package(4) { 0x0002FFFF, 0, 0, 5  }, // Slot 2 INT A -> GSI 5  (VirtIO Console)
 //         Package(4) { 0x0003FFFF, 0, 0, 11 }, // Slot 3 INT A -> GSI 11 (VirtIO RNG)
 //         Package(4) { 0x0004FFFF, 0, 0, 9  }, // Slot 4 INT A -> GSI 9  (VirtIO Block /dev/vda)
@@ -296,25 +298,26 @@ pub const PCI_IRQ_FS: u8 = 11;
 //         Package(4) { 0x0008FFFF, 0, 0, 9  }, // Slot 8 INT A -> GSI 9  (VirtIO Balloon Modern PCI)
 //         Package(4) { 0x0009FFFF, 0, 0, 10 }, // Slot 9 INT A -> GSI 10 (VirtIO Vsock Modern PCI)
 //         Package(4) { 0x000AFFFF, 0, 0, 11 }, // Slot 10 INT A -> GSI 11 (VirtIO-FS Modern PCI)
+//         Package(4) { 0x000CFFFF, 0, 0, 5  }, // Slot 12 INT A -> GSI 5  (VirtIO-Snd Modern PCI)
 //       })
 //     }
 //   }
 //
 // PkgLength accounting (2-byte PkgLength when >= 64):
 //   Inner Package(4) : 1 (PkgLen=0x0B) + 1 (NumElem=4) + 5 (DWord) + 1 (0) + 1 (0) + 2 (Byte) = 11 (12 w/ op)
-//   Outer Package(9) : 2 (PkgLen=111=0x6F -> [0x4F, 0x06]) + 1 (NumElem=9) + 9*12 = 111 (112 w/ op)
-//   Name(_PRT, ...)  : 5 + 112 = 117 bytes
-//   Device(PCI0)     : 2 (PkgLen=147=0x93 -> [0x43, 0x09]) + 4 ("PCI0") + 24 + 117 = 147 (149 w/ ExtOp+DeviceOp)
-//   Scope(_SB)       : 2 (PkgLen=155=0x9B -> [0x4B, 0x09]) + 4 ("_SB_") + 149 = 155 (156 w/ ScopeOp)
+//   Outer Package(10): 2 (PkgLen=123=0x7B -> [0x4B, 0x07]) + 1 (NumElem=10) + 10*12 = 123 (124 w/ op)
+//   Name(_PRT, ...)  : 5 + 124 = 129 bytes
+//   Device(PCI0)     : 2 (PkgLen=159=0x9F -> [0x4F, 0x09]) + 4 ("PCI0") + 24 + 129 = 159 (161 w/ ExtOp+DeviceOp)
+//   Scope(_SB)       : 2 (PkgLen=167=0xA7 -> [0x47, 0x0A]) + 4 ("_SB_") + 161 = 167 (168 w/ ScopeOp)
 #[rustfmt::skip]
 const PCI0_AML: &[u8] = &[
     // Scope(_SB)
-    0x10, 0x4B, 0x09,                         // ScopeOp, PkgLength=155 (0x9B)
+    0x10, 0x47, 0x0A,                         // ScopeOp, PkgLength=167 (0xA7)
     0x5F, 0x53, 0x42, 0x5F,                   // "_SB_"
 
         // Device(PCI0)
         0x5B, 0x82,                           // ExtOpPrefix + DeviceOp
-        0x43, 0x09,                           // PkgLength=147 (0x93)
+        0x4F, 0x09,                           // PkgLength=159 (0x9F)
         0x50, 0x43, 0x49, 0x30,               // "PCI0"
 
             // Name(_HID, EisaId("PNP0A03"))
@@ -329,9 +332,9 @@ const PCI0_AML: &[u8] = &[
             0x08, 0x5F, 0x42, 0x42, 0x4E,
             0x0A, 0x00,
 
-            // Name(_PRT, Package(9) { ... })
+            // Name(_PRT, Package(10) { ... })
             0x08, 0x5F, 0x50, 0x52, 0x54,
-            0x12, 0x4F, 0x06, 0x09,           // PackageOp, PkgLength=111 (0x6F), NumElements=9
+            0x12, 0x4B, 0x07, 0x0A,           // PackageOp, PkgLength=123 (0x7B), NumElements=10
                 // Slot 2, INTA -> GSI 5
                 0x12, 0x0B, 0x04, 0x0C, 0xFF, 0xFF, PCI_SLOT_CONSOLE, 0x00, 0x00, 0x00, 0x0A, PCI_IRQ_CONSOLE,
                 // Slot 3, INTA -> GSI 11
@@ -350,6 +353,8 @@ const PCI0_AML: &[u8] = &[
                 0x12, 0x0B, 0x04, 0x0C, 0xFF, 0xFF, PCI_SLOT_VSOCK, 0x00, 0x00, 0x00, 0x0A, PCI_IRQ_VSOCK,
                 // Slot 10, INTA -> GSI 11 (VirtIO-FS)
                 0x12, 0x0B, 0x04, 0x0C, 0xFF, 0xFF, PCI_SLOT_FS, 0x00, 0x00, 0x00, 0x0A, PCI_IRQ_FS,
+                // Slot 12, INTA -> GSI 5 (VirtIO-Snd)
+                0x12, 0x0B, 0x04, 0x0C, 0xFF, 0xFF, PCI_SLOT_SND, 0x00, 0x00, 0x00, 0x0A, PCI_IRQ_SND,
 ];
 
 #[rustfmt::skip]

@@ -69,6 +69,10 @@ struct Args {
     #[arg(long)]
     vsock: Option<PathBuf>,
 
+    /// Attach Modern VirtIO-Snd PCI audio device bridged to a host `rsl-gui` PCM Unix socket
+    #[arg(long)]
+    audio_sock: Option<PathBuf>,
+
     /// Path to initrd
     #[arg(long)]
     initrd: Option<PathBuf>,
@@ -276,6 +280,13 @@ fn main() -> anyhow::Result<()> {
             vsock_path.display()
         );
         guest = guest.with_vsock(vsock_path);
+    }
+    if let Some(audio_sock) = args.audio_sock {
+        println!(
+            "VirtIO-Snd: enabled (Modern PCI 1.0, 48kHz stereo PCM, UDS='{}')",
+            audio_sock.display()
+        );
+        guest = guest.with_audio_socket(audio_sock);
     }
     if let Some(shm_info) = args.gui_shm_info {
         println!(

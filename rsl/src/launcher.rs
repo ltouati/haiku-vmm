@@ -606,6 +606,11 @@ impl VmLauncher for VmmCliLauncher {
         }
         if let Some(vsock) = cfg.vsock_socket.as_ref() {
             cmd.arg("--vsock").arg(vsock);
+            if cfg.gui_binary.is_some() {
+                let audio_sock =
+                    interop_vsock_socket_path(vsock, rsl_proto::interop::DEFAULT_AUDIO_PORT);
+                cmd.arg("--audio-sock").arg(audio_sock);
+            }
         }
         if let Some(shm_info) = gui_shm_info.as_ref() {
             cmd.arg("--gui-shm-info").arg(shm_info);

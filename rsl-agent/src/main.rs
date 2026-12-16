@@ -362,20 +362,31 @@ fn main() -> std::io::Result<()> {
         None
     };
 
+    // When hardware VirtIO-Snd (/dev/snd/pcmC0D0p) is present, Linux apps (including Chrome)
+    // play directly through ALSA dmix -> virtio-snd without needing a FIFO bridge or PulseAudio.
+    // Fall back to AudioFifoBridge (+ optional PulseAudio) only on kernels without virtio-snd.
     #[cfg(target_os = "linux")]
-    let mut _audio_fifo: Option<rsl_agent::interop::AudioFifoBridge> = if init_mode || enable_gui {
-        match rsl_agent::interop::AudioFifoBridge::start(PathBuf::from(
-            rsl_agent::interop::DEFAULT_AUDIO_FIFO_PATH,
-        )) {
-            Ok(b) => Some(b),
-            Err(e) => {
-                eprintln!("rsl-agent audio FIFO bridge disabled: {e}");
-                None
+    let has_hw_snd = rsl_agent::interop::has_hardware_sound_card();
+    #[cfg(target_os = "linux")]
+    if has_hw_snd {
+        let _ = fs::remove_dir_all(xdg_runtime_dir.join("pulse"));
+    }
+
+    #[cfg(target_os = "linux")]
+    let mut _audio_fifo: Option<rsl_agent::interop::AudioFifoBridge> =
+        if !has_hw_snd && (init_mode || enable_gui) {
+            match rsl_agent::interop::AudioFifoBridge::start(PathBuf::from(
+                rsl_agent::interop::DEFAULT_AUDIO_FIFO_PATH,
+            )) {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    eprintln!("rsl-agent audio FIFO bridge disabled: {e}");
+                    None
+                }
             }
-        }
-    } else {
-        None
-    };
+        } else {
+            None
+        };
 
     // If PulseAudio is installed, auto-start a lightweight user PulseAudio server routing
     // real-time mixed 48 kHz stereo PCM into `/run/rsl-audio.pcm` (used by Chrome's sandboxed

@@ -43,12 +43,13 @@ use crate::devices::virtio::virtio_fs::VirtioFsDevice;
 use crate::devices::virtio::virtio_net::VirtioNetDevice;
 use crate::devices::virtio::virtio_pci::VirtioPciDevice;
 use crate::devices::virtio::virtio_pci_modern::{MODERN_BAR_SIZE, VirtioPciModernDevice};
+use crate::devices::virtio::virtio_snd::VirtioSndDevice;
 use crate::devices::virtio::virtio_vsock::{DEFAULT_GUEST_CID, VirtioVsockDevice};
 use crate::os::acpi::{
     IOAPIC_ID, PCI_IRQ_BALLOON, PCI_IRQ_BLK, PCI_IRQ_CIDATA, PCI_IRQ_CONSOLE, PCI_IRQ_FS,
-    PCI_IRQ_NET, PCI_IRQ_P9, PCI_IRQ_RNG, PCI_IRQ_VSOCK, PCI_SLOT_BALLOON, PCI_SLOT_BLK,
-    PCI_SLOT_CIDATA, PCI_SLOT_CONSOLE, PCI_SLOT_FS, PCI_SLOT_NET, PCI_SLOT_P9, PCI_SLOT_RNG,
-    PCI_SLOT_VSOCK,
+    PCI_IRQ_NET, PCI_IRQ_P9, PCI_IRQ_RNG, PCI_IRQ_SND, PCI_IRQ_VSOCK, PCI_SLOT_BALLOON,
+    PCI_SLOT_BLK, PCI_SLOT_CIDATA, PCI_SLOT_CONSOLE, PCI_SLOT_FS, PCI_SLOT_NET, PCI_SLOT_P9,
+    PCI_SLOT_RNG, PCI_SLOT_SND, PCI_SLOT_VSOCK,
 };
 use crate::os::smp::{
     ICR_DELIVERY_INIT, ICR_DELIVERY_STARTUP, MAX_VCPUS, SmpCoordinator, build_ap_sipi_state,
@@ -111,6 +112,9 @@ const VIRTIO_FS_SLOT: u8 = PCI_SLOT_FS;
 const VIRTIO_FS_MMIO_BAR0: u32 = 0xE001_0000;
 const VIRTIO_NET_MMIO_BAR0: u32 = 0xE001_8000;
 const VIRTIO_BLK_MMIO_BAR0: u32 = 0xE002_0000;
+const VIRTIO_SND_IRQ: u8 = PCI_IRQ_SND;
+const VIRTIO_SND_SLOT: u8 = PCI_SLOT_SND;
+const VIRTIO_SND_MMIO_BAR0: u32 = 0xE002_8000;
 
 pub struct Linux64Guest {
     pub kernel_path: PathBuf,
@@ -127,6 +131,7 @@ pub struct Linux64Guest {
     pub enable_balloon: bool,
     pub balloon_ctl_socket: Option<PathBuf>,
     pub vsock_uds_path: Option<PathBuf>,
+    pub audio_socket: Option<PathBuf>,
     pub gui_shm_info: Option<PathBuf>,
     pub telemetry: Option<Arc<VmmTelemetry>>,
 }
@@ -155,6 +160,7 @@ impl Linux64Guest {
             enable_balloon: false,
             balloon_ctl_socket: None,
             vsock_uds_path: None,
+            audio_socket: None,
             gui_shm_info: None,
             telemetry: None,
         }
@@ -218,6 +224,12 @@ impl Linux64Guest {
     #[must_use]
     pub fn with_vsock(mut self, uds_path: PathBuf) -> Self {
         self.vsock_uds_path = Some(uds_path);
+        self
+    }
+
+    #[must_use]
+    pub fn with_audio_socket(mut self, path: PathBuf) -> Self {
+        self.audio_socket = Some(path);
         self
     }
 
@@ -1236,6 +1248,59 @@ impl Linux64Guest {
                     .lock()
                     .map_err(|_| anyhow!("Poisoned PCI host lock"))?
                     .add_device(IVSHMEM_PCI_SLOT, ivshmem_dev);
+            }
+
+            // Initialize VirtIO-Snd (Modern PCI 1.0, Slot 12, IRQ 5, MMIO BAR0 0xE002_8000)
+            if let Some(audio_sock) = self.audio_socket.as_ref() {
+                anyhow::ensure!(
+                    self.memory_size_mib.saturating_mul(1024 * 1024)
+                        <= u64::from(VIRTIO_BALLOON_MMIO_BAR0),
+                    "Guest RAM ({} MiB) overlaps Modern PCI MMIO window at {VIRTIO_BALLOON_MMIO_BAR0:#x}",
+                    self.memory_size_mib
+                );
+                info!(
+                    "Initializing VirtIO-Snd (Modern PCI 1.0, Slot {VIRTIO_SND_SLOT}, IRQ {VIRTIO_SND_IRQ}, BAR0 {VIRTIO_SND_MMIO_BAR0:#x}, UDS '{}')",
+                    audio_sock.display()
+                );
+                let mut snd_dev = VirtioSndDevice::<B>::new(audio_sock.clone())?;
+                snd_dev.set_memory(guest_mem.clone());
+                snd_dev.set_injector(bsp_injector.clone(), pic.clone(), VIRTIO_SND_IRQ);
+                snd_dev.set_level_trigger(true);
+                let snd_msix = make_msix(4);
+                snd_dev.set_msix(snd_msix.clone());
+
+                let pic_clone = pic.clone();
+                let params_irq = VIRTIO_SND_IRQ;
+                let ack_handler = Box::new(move || {
+                    debug!("Acking IRQ {params_irq} (VirtIO-Snd)");
+                    if let Ok(mut p) = pic_clone.lock() {
+                        p.set_irq(params_irq, false);
+                    }
+                });
+
+                let virtio_pci_snd = Arc::new(Mutex::new(VirtioPciModernDevice::new_with_msix(
+                    snd_dev,
+                    VIRTIO_SND_IRQ,
+                    VIRTIO_SND_MMIO_BAR0,
+                    ack_handler,
+                    Some(snd_msix),
+                )));
+
+                pci_host
+                    .lock()
+                    .map_err(|_| anyhow!("Poisoned PCI host lock"))?
+                    .add_device(VIRTIO_SND_SLOT, virtio_pci_snd.clone());
+
+                device_mgr
+                    .register_mmio(
+                        MmioRange::new(
+                            MmioAddress(u64::from(VIRTIO_SND_MMIO_BAR0)),
+                            u64::from(MODERN_BAR_SIZE),
+                        )
+                        .map_err(|e| anyhow!("Invalid MMIO Range: {e:?}"))?,
+                        virtio_pci_snd,
+                    )
+                    .context("VirtIO-Snd Modern PCI MMIO")?;
             }
 
             // Add IOAPIC (Always)

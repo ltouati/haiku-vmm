@@ -44,6 +44,7 @@ pub mod virtio_net;
 pub mod virtio_pci;
 pub mod virtio_pci_modern;
 pub mod virtio_rng;
+pub mod virtio_snd;
 pub mod virtio_vsock;
 
 /// Bind a `0600` Unix domain listener at `path` without a `bind()->chmod()` permission race
