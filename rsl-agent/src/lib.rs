@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Linux guest agent library for RSL (multiplexed PTY & piped command execution).
 
+pub mod interop;
 pub mod ports;
 #[cfg(target_os = "linux")]
 pub mod pty;

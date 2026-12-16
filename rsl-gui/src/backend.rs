@@ -161,7 +161,17 @@ pub mod haiku {
         _private: [u8; 0],
     }
 
+    #[repr(C)]
+    pub struct BeAudioHandle {
+        _private: [u8; 0],
+    }
+
     unsafe extern "C" {
+        fn be_audio_create() -> *mut BeAudioHandle;
+        fn be_audio_configure(audio: *mut BeAudioHandle, sample_rate: u32, channels: u16);
+        fn be_audio_write(audio: *mut BeAudioHandle, pcm: *const u8, len: usize);
+        fn be_audio_flush(audio: *mut BeAudioHandle);
+        fn be_audio_destroy(audio: *mut BeAudioHandle);
         fn be_app_create(cb: BeCallbacks) -> *mut BeAppHandle;
         fn be_app_run(app: *mut BeAppHandle);
         fn be_app_quit(app: *mut BeAppHandle);
@@ -573,6 +583,53 @@ pub mod haiku {
             let app = self.app.load(Ordering::Acquire);
             if !app.is_null() {
                 unsafe { be_app_quit(app) };
+            }
+        }
+    }
+
+    /// Native Haiku Media Kit (`BSoundPlayer`) sink backing `AudioBridge`.
+    pub struct HaikuAudioSink {
+        handle: *mut BeAudioHandle,
+    }
+
+    // SAFETY: `RslAudioPlayer` synchronizes all ring-buffer & lifecycle ops internally.
+    unsafe impl Send for HaikuAudioSink {}
+    unsafe impl Sync for HaikuAudioSink {}
+
+    impl HaikuAudioSink {
+        #[must_use]
+        pub fn new() -> Arc<Self> {
+            Arc::new(Self {
+                handle: unsafe { be_audio_create() },
+            })
+        }
+    }
+
+    impl Drop for HaikuAudioSink {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                unsafe { be_audio_destroy(self.handle) };
+                self.handle = std::ptr::null_mut();
+            }
+        }
+    }
+
+    impl crate::audio::AudioSink for HaikuAudioSink {
+        fn configure(&self, header: rsl_proto::interop::AudioStreamHeader) {
+            if !self.handle.is_null() {
+                unsafe { be_audio_configure(self.handle, header.sample_rate, header.channels) };
+            }
+        }
+
+        fn write_pcm(&self, pcm: &[u8]) {
+            if !self.handle.is_null() && !pcm.is_empty() {
+                unsafe { be_audio_write(self.handle, pcm.as_ptr(), pcm.len()) };
+            }
+        }
+
+        fn flush(&self) {
+            if !self.handle.is_null() {
+                unsafe { be_audio_flush(self.handle) };
             }
         }
     }

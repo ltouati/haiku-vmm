@@ -19,7 +19,7 @@ fn main() {
     while let Some(arg) = args.next() {
         if arg == "--unix" {
             unix_path = args.next().map(PathBuf::from);
-        } else if arg == "--shm-area-file" || arg == "--daemon-sock" {
+        } else if arg == "--shm-area-file" || arg == "--daemon-sock" || arg == "--audio-unix" {
             let _ = args.next();
         }
     }

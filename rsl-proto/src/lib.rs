@@ -2,6 +2,7 @@
 //! Wire protocol framing and Haiku <-> Linux path mapping for RSL (Renku Subsystem for Linux).
 
 pub mod gui;
+pub mod interop;
 
 use std::io::{self, ErrorKind, Read, Write};
 

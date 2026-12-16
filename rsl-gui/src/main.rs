@@ -15,6 +15,7 @@ struct CliArgs {
     endpoint: rsl_gui::session::ListenEndpoint,
     shm_area_file: Option<PathBuf>,
     daemon_sock: Option<PathBuf>,
+    audio_unix: Option<PathBuf>,
     deskbar: bool,
     tray_addon: Option<PathBuf>,
 }
@@ -27,6 +28,7 @@ fn parse_args() -> CliArgs {
     let mut tcp_port: u16 = DEFAULT_GUI_PORT;
     let mut shm_area_file: Option<PathBuf> = None;
     let mut daemon_sock: Option<PathBuf> = None;
+    let mut audio_unix: Option<PathBuf> = None;
     let mut deskbar = false;
     let mut tray_addon: Option<PathBuf> = None;
 
@@ -53,6 +55,11 @@ fn parse_args() -> CliArgs {
             "--daemon-sock" => {
                 if let Some(p) = args.next() {
                     daemon_sock = Some(PathBuf::from(p));
+                }
+            }
+            "--audio-unix" => {
+                if let Some(p) = args.next() {
+                    audio_unix = Some(PathBuf::from(p));
                 }
             }
             "--deskbar" => {
@@ -93,6 +100,7 @@ fn parse_args() -> CliArgs {
         endpoint,
         shm_area_file,
         daemon_sock,
+        audio_unix,
         deskbar,
         tray_addon,
     }
@@ -261,6 +269,10 @@ fn run_platform(cli: CliArgs) {
     let control = cli.daemon_sock.map(|sock| {
         VmControlService::start(sock, Arc::clone(&backend) as Arc<dyn VmStatusSink>)
     });
+    let mut audio_bridge = cli.audio_unix.and_then(|sock| {
+        let sink = rsl_gui::backend::haiku::HaikuAudioSink::new();
+        rsl_gui::audio::AudioBridge::start(sock, sink).ok()
+    });
     let tray_addon = resolve_tray_addon(cli.tray_addon);
 
     let handler: Arc<dyn GuiEventHandler> = Arc::new(AppEventHandler {
@@ -272,6 +284,9 @@ fn run_platform(cli: CliArgs) {
     });
     backend.run_event_loop(handler);
     done.store(true, Ordering::Release);
+    if let Some(ref mut ab) = audio_bridge {
+        ab.stop();
+    }
     if let Some(ref ctrl) = control {
         ctrl.stop();
     }

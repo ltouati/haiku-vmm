@@ -1,0 +1,479 @@
+// SPDX-License-Identifier: MIT
+//! Host-side guest->host interoperability service (`haiku-open`, `haiku-run`, `rsl-clip`)
+//! hosted by `rsld` on `<vsock_socket>_20001`.
+
+use std::io::{self, Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use rsl_proto::interop::{
+    InteropRequest, InteropResponse, MAX_CLIP_LEN, MAX_INTEROP_ARGS, ValidatedOpenTarget,
+    read_interop_request, translate_host_arg, validate_open_target, write_interop_response,
+};
+use rsl_proto::{DEFAULT_HOST_MOUNT, linux_to_haiku_path};
+
+const MAX_CONCURRENT_INTEROP_WORKERS: usize = 16;
+const MAX_CMD_OUTPUT_BYTES: usize = 1024 * 1024;
+
+/// Platform executor abstraction for host-side interop actions (mockable in Linux unit tests).
+pub trait HostInteropExecutor: Send + Sync + 'static {
+    fn open_target(&self, target: &ValidatedOpenTarget) -> Result<(), String>;
+    fn run_host_command(
+        &self,
+        program: &str,
+        args: &[String],
+        cwd: Option<&str>,
+    ) -> Result<(i32, Vec<u8>, Vec<u8>), String>;
+    fn clipboard_get(&self) -> Result<String, String>;
+    fn clipboard_set(&self, text: &str) -> Result<(), String>;
+}
+
+/// Real Haiku / RenkuOS host executor invoking `/boot/system/bin/open`,
+/// `/boot/system/bin/clipboard`, and host binaries.
+pub struct HaikuHostExecutor {
+    pub allow_host_exec: bool,
+}
+
+impl Default for HaikuHostExecutor {
+    fn default() -> Self {
+        Self {
+            allow_host_exec: true,
+        }
+    }
+}
+
+fn read_bounded<R: Read>(mut reader: R, limit: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let _ = (&mut reader).take(limit as u64).read_to_end(&mut out);
+    out
+}
+
+impl HostInteropExecutor for HaikuHostExecutor {
+    fn open_target(&self, target: &ValidatedOpenTarget) -> Result<(), String> {
+        let arg = match target {
+            ValidatedOpenTarget::Url(u) | ValidatedOpenTarget::HaikuPath(u) => u.as_str(),
+        };
+        let open_bin = if Path::new("/boot/system/bin/open").exists() {
+            "/boot/system/bin/open"
+        } else {
+            "open"
+        };
+        let status = Command::new(open_bin)
+            .arg(arg)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| format!("failed to launch '{open_bin}': {e}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("'{open_bin}' exited with status {status}"))
+        }
+    }
+
+    fn run_host_command(
+        &self,
+        program: &str,
+        args: &[String],
+        cwd: Option<&str>,
+    ) -> Result<(i32, Vec<u8>, Vec<u8>), String> {
+        if !self.allow_host_exec {
+            return Err("host command execution is disabled by rsld policy".into());
+        }
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(dir) = cwd
+            && Path::new(dir).is_dir()
+        {
+            cmd.current_dir(dir);
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to spawn host command '{program}': {e}"))?;
+
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let out_t = thread::spawn(move || {
+            stdout_pipe
+                .map(|p| read_bounded(p, MAX_CMD_OUTPUT_BYTES))
+                .unwrap_or_default()
+        });
+        let err_t = thread::spawn(move || {
+            stderr_pipe
+                .map(|p| read_bounded(p, MAX_CMD_OUTPUT_BYTES))
+                .unwrap_or_default()
+        });
+        let status = child
+            .wait()
+            .map_err(|e| format!("failed waiting for '{program}': {e}"))?;
+        let stdout = out_t.join().unwrap_or_default();
+        let stderr = err_t.join().unwrap_or_default();
+        Ok((status.code().unwrap_or(1), stdout, stderr))
+    }
+
+    fn clipboard_get(&self) -> Result<String, String> {
+        let clip_bin = if Path::new("/boot/system/bin/clipboard").exists() {
+            "/boot/system/bin/clipboard"
+        } else {
+            "clipboard"
+        };
+        let mut child = Command::new(clip_bin)
+            .arg("-p")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("failed to invoke '{clip_bin} -p': {e}"))?;
+        let data = child
+            .stdout
+            .take()
+            .map(|p| read_bounded(p, MAX_CLIP_LEN))
+            .unwrap_or_default();
+        let _ = child.wait();
+        Ok(String::from_utf8_lossy(&data).into_owned())
+    }
+
+    fn clipboard_set(&self, text: &str) -> Result<(), String> {
+        let clip_bin = if Path::new("/boot/system/bin/clipboard").exists() {
+            "/boot/system/bin/clipboard"
+        } else {
+            "clipboard"
+        };
+        if text.is_empty() {
+            let status = Command::new(clip_bin)
+                .arg("-r")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map_err(|e| format!("failed to invoke '{clip_bin} -r': {e}"))?;
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(format!("'{clip_bin} -r' failed with {status}"))
+            };
+        }
+        let mut child = Command::new(clip_bin)
+            .arg("-i")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("failed to invoke '{clip_bin} -i': {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        let status = child
+            .wait()
+            .map_err(|e| format!("failed waiting for '{clip_bin} -i': {e}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("'{clip_bin} -i' failed with {status}"))
+        }
+    }
+}
+
+/// Dispatch one `InteropRequest` through strict validation and `executor`.
+pub fn handle_interop_request(
+    req: InteropRequest,
+    executor: &dyn HostInteropExecutor,
+) -> InteropResponse {
+    match req {
+        InteropRequest::Open { target } => match validate_open_target(&target) {
+            Ok(valid) => match executor.open_target(&valid) {
+                Ok(()) => InteropResponse::Ok {
+                    message: String::new(),
+                },
+                Err(e) => InteropResponse::Error { message: e },
+            },
+            Err(e) => InteropResponse::Error { message: e },
+        },
+        InteropRequest::Run { program, args, cwd } => {
+            if program.is_empty()
+                || program.len() > 1024
+                || program.bytes().any(|b| b < 0x20 || b == 0x7f)
+            {
+                return InteropResponse::Error {
+                    message: "invalid host program name".into(),
+                };
+            }
+            if args.len() > MAX_INTEROP_ARGS {
+                return InteropResponse::Error {
+                    message: "too many arguments for host command".into(),
+                };
+            }
+            let translated_prog = translate_host_arg(&program);
+            let translated_args: Vec<String> = args.iter().map(|a| translate_host_arg(a)).collect();
+            let translated_cwd = if cwd.is_empty() {
+                None
+            } else {
+                linux_to_haiku_path(&cwd, DEFAULT_HOST_MOUNT)
+            };
+            match executor.run_host_command(
+                &translated_prog,
+                &translated_args,
+                translated_cwd.as_deref(),
+            ) {
+                Ok((exit_code, stdout, stderr)) => InteropResponse::RunResult {
+                    exit_code,
+                    stdout,
+                    stderr,
+                },
+                Err(e) => InteropResponse::Error { message: e },
+            }
+        }
+        InteropRequest::ClipGet => match executor.clipboard_get() {
+            Ok(text) => InteropResponse::ClipData { text },
+            Err(e) => InteropResponse::Error { message: e },
+        },
+        InteropRequest::ClipSet { text } => {
+            if text.len() > MAX_CLIP_LEN {
+                return InteropResponse::Error {
+                    message: "clipboard payload exceeds 1 MiB limit".into(),
+                };
+            }
+            match executor.clipboard_set(&text) {
+                Ok(()) => InteropResponse::Ok {
+                    message: String::new(),
+                },
+                Err(e) => InteropResponse::Error { message: e },
+            }
+        }
+    }
+}
+
+/// Derive the host UDS path for `VirtioVsock` guest->host interop connections: `<vsock>_20001`.
+#[must_use]
+pub fn interop_vsock_socket_path(vsock_socket: &Path, port: u32) -> PathBuf {
+    PathBuf::from(format!("{}_{port}", vsock_socket.display()))
+}
+
+/// Background Unix listener serving `InteropRequest`s forwarded by `VirtioVsock`.
+pub struct InteropServer {
+    socket_path: PathBuf,
+    stop: Arc<AtomicBool>,
+    accept_thread: Option<JoinHandle<()>>,
+}
+
+impl InteropServer {
+    pub fn start(
+        socket_path: PathBuf,
+        executor: Arc<dyn HostInteropExecutor>,
+    ) -> io::Result<Self> {
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = UnixListener::bind(&socket_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
+        }
+        listener.set_nonblocking(true)?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let active_workers = Arc::new(AtomicUsize::new(0));
+        let stop_c = Arc::clone(&stop);
+
+        let handle = thread::Builder::new()
+            .name("rsld-interop".into())
+            .spawn(move || {
+                while !stop_c.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            if active_workers.load(Ordering::Acquire)
+                                >= MAX_CONCURRENT_INTEROP_WORKERS
+                            {
+                                drop(stream);
+                                continue;
+                            }
+                            let exec = Arc::clone(&executor);
+                            let workers = Arc::clone(&active_workers);
+                            workers.fetch_add(1, Ordering::AcqRel);
+                            let _ = thread::Builder::new().name("rsld-iop-w".into()).spawn(
+                                move || {
+                                    Self::serve_connection(stream, exec.as_ref());
+                                    workers.fetch_sub(1, Ordering::AcqRel);
+                                },
+                            );
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(15));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            socket_path,
+            stop,
+            accept_thread: Some(handle),
+        })
+    }
+
+    fn serve_connection(mut stream: UnixStream, executor: &dyn HostInteropExecutor) {
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+        if let Ok(Some(req)) = read_interop_request(&mut stream) {
+            let resp = handle_interop_request(req, executor);
+            let _ = write_interop_response(&mut stream, &resp);
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.accept_thread.take() {
+            let _ = h.join();
+        }
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+impl Drop for InteropServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsl_proto::interop::{read_interop_response, write_interop_request};
+    use std::sync::Mutex;
+
+    type RanCmd = (String, Vec<String>, Option<String>);
+
+    struct MockExecutor {
+        opened: Mutex<Vec<ValidatedOpenTarget>>,
+        ran: Mutex<Vec<RanCmd>>,
+        clip: Mutex<String>,
+    }
+
+    impl MockExecutor {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                opened: Mutex::new(Vec::new()),
+                ran: Mutex::new(Vec::new()),
+                clip: Mutex::new(String::new()),
+            })
+        }
+    }
+
+    impl HostInteropExecutor for MockExecutor {
+        fn open_target(&self, target: &ValidatedOpenTarget) -> Result<(), String> {
+            self.opened.lock().unwrap().push(target.clone());
+            Ok(())
+        }
+
+        fn run_host_command(
+            &self,
+            program: &str,
+            args: &[String],
+            cwd: Option<&str>,
+        ) -> Result<(i32, Vec<u8>, Vec<u8>), String> {
+            self.ran.lock().unwrap().push((
+                program.to_owned(),
+                args.to_vec(),
+                cwd.map(str::to_owned),
+            ));
+            Ok((0, format!("ran:{program}").into_bytes(), Vec::new()))
+        }
+
+        fn clipboard_get(&self) -> Result<String, String> {
+            Ok(self.clip.lock().unwrap().clone())
+        }
+
+        fn clipboard_set(&self, text: &str) -> Result<(), String> {
+            *self.clip.lock().unwrap() = text.to_owned();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_interop_server_open_run_and_clipboard_roundtrip() {
+        let sock = std::env::temp_dir().join(format!("rsl-iop-test-{}.sock", std::process::id()));
+        let exec = MockExecutor::new();
+        let mut srv = InteropServer::start(sock.clone(), exec.clone()).unwrap();
+
+        let send = |req: &InteropRequest| -> InteropResponse {
+            let mut s = UnixStream::connect(&sock).unwrap();
+            write_interop_request(&mut s, req).unwrap();
+            read_interop_response(&mut s).unwrap().unwrap()
+        };
+
+        assert!(matches!(
+            send(&InteropRequest::Open {
+                target: "https://renkuos.org".into()
+            }),
+            InteropResponse::Ok { .. }
+        ));
+        assert!(matches!(
+            send(&InteropRequest::Open {
+                target: "/mnt/boot/home/doc.pdf".into()
+            }),
+            InteropResponse::Ok { .. }
+        ));
+        assert!(matches!(
+            send(&InteropRequest::Open {
+                target: "/mnt/boot/home/../../etc/passwd".into()
+            }),
+            InteropResponse::Error { .. }
+        ));
+
+        let run_resp = send(&InteropRequest::Run {
+            program: "StyledEdit".into(),
+            args: vec!["/mnt/boot/home/notes.txt".into(), "--line".into()],
+            cwd: "/mnt/boot/home".into(),
+        });
+        assert_eq!(
+            run_resp,
+            InteropResponse::RunResult {
+                exit_code: 0,
+                stdout: b"ran:StyledEdit".to_vec(),
+                stderr: Vec::new(),
+            }
+        );
+
+        assert!(matches!(
+            send(&InteropRequest::ClipSet {
+                text: "RenkuOS clipboard".into()
+            }),
+            InteropResponse::Ok { .. }
+        ));
+        assert_eq!(
+            send(&InteropRequest::ClipGet),
+            InteropResponse::ClipData {
+                text: "RenkuOS clipboard".into()
+            }
+        );
+
+        assert_eq!(
+            *exec.opened.lock().unwrap(),
+            vec![
+                ValidatedOpenTarget::Url("https://renkuos.org".into()),
+                ValidatedOpenTarget::HaikuPath("/boot/home/doc.pdf".into()),
+            ]
+        );
+        assert_eq!(
+            *exec.ran.lock().unwrap(),
+            vec![(
+                "StyledEdit".into(),
+                vec!["/boot/home/notes.txt".into(), "--line".into()],
+                Some("/boot/home".into()),
+            )]
+        );
+
+        srv.stop();
+        assert!(!sock.exists());
+    }
+}

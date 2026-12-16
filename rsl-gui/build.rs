@@ -13,6 +13,7 @@ fn haiku_devel_headers(nvmm: &str) -> Vec<String> {
         "/os",
         "/os/app",
         "/os/interface",
+        "/os/media",
         "/os/support",
         "/os/kernel",
         "/os/storage",
@@ -226,5 +227,6 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=be_shim");
     println!("cargo:rustc-link-lib=dylib=be");
+    println!("cargo:rustc-link-lib=dylib=media");
     println!("cargo:rustc-link-lib=dylib=stdc++");
 }

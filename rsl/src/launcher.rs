@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use rsl_proto::VmConfigSnapshot;
 
+use crate::interop::{HaikuHostExecutor, InteropServer, interop_vsock_socket_path};
 use crate::provision::ProvisionConfig;
 use crate::{AgentEndpoint, PortForwardSink, RunningVm, VmLauncher};
 
@@ -163,6 +164,7 @@ pub struct VmmCliLauncher {
     cfg: RwLock<VmmCliConfig>,
     daemon_socket: RwLock<Option<PathBuf>>,
     persistent_gui: Mutex<Option<PersistentGui>>,
+    interop_server: Mutex<Option<InteropServer>>,
 }
 
 impl VmmCliLauncher {
@@ -172,6 +174,26 @@ impl VmmCliLauncher {
             cfg: RwLock::new(cfg),
             daemon_socket: RwLock::new(None),
             persistent_gui: Mutex::new(None),
+            interop_server: Mutex::new(None),
+        }
+    }
+
+    fn ensure_interop_server(&self) {
+        let vsock_path = self.cfg.read().ok().and_then(|c| c.vsock_socket.clone());
+        let Some(vsock_path) = vsock_path else {
+            return;
+        };
+        let Ok(mut slot) = self.interop_server.lock() else {
+            return;
+        };
+        if slot.is_some() {
+            return;
+        }
+        let sock =
+            interop_vsock_socket_path(&vsock_path, rsl_proto::interop::DEFAULT_INTEROP_PORT);
+        let exec = Arc::new(HaikuHostExecutor::default());
+        if let Ok(srv) = InteropServer::start(sock, exec) {
+            *slot = Some(srv);
         }
     }
 
@@ -204,10 +226,14 @@ impl VmmCliLauncher {
             .ok()
             .and_then(|g| g.clone());
         let mut gcmd = Command::new(gui_bin);
+        let audio_sock =
+            interop_vsock_socket_path(vsock_path, rsl_proto::interop::DEFAULT_AUDIO_PORT);
         gcmd.arg("--unix")
             .arg(&gui_sock)
             .arg("--shm-area-file")
-            .arg(&shm_info);
+            .arg(&shm_info)
+            .arg("--audio-unix")
+            .arg(&audio_sock);
         if let Some(ds) = daemon_sock.as_ref() {
             gcmd.arg("--daemon-sock").arg(ds).arg("--deskbar");
         }
@@ -358,6 +384,7 @@ impl VmLauncher for VmmCliLauncher {
         if let Ok(mut ds) = self.daemon_socket.write() {
             *ds = Some(daemon_socket.to_path_buf());
         }
+        self.ensure_interop_server();
         let _ = self.ensure_gui_process()?;
         Ok(())
     }
@@ -367,6 +394,11 @@ impl VmLauncher for VmmCliLauncher {
             && let Some(mut pg) = slot.take()
         {
             pg.stop();
+        }
+        if let Ok(mut slot) = self.interop_server.lock()
+            && let Some(mut srv) = slot.take()
+        {
+            srv.stop();
         }
     }
 
@@ -450,6 +482,7 @@ impl VmLauncher for VmmCliLauncher {
             crate::provision::ensure_disk_provisioned(prov)?;
         }
 
+        self.ensure_interop_server();
         let gui_shm_info = self.ensure_gui_process()?;
         if let Some(shm) = gui_shm_info.as_ref() {
             let _ = std::fs::remove_file(shm);

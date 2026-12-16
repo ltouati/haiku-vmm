@@ -266,6 +266,11 @@ fn run_pid1_reaper_if_needed() -> bool {
 }
 
 fn main() -> std::io::Result<()> {
+    let raw_args: Vec<String> = env::args().collect();
+    if let Some(code) = rsl_agent::interop::maybe_dispatch_multicall(&raw_args) {
+        std::process::exit(code);
+    }
+
     let mut listen_addr = format!("0.0.0.0:{DEFAULT_AGENT_PORT}");
     let mut init_mode = std::process::id() == 1;
     let mut enable_gui = true;
@@ -294,6 +299,8 @@ fn main() -> std::io::Result<()> {
 
     let default_user = if init_mode {
         let u = bootstrap_guest_init();
+        let agent_bin = env::current_exe().unwrap_or_else(|_| PathBuf::from("/sbin/rsl-agent"));
+        rsl_agent::interop::install_guest_interop_shims(&agent_bin);
         if run_pid1_reaper_if_needed() {
             return Ok(());
         }

@@ -23,6 +23,7 @@
 #include <Screen.h>
 #include <SeparatorView.h>
 #include <Slider.h>
+#include <SoundPlayer.h>
 #include <String.h>
 #include <StringView.h>
 #include <TextControl.h>
@@ -37,6 +38,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "rsl_icon_hvif.h"
 #include "rsl_tray_protocol.h"
@@ -118,6 +120,7 @@ struct BeKeyMapRaw {
 };
 
 struct BeAppHandle;
+struct BeAudioHandle;
 
 }  // extern "C"
 
@@ -1241,6 +1244,123 @@ bool ConfigPopupWindow::QuitRequested() {
     return true;
 }
 
+class RslAudioPlayer {
+public:
+    static constexpr size_t kRingSize = 192 * 1024;  // ~1.0s @ 48 kHz stereo S16LE
+
+    RslAudioPlayer() : ring_(kRingSize, 0) {}
+
+    ~RslAudioPlayer() { StopPlayer(); }
+
+    void Configure(uint32_t sample_rate, uint16_t channels) {
+        uint32_t rate = std::clamp<uint32_t>(sample_rate, 8000u, 192000u);
+        uint16_t ch = (channels == 1) ? 1 : 2;
+        if (player_ != nullptr && rate == rate_ && ch == channels_) {
+            return;
+        }
+        StopPlayer();
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            rpos_ = 0;
+            wpos_ = 0;
+            count_ = 0;
+            rate_ = rate;
+            channels_ = ch;
+        }
+        media_raw_audio_format fmt = media_raw_audio_format::wildcard;
+        fmt.frame_rate = static_cast<float>(rate);
+        fmt.channel_count = ch;
+        fmt.format = media_raw_audio_format::B_AUDIO_SHORT;
+        fmt.byte_order = B_MEDIA_LITTLE_ENDIAN;
+        fmt.buffer_size = 4096;
+
+        auto* p = new BSoundPlayer(&fmt, "RSL Audio", &RslAudioPlayer::PlayCallback, nullptr, this);
+        if (p->InitCheck() != B_OK) {
+            delete p;
+            return;
+        }
+        p->SetHasData(true);
+        if (p->Start() != B_OK) {
+            delete p;
+            return;
+        }
+        player_ = p;
+    }
+
+    void WritePcm(const uint8_t* data, size_t len) {
+        if (data == nullptr || len == 0) return;
+        if (player_ == nullptr) {
+            Configure(rate_, channels_);
+        }
+        std::lock_guard<std::mutex> lock(mu_);
+        size_t avail = kRingSize - count_;
+        size_t to_write = std::min(len, avail);
+        if (to_write == 0) return;
+        size_t first = std::min(to_write, kRingSize - wpos_);
+        std::memcpy(ring_.data() + wpos_, data, first);
+        if (to_write > first) {
+            std::memcpy(ring_.data(), data + first, to_write - first);
+        }
+        wpos_ = (wpos_ + to_write) % kRingSize;
+        count_ += to_write;
+    }
+
+    void Flush() {
+        // Wait briefly for buffered samples to drain (up to 400ms), then stop to save CPU.
+        for (int i = 0; i < 20; ++i) {
+            size_t rem = 0;
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                rem = count_;
+            }
+            if (rem == 0) break;
+            snooze(20000);
+        }
+        StopPlayer();
+    }
+
+private:
+    void StopPlayer() {
+        if (player_ != nullptr) {
+            player_->Stop(true, true);
+            delete player_;
+            player_ = nullptr;
+        }
+    }
+
+    static void PlayCallback(void* cookie, void* buffer, size_t size,
+                             const media_raw_audio_format&) {
+        auto* self = static_cast<RslAudioPlayer*>(cookie);
+        auto* dst = static_cast<uint8_t*>(buffer);
+        size_t copied = 0;
+        {
+            std::lock_guard<std::mutex> lock(self->mu_);
+            copied = std::min(size, self->count_);
+            if (copied > 0) {
+                size_t first = std::min(copied, kRingSize - self->rpos_);
+                std::memcpy(dst, self->ring_.data() + self->rpos_, first);
+                if (copied > first) {
+                    std::memcpy(dst + first, self->ring_.data(), copied - first);
+                }
+                self->rpos_ = (self->rpos_ + copied) % kRingSize;
+                self->count_ -= copied;
+            }
+        }
+        if (copied < size) {
+            std::memset(dst + copied, 0, size - copied);
+        }
+    }
+
+    BSoundPlayer* player_ = nullptr;
+    std::mutex mu_;
+    std::vector<uint8_t> ring_;
+    size_t rpos_ = 0;
+    size_t wpos_ = 0;
+    size_t count_ = 0;
+    uint32_t rate_ = 48000;
+    uint16_t channels_ = 2;
+};
+
 }  // namespace
 
 extern "C" {
@@ -1387,6 +1507,32 @@ void be_read_key_map(void (*cb)(void* ud, const BeKeyMapRaw* km), void* ud) {
     }
     std::free(map);
     std::free(chars);
+}
+
+BeAudioHandle* be_audio_create() {
+    return reinterpret_cast<BeAudioHandle*>(new RslAudioPlayer());
+}
+
+void be_audio_configure(BeAudioHandle* audio, uint32_t sample_rate, uint16_t channels) {
+    if (audio != nullptr) {
+        reinterpret_cast<RslAudioPlayer*>(audio)->Configure(sample_rate, channels);
+    }
+}
+
+void be_audio_write(BeAudioHandle* audio, const uint8_t* pcm, size_t len) {
+    if (audio != nullptr) {
+        reinterpret_cast<RslAudioPlayer*>(audio)->WritePcm(pcm, len);
+    }
+}
+
+void be_audio_flush(BeAudioHandle* audio) {
+    if (audio != nullptr) {
+        reinterpret_cast<RslAudioPlayer*>(audio)->Flush();
+    }
+}
+
+void be_audio_destroy(BeAudioHandle* audio) {
+    delete reinterpret_cast<RslAudioPlayer*>(audio);
 }
 
 }  // extern "C"
