@@ -23,6 +23,7 @@
 #include <Mime.h>
 #include <OS.h>
 #include <PopUpMenu.h>
+#include <Roster.h>
 #include <Screen.h>
 #include <SeparatorView.h>
 #include <Slider.h>
@@ -1092,7 +1093,32 @@ public:
         cb_.on_ready(cb_.user_data, sw, sh);
     }
 
+    void RequestAppQuit() {
+        allow_app_quit_.store(true, std::memory_order_release);
+        PostMessage(B_QUIT_REQUESTED);
+    }
+
     bool QuitRequested() override {
+        // When Deskbar's "Close all" sends B_QUIT_REQUESTED to this team while Linux
+        // windows are open, close the Linux windows cleanly instead of killing the
+        // persistent background tray host.
+        if (!allow_app_quit_.load(std::memory_order_acquire)) {
+            std::vector<BMessenger> open;
+            {
+                std::lock_guard<std::mutex> lock(win_mu_);
+                open.reserve(windows_.size());
+                for (const auto& kv : windows_) {
+                    open.push_back(kv.second);
+                }
+            }
+            if (!open.empty()) {
+                for (auto& msgr : open) {
+                    msgr.SendMessage(B_QUIT_REQUESTED);
+                }
+                return false;
+            }
+        }
+        UpdateDeskbarTeamEntry("");
         RemoveFromDeskbar();
         CloseConfigPopup();
         StopClipboardWatch();
@@ -1289,13 +1315,15 @@ public:
             std::lock_guard<std::mutex> lock(win_mu_);
             if (windows_.size() >= kMaxWindows) return;
         }
-        auto* win = new ShimWindow(this, wid, w, h, title, cb_);
+        const char* safe_title = (title != nullptr && title[0] != '\0') ? title : "Linux App";
+        auto* win = new ShimWindow(this, wid, w, h, safe_title, cb_);
         BMessenger msgr(win);
         bool inserted = false;
         {
             std::lock_guard<std::mutex> lock(win_mu_);
             if (windows_.size() < kMaxWindows) {
                 windows_[wid] = msgr;
+                window_titles_[wid] = safe_title;
                 inserted = true;
             }
         }
@@ -1305,36 +1333,46 @@ public:
             return;
         }
         win->Show();
+        SyncDeskbarTaskbar();
     }
 
     void ForgetWindow(uint32_t wid, ShimWindow* expected) {
-        std::lock_guard<std::mutex> lock(win_mu_);
-        auto it = windows_.find(wid);
-        if (it != windows_.end()) {
-            BLooper* looper = nullptr;
-            it->second.Target(&looper);
-            if (looper == expected || !it->second.IsValid()) {
-                windows_.erase(it);
+        bool erased = false;
+        {
+            std::lock_guard<std::mutex> lock(win_mu_);
+            auto it = windows_.find(wid);
+            if (it != windows_.end()) {
+                BLooper* looper = nullptr;
+                it->second.Target(&looper);
+                if (looper == expected || !it->second.IsValid()) {
+                    windows_.erase(it);
+                    window_titles_.erase(wid);
+                    erased = true;
+                }
             }
         }
+        if (erased) SyncDeskbarTaskbar();
     }
 
     void SetWindowTitle(uint32_t wid, const char* title) {
+        const char* safe_title = (title != nullptr && title[0] != '\0') ? title : "Linux App";
         BMessenger msgr;
         {
             std::lock_guard<std::mutex> lock(win_mu_);
             auto it = windows_.find(wid);
             if (it == windows_.end()) return;
             msgr = it->second;
+            window_titles_[wid] = safe_title;
         }
         if (msgr.LockTarget()) {
             BLooper* looper = nullptr;
             auto* win = dynamic_cast<ShimWindow*>(msgr.Target(&looper));
             if (win != nullptr) {
-                win->SetTitle((title != nullptr && title[0] != '\0') ? title : "Linux App");
+                win->SetTitle(safe_title);
             }
             if (looper != nullptr) looper->Unlock();
         }
+        SyncDeskbarTaskbar();
     }
 
     void BlitWindow(uint32_t wid, uint32_t buf_w, uint32_t buf_h, uint32_t dx, uint32_t dy,
@@ -1366,6 +1404,7 @@ public:
             if (it == windows_.end()) return;
             msgr = it->second;
             windows_.erase(it);
+            window_titles_.erase(wid);
         }
         if (msgr.LockTarget()) {
             BLooper* looper = nullptr;
@@ -1377,6 +1416,7 @@ public:
                 looper->Unlock();
             }
         }
+        SyncDeskbarTaskbar();
     }
 
     void DestroyAllWindows() {
@@ -1384,6 +1424,7 @@ public:
         {
             std::lock_guard<std::mutex> lock(win_mu_);
             copy.swap(windows_);
+            window_titles_.clear();
         }
         for (auto& kv : copy) {
             if (kv.second.LockTarget()) {
@@ -1397,9 +1438,77 @@ public:
                 }
             }
         }
+        SyncDeskbarTaskbar();
     }
 
 private:
+    static std::string ExtractAppLabel(const std::string& title) {
+        if (title.empty() || title == "Linux App") return "Linux Apps";
+        const std::string sep = " - ";
+        size_t pos = title.rfind(sep);
+        std::string label = (pos != std::string::npos && pos + sep.size() < title.size())
+            ? title.substr(pos + sep.size())
+            : title;
+        while (!label.empty() && (label.front() == ' ' || label.front() == '\t')) {
+            label.erase(label.begin());
+        }
+        while (!label.empty() && (label.back() == ' ' || label.back() == '\t')) {
+            label.pop_back();
+        }
+        if (label.empty()) return "Linux Apps";
+        if (label.size() > 48) label.resize(48);
+        return label;
+    }
+
+    void SyncDeskbarTaskbar() {
+        std::string desired;
+        {
+            std::lock_guard<std::mutex> lock(win_mu_);
+            if (!windows_.empty()) {
+                for (const auto& kv : windows_) {
+                    auto tit = window_titles_.find(kv.first);
+                    std::string app = ExtractAppLabel(tit != window_titles_.end() ? tit->second : "");
+                    if (desired.empty()) {
+                        desired = app;
+                    } else if (desired != app) {
+                        desired = "Linux Apps";
+                        break;
+                    }
+                }
+                if (desired.empty()) desired = "Linux Apps";
+            }
+        }
+        UpdateDeskbarTeamEntry(desired);
+    }
+
+    void UpdateDeskbarTeamEntry(const std::string& desired_label) {
+        std::lock_guard<std::mutex> lock(taskbar_mu_);
+        if (desired_label == taskbar_label_) return;
+
+        app_info info{};
+        if (GetAppInfo(&info) != B_OK) return;
+
+        BMessenger deskbar("application/x-vnd.Be-TSKB");
+        if (!deskbar.IsValid()) return;
+
+        if (!taskbar_label_.empty()) {
+            BMessage quit_msg(B_SOME_APP_QUIT);
+            quit_msg.AddInt32("be:team", info.team);
+            deskbar.SendMessage(&quit_msg);
+        }
+        if (!desired_label.empty()) {
+            entry_ref ref = info.ref;
+            ref.set_name(desired_label.c_str());
+            BMessage launch_msg(B_SOME_APP_LAUNCHED);
+            launch_msg.AddInt32("be:team", info.team);
+            launch_msg.AddInt32("be:flags", static_cast<int32>(B_SINGLE_LAUNCH));
+            launch_msg.AddString("be:signature", info.signature);
+            launch_msg.AddRef("be:ref", &ref);
+            deskbar.SendMessage(&launch_msg);
+        }
+        taskbar_label_ = desired_label;
+    }
+
     static void PushStatusToTray(BMessenger& tray, const OwnedVmStatus& snap) {
         BMessage st(kMsgTrayStatus);
         st.AddInt32("state", snap.state);
@@ -1418,6 +1527,10 @@ private:
     BeCallbacks cb_;
     std::mutex win_mu_;
     std::unordered_map<uint32_t, BMessenger> windows_;
+    std::unordered_map<uint32_t, std::string> window_titles_;
+    std::mutex taskbar_mu_;
+    std::string taskbar_label_;
+    std::atomic<bool> allow_app_quit_{false};
     std::mutex popup_mu_;
     ConfigPopupWindow* config_popup_ = nullptr;
     BMessenger popup_messenger_;
@@ -1617,7 +1730,7 @@ void be_app_run(BeAppHandle* app) {
 
 void be_app_quit(BeAppHandle* app) {
     if (app != nullptr) {
-        reinterpret_cast<ShimApp*>(app)->PostMessage(B_QUIT_REQUESTED);
+        reinterpret_cast<ShimApp*>(app)->RequestAppQuit();
     }
 }
 
