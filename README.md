@@ -40,6 +40,14 @@ Run full multi-core Linux CLI toolchains, development servers, and **native Wayl
   - Pure-Rust in-guest Wayland compositor (`wl_shm`, `xdg-shell`, `xdg_positioner` popups/context menus, subsurfaces) paired with a Rust Haiku `libbe.so` desktop bridge.
   - Zero-copy IVSHMEM framebuffer + `FrameAck` pacing (**240+ FPS @ 720p**, **210+ FPS @ 900p** on bare-metal Intel VMX).
   - **Bidirectional clipboard sharing** (`BClipboard` ↔ `wl_data_device`) and **live keyboard layout sync** (`get_key_map()` → XKB, including AZERTY/dead keys).
+- **Guest ↔ Host Shell & Media Interop (over `VirtIO-Vsock`)**:
+  - `haiku-open` / `renku-open` / `xdg-open` opens URLs and `/mnt/boot/...` files natively in Haiku `/bin/open`.
+  - `haiku-run` / `renku-run` executes Haiku host binaries from inside Linux shells with automatic `/mnt/boot` → `/boot` path translation.
+  - `rsl-clip` / `wl-copy` / `wl-paste` provides headless CLI clipboard access to Haiku `BClipboard`.
+  - `rsl-audio-play` + `/etc/asound.conf` streams stereo 48 kHz S16LE PCM audio to Haiku's Media Kit (`BSoundPlayer`).
+- **Multi-Distro Management & Zero-Config Startup**:
+  - `rsl --list`, `rsl -d <distro>`, `rsl --set-default`, `rsl --install <ubuntu|alpine|debian>`, `rsl --import`, `rsl --export`, `rsl --unregister`, plus a live **Distribution** selector dropdown in the Deskbar popup.
+  - Zero-flag `rsld` auto-discovery, lazy `rsld` auto-spawn from `rsl`, Haiku `launch_daemon` service ([packaging/rsl.launch](packaging/rsl.launch)), HaikuPorts recipe ([packaging/rsl-0.1.0.recipe](packaging/rsl-0.1.0.recipe)), and `.hpkg` builder ([packaging/build_hpkg.py](packaging/build_hpkg.py)).
 - **Native BeOS/Haiku Desktop Integration**:
   - Custom **HVIF vector icon (`BEOS:ICON`)** embedded in `rsl-gui` and `rsl-tray`.
   - **Deskbar tray replicant (`rsl-tray`)** with live status indicator (**Green** Running, **Amber** Paused, **Gray** Stopped), right-click quick actions menu, and left-click **VM Configuration & Control Popup** (Memory & CPU Core sliders, Idle timeout, Networking/Balloon/Host-Share/GUI toggles, `Start`, `Pause`/`Resume`, `Restart`, `Stop`, `Save`, and `Apply & Restart`).
@@ -125,15 +133,38 @@ When started with `--gui`, `rsld` launches `rsl-gui --deskbar`, which automatica
 ./rsl --sync-shortcuts
 ```
 
-### 3. Manage the VM (Deskbar Tray or CLI)
-Click the **RSL** cube icon in the Deskbar tray to adjust **Memory**, **CPU Cores**, **Idle auto-shutdown**, and device toggles, or click **Start / Pause / Resume / Restart / Stop**. The same controls are available from the CLI:
+### 3. Manage Distributions & VMs (Deskbar Tray or CLI)
+Click the **RSL** cube icon in the Deskbar tray to switch distributions, adjust **Memory**, **CPU Cores**, **Idle auto-shutdown**, and device toggles, or click **Start / Pause / Resume / Restart / Stop**. The same controls are available from the CLI:
 ```sh
+./rsl --list
+./rsl --install alpine --memory 512 --cpus 2
+./rsl -d alpine -- cat /etc/os-release
+./rsl --set-default ubuntu
+./rsl --import mydev ./rootfs.tar.gz
+./rsl --export ubuntu ./ubuntu-backup.tar.gz
+./rsl --unregister alpine
+
 ./rsl --status
 ./rsl --start
 ./rsl --pause
 ./rsl --resume
 ./rsl --restart
 ./rsl --shutdown
+```
+
+### 4. Haiku ↔ Linux Shell & Media Interop (Inside Linux)
+```sh
+haiku-open https://renkuos.org
+haiku-open /mnt/boot/home/notes.txt
+haiku-run uname -a
+printf "hello RenkuOS" | rsl-clip
+rsl-clip --get
+```
+
+### 5. Build an Installable `.hpkg` Package
+```bash
+python3 packaging/build_hpkg.py
+# Produces target/rsl-0.1.0-1-x86_64.hpkg (includes binaries, kernel, guest assets & launch_daemon job)
 ```
 
 ---
@@ -190,9 +221,10 @@ python3 scripts/test_qcow2_provision_qemu.py
 - [x] `rsld` / `rsl` daemon, non-root host-matched user, auto port forwarding, first-boot Ubuntu/Alpine provisioning
 - [x] Rust `rsl-gui` Wayland-to-`BWindow` bridge, 32 MiB IVSHMEM zero-copy (240+ FPS), bidirectional clipboard, live Haiku keymap sync, Google Chrome support
 - [x] BeOS HVIF vector icon, Deskbar tray replicant (`rsl-tray`), and live VM Configuration & Control Popup
-- [ ] `haiku-open` / `xdg-open` URL & file opener + `haiku-run` (`binfmt_misc`) + optional PipeWire-to-MediaKit audio bridge
-- [ ] Multi-distro registry (`rsl --list`, `rsl -d <distro>`, `--install`, `--import`, `--export`, `--unregister`)
-- [ ] HaikuPorts `.hpkg` package & `launch_daemon` auto-start service
+- [x] `haiku-open` / `xdg-open` URL & file opener, `haiku-run` host command bridge, `rsl-clip` CLI clipboard, and Haiku Media Kit (`BSoundPlayer`) audio bridge
+- [x] Multi-distro registry (`rsl --list`, `rsl -d <distro>`, `--install`, `--import`, `--export`, `--unregister`) & Deskbar popup distro selector
+- [x] Zero-config lazy `rsld` auto-spawn, Haiku `launch_daemon` job, HaikuPorts `.recipe`, and `.hpkg` package builder
+- [ ] Phase 7 (Stretch): `VirtIO-GPU` + VirGL / Venus hardware GPU acceleration
 
 ---
 

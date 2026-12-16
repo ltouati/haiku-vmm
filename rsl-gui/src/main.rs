@@ -119,6 +119,15 @@ fn resolve_tray_addon(explicit: Option<PathBuf>) -> Option<PathBuf> {
             return Some(sibling);
         }
     }
+    for system_cand in [
+        "/boot/system/data/rsl/rsl-tray",
+        "/boot/system/bin/rsl-tray",
+    ] {
+        let p = PathBuf::from(system_cand);
+        if p.exists() {
+            return Some(p);
+        }
+    }
     None
 }
 

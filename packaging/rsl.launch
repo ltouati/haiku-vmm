@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MIT
+# Haiku / RenkuOS launch_daemon user service for RSL (Renku Subsystem for Linux).
+# Installed to /boot/system/data/launch/rsl (via .hpkg) or
+# /boot/home/config/settings/boot/launch/rsl (manual install).
+
+service x-vnd.RSL-Daemon {
+	launch /boot/system/bin/rsld
+	on initial_volumes_mounted
+	no_safemode
+}

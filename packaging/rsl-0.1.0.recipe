@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: MIT
+SUMMARY="Renku Subsystem for Linux (RSL) — NVMM hypervisor and WSL2/WSLg-style Linux subsystem"
+DESCRIPTION="RSL (Renku Subsystem for Linux) runs multi-core Linux CLI toolchains, \
+development servers, and native Wayland GUI applications seamlessly on RenkuOS/Haiku \
+using the NVMM hypervisor. Includes vmm-cli, rsld background supervisor, rsl multi-distro \
+CLI, native Haiku rsl-gui Wayland/audio bridge, rsl-tray Deskbar replicant with BeOS HVIF \
+icon, static Linux rsl-agent, bootstrap initramfs, and slim Linux 6.6.14 kernel."
+HOMEPAGE="https://github.com/ltouati/haiku-vmm"
+COPYRIGHT="2026 RenkuOS / Haiku VMM Contributors"
+LICENSE="MIT"
+REVISION="1"
+SOURCE_URI="https://github.com/ltouati/haiku-vmm/archive/refs/heads/main.tar.gz"
+SOURCE_DIR="haiku-vmm-main"
+
+ARCHITECTURES="!all x86_64"
+
+PROVIDES="
+	rsl = $portVersion
+	cmd:rsl = $portVersion
+	cmd:rsld = $portVersion
+	cmd:vmm_cli = $portVersion
+	cmd:rsl_gui = $portVersion
+	"
+
+REQUIRES="
+	haiku
+	cmd:curl
+	"
+
+BUILD_REQUIRES="
+	haiku_devel
+	"
+
+BUILD_PREREQUIRES="
+	cmd:cargo
+	cmd:g++
+	cmd:rc
+	cmd:xres
+	"
+
+BUILD()
+{
+	cargo build --release --bin vmm-cli --bin rsld --bin rsl --bin rsl-gui
+	xres -o target/release/rsl-gui target/release/rsl_icon.rsrc
+}
+
+INSTALL()
+{
+	mkdir -p "$binDir" "$dataDir/rsl" "$dataDir/launch"
+	cp target/release/vmm-cli "$binDir/vmm-cli"
+	cp target/release/rsld "$binDir/rsld"
+	cp target/release/rsl "$binDir/rsl"
+	cp target/release/rsl-gui "$binDir/rsl-gui"
+	cp target/release/rsl-tray "$dataDir/rsl/rsl-tray"
+	cp packaging/rsl.launch "$dataDir/launch/rsl"
+
+	# Optional prebuilt guest assets (if staged alongside sources)
+	if [ -f target/x86_64-unknown-linux-musl/release/rsl-agent ]; then
+		cp target/x86_64-unknown-linux-musl/release/rsl-agent "$dataDir/rsl/rsl-agent"
+	fi
+	if [ -f target/rsl-bootstrap.cpio.gz ]; then
+		cp target/rsl-bootstrap.cpio.gz "$dataDir/rsl/rsl-bootstrap.cpio.gz"
+	fi
+	if [ -f kernels/vmlinux-6.6.14 ]; then
+		cp kernels/vmlinux-6.6.14 "$dataDir/rsl/vmlinux-6.6.14"
+	fi
+}
