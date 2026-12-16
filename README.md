@@ -119,47 +119,47 @@ flowchart LR
 
 ### 1. Start the RSL Daemon (auto-provisions Ubuntu on first boot)
 ```sh
-./rsld \
+rsld \
   --kernel ./kernels/vmlinux-6.6.14 \
   --disk ./kernels/my-linux.qcow2 \
   --distro ubuntu --disk-size-gb 64 \
   --cpus 4 --memory 2048 \
   --vsock --balloon --gui
 ```
-Or run `./rsld` with zero flags to auto-discover the kernel and launch your default registered distribution. When GUI mode is enabled, `rsld` launches `rsl-gui --deskbar`, which automatically adds the **RSL** isometric cube icon to the Deskbar tray.
+Or run `rsld` with zero flags to auto-discover the kernel and launch your default registered distribution. When GUI mode is enabled, `rsld` launches `rsl-gui --deskbar`, which automatically adds the **RSL** isometric cube icon to the Deskbar tray.
 
 ### 2. Run Linux Commands, Shells & GUI Apps
 ```sh
 # Open an interactive Linux shell in your current RenkuOS directory (/mnt/boot/...)
-./rsl
+rsl
 
 # Run a command directly
-./rsl -- uname -a
+rsl -- uname -a
 
 # Launch a Linux Wayland GUI app natively on your RenkuOS desktop
-./rsl -- google-chrome --ozone-platform=wayland --no-sandbox --disable-gpu
+rsl -- google-chrome --ozone-platform=wayland --no-sandbox --disable-gpu
 
 # Sync installed Linux .desktop apps into RenkuOS Deskbar shortcuts
-./rsl --sync-shortcuts --prune
+rsl --sync-shortcuts --prune
 ```
 
 ### 3. Manage Distributions & VMs (Deskbar Tray or CLI)
 Click the **RSL** cube icon in the Deskbar tray to switch distributions, adjust **Memory**, **CPU Cores**, **Idle auto-shutdown**, and device toggles, or click **Start / Pause / Resume / Restart / Stop**. The same controls are available from the CLI:
 ```sh
-./rsl --list
-./rsl --install alpine --memory 512 --cpus 2
-./rsl -d alpine -- cat /etc/os-release
-./rsl --set-default ubuntu
-./rsl --import mydev ./rootfs.tar.gz
-./rsl --export ubuntu ./ubuntu-backup.tar.gz
-./rsl --unregister alpine
+rsl --list
+rsl --install alpine --memory 512 --cpus 2
+rsl -d alpine -- cat /etc/os-release
+rsl --set-default ubuntu
+rsl --import mydev ./rootfs.tar.gz
+rsl --export ubuntu ./ubuntu-backup.tar.gz
+rsl --unregister alpine
 
-./rsl --status
-./rsl --start
-./rsl --pause
-./rsl --resume
-./rsl --restart
-./rsl --shutdown
+rsl --status
+rsl --start
+rsl --pause
+rsl --resume
+rsl --restart
+rsl --shutdown
 ```
 
 ### 4. Networking, Docker & `*.rsl.local` Domains
