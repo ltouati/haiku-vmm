@@ -21,6 +21,10 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 const TLS_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const RENKU_NON_PACKAGED_CERTS_DIR: &str = "/boot/system/non-packaged/data/ssl/certs";
 const RENKU_HOME_CERTS_DIR: &str = "/boot/home/config/non-packaged/data/ssl/certs";
+const RENKU_SYSTEM_CA_BUNDLE: &str = "/boot/system/data/ssl/CARootCertificates.pem";
+const RENKU_USER_SETUP_ENV: &str = "/boot/home/config/settings/boot/UserSetupEnvironment";
+const CA_ENV_BEGIN: &str = "# BEGIN RSL CA";
+const CA_ENV_END: &str = "# END RSL CA";
 
 /// Paths to the local RSL Root CA and wildcard `*.rsl.local` leaf certificate.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -243,7 +247,9 @@ pub fn build_server_config(paths: &TlsCertPaths) -> Result<Arc<rustls::ServerCon
     Ok(Arc::new(cfg))
 }
 
-/// Install `ca_cert` into the RenkuOS OpenSSL trust store directory (`<subject_hash>.0`).
+/// Install `ca_cert` into the RenkuOS OpenSSL trust store directory (`<subject_hash>.0`),
+/// generate a combined `ca-bundle.pem` (system roots + RSL CA) for `libcurl` / WebPositive,
+/// and export `CURL_CA_BUNDLE` / `SSL_CERT_FILE` in `UserSetupEnvironment`.
 pub fn install_ca_in_renku_trust_store(ca_cert: &Path) -> Result<PathBuf> {
     let ca_s = ca_cert.to_string_lossy().into_owned();
     let hash = run_openssl(&["x509", "-noout", "-subject_hash", "-in", &ca_s])?;
@@ -254,6 +260,18 @@ pub fn install_ca_in_renku_trust_store(ca_cert: &Path) -> Result<PathBuf> {
 
     let pem = fs::read(ca_cert)
         .with_context(|| format!("failed to read CA cert '{}'", ca_cert.display()))?;
+
+    // Build combined CA bundle (system CARootCertificates.pem + RSL CA) for libcurl / WebPositive.
+    if let Some(cert_dir) = ca_cert.parent() {
+        let bundle_path = cert_dir.join("ca-bundle.pem");
+        let mut combined = fs::read(RENKU_SYSTEM_CA_BUNDLE).unwrap_or_default();
+        if !combined.is_empty() && !combined.ends_with(b"\n") {
+            combined.push(b'\n');
+        }
+        combined.extend_from_slice(&pem);
+        let _ = fs::write(&bundle_path, &combined);
+        let _ = update_user_setup_env_ca_bundle(Path::new(RENKU_USER_SETUP_ENV), &bundle_path);
+    }
 
     let mut last_err = None;
     for dir_str in [RENKU_NON_PACKAGED_CERTS_DIR, RENKU_HOME_CERTS_DIR] {
@@ -278,6 +296,37 @@ pub fn install_ca_in_renku_trust_store(ca_cert: &Path) -> Result<PathBuf> {
         "failed to install CA into RenkuOS trust store: {:?}",
         last_err
     ))
+}
+
+fn update_user_setup_env_ca_bundle(env_path: &Path, bundle_path: &Path) -> io::Result<()> {
+    if let Some(parent) = env_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let existing = fs::read_to_string(env_path).unwrap_or_default();
+    let mut kept = Vec::new();
+    let mut in_block = false;
+    for line in existing.lines() {
+        if line.trim() == CA_ENV_BEGIN {
+            in_block = true;
+            continue;
+        }
+        if line.trim() == CA_ENV_END {
+            in_block = false;
+            continue;
+        }
+        if !in_block {
+            kept.push(line);
+        }
+    }
+    let mut out = kept.join("\n");
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    let b = bundle_path.display();
+    out.push_str(&format!(
+        "{CA_ENV_BEGIN}\nexport CURL_CA_BUNDLE=\"{b}\"\nexport SSL_CERT_FILE=\"{b}\"\n{CA_ENV_END}\n"
+    ));
+    fs::write(env_path, out)
 }
 
 fn set_fd_nonblocking(fd: libc::c_int) {

@@ -42,7 +42,14 @@ impl Default for VmStatusSnapshot {
 pub fn format_routes_spec(routes: &[ActiveRouteInfo]) -> String {
     let mut lines = Vec::new();
     for r in routes {
-        let primary_host = match r.fqdns.first() {
+        // Prefer an RFC-valid hostname without underscores (e.g. `angry-lehmann.rsl.local`)
+        // so strict TLS hostname verification in WebPositive/WebKit matches cleanly.
+        let primary_host = match r
+            .fqdns
+            .iter()
+            .find(|h| !h.is_empty() && !h.contains('_'))
+            .or_else(|| r.fqdns.first())
+        {
             Some(h) if !h.is_empty() => h.as_str(),
             _ => continue,
         };

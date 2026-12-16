@@ -263,12 +263,19 @@ fn run_platform(cli: CliArgs) {
                     } else {
                         "open"
                     };
-                    let _ = std::process::Command::new(open_bin)
-                        .arg(&url)
+                    let mut cmd = std::process::Command::new(open_bin);
+                    cmd.arg(&url)
                         .stdin(std::process::Stdio::null())
                         .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .status();
+                        .stderr(std::process::Stdio::null());
+                    let ca_bundle = std::path::Path::new(
+                        "/boot/home/config/settings/rsl/certs/ca-bundle.pem",
+                    );
+                    if ca_bundle.is_file() {
+                        cmd.env("CURL_CA_BUNDLE", ca_bundle);
+                        cmd.env("SSL_CERT_FILE", ca_bundle);
+                    }
+                    let _ = cmd.status();
                 });
         }
     }

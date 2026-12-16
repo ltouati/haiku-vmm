@@ -558,7 +558,9 @@ impl RouteManager {
             return;
         }
         if let Some(parent) = self.hosts_path.parent() {
-            let tmp = parent.join(format!(".rsl-hosts.{}.tmp", std::process::id()));
+            static HOSTS_TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+            let seq = HOSTS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = parent.join(format!(".rsl-hosts.{}.{seq}.tmp", std::process::id()));
             if fs::write(&tmp, &updated).is_ok() && fs::rename(&tmp, &self.hosts_path).is_ok() {
                 return;
             }
