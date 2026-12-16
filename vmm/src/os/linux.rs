@@ -62,8 +62,9 @@ use crate::system::vmachine::pvclock::{
     PVCLOCK_TSC_FREQ_HZ, PvClockVcpuTimeInfo, PvClockWallClock, measure_host_tsc_hz,
 };
 use crate::system::vmachine::regs;
-use crate::system::vmachine::runner::VcpuRunner;
+use crate::system::vmachine::runner::{VcpuRunner, VmStatsEvent};
 use crate::system::vmachine::vcpu::Vcpu;
+use crate::telemetry::VmmTelemetry;
 use crate::types::{VmAction, VmExit};
 
 // CPU / Boot Constants
@@ -126,6 +127,7 @@ pub struct Linux64Guest {
     pub balloon_ctl_socket: Option<PathBuf>,
     pub vsock_uds_path: Option<PathBuf>,
     pub gui_shm_info: Option<PathBuf>,
+    pub telemetry: Option<Arc<VmmTelemetry>>,
 }
 
 impl Linux64Guest {
@@ -153,7 +155,14 @@ impl Linux64Guest {
             balloon_ctl_socket: None,
             vsock_uds_path: None,
             gui_shm_info: None,
+            telemetry: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_telemetry(mut self, telemetry: Arc<VmmTelemetry>) -> Self {
+        self.telemetry = Some(telemetry);
+        self
     }
 
     #[must_use]
@@ -788,6 +797,9 @@ impl Linux64Guest {
                     block_dev.set_memory(guest_mem.clone());
                     block_dev.set_injector(bsp_injector.clone(), pic.clone(), VIRTIO_BLK_IRQ); // IRQ 9
                     block_dev.set_level_trigger(true); // PCI uses Level Triggering
+                    if let Some(t) = self.telemetry.as_ref() {
+                        block_dev.set_telemetry(t.clone());
+                    }
                 }
 
                 // Wrap in PCI Device
@@ -898,6 +910,9 @@ impl Linux64Guest {
                 net_dev.set_level_trigger(true);
                 let net_msix = make_msix(2);
                 net_dev.set_msix(net_msix.clone());
+                if let Some(t) = self.telemetry.as_ref() {
+                    net_dev.set_telemetry(t.clone());
+                }
 
                 let pic_clone = pic.clone();
                 let params_irq = VIRTIO_NET_IRQ;
@@ -1050,6 +1065,9 @@ impl Linux64Guest {
                 vsock_dev.set_level_trigger(true);
                 let vsock_msix = make_msix(3);
                 vsock_dev.set_msix(vsock_msix.clone());
+                if let Some(t) = self.telemetry.as_ref() {
+                    vsock_dev.set_telemetry(t.clone());
+                }
 
                 let pic_clone = pic.clone();
                 let params_irq = VIRTIO_VSOCK_IRQ;
@@ -1103,6 +1121,9 @@ impl Linux64Guest {
                 fs_dev.set_level_trigger(true);
                 let fs_msix = make_msix(2);
                 fs_dev.set_msix(fs_msix.clone());
+                if let Some(t) = self.telemetry.as_ref() {
+                    fs_dev.set_telemetry(t.clone());
+                }
 
                 let pic_clone = pic.clone();
                 let params_irq = VIRTIO_FS_IRQ;
@@ -1352,6 +1373,7 @@ impl Linux64Guest {
                 let ap_ioapic = ioapic.clone();
                 let ap_backend = backend.clone();
                 let ap_guest_mem = guest_mem.clone();
+                let ap_telemetry = self.telemetry.clone();
                 let sig_set = set;
 
                 thread::Builder::new()
@@ -1375,6 +1397,7 @@ impl Linux64Guest {
                             &ap_smp,
                             &ap_shutdown,
                             &ap_reset_evt,
+                            ap_telemetry,
                         ) {
                             error!("AP vCPU {ap_id} fatal error: {e}");
                             ap_shutdown.store(true, Ordering::SeqCst);
@@ -1405,6 +1428,9 @@ impl Linux64Guest {
             let lapic_mem_handle = bsp_lapic.clone();
             let smp_msr = smp.clone();
             let smp_mem = smp.clone();
+            let bsp_telemetry_io = self.telemetry.clone();
+            let bsp_telemetry_mem = self.telemetry.clone();
+            let bsp_telemetry_stats = self.telemetry.clone();
 
             let mut runner = VcpuRunner::new(bsp)
                 .with_stop_flag(shutdown_flag.clone())
@@ -1425,7 +1451,17 @@ impl Linux64Guest {
                     )
                 })
                 .on_io(move |port, is_in, data, op_size, npc| {
-                    handle_io_exit(port, is_in, data, op_size, npc, &device_mgr_io, &reset_evt_clone)
+                    handle_io_exit(
+                        bsp_id,
+                        port,
+                        is_in,
+                        data,
+                        op_size,
+                        npc,
+                        &device_mgr_io,
+                        &reset_evt_clone,
+                        bsp_telemetry_io.as_deref(),
+                    )
                 })
                 .on_memory(move |gpa, is_write, inst_len, inst_bytes, value| {
                     handle_mmio_exit(
@@ -1440,6 +1476,7 @@ impl Linux64Guest {
                         &injector_handler,
                         &lapic_mem_handle,
                         &smp_mem,
+                        bsp_telemetry_mem.as_deref(),
                     )
                 })
                 .on_unknown(|reason| {
@@ -1453,8 +1490,26 @@ impl Linux64Guest {
                     Ok(VmAction::Continue)
                 });
 
-            if let Some(cb) = stats_cb {
-                runner = runner.on_stats(cb);
+            match (stats_cb, bsp_telemetry_stats) {
+                (Some(mut cb), Some(t)) => {
+                    runner = runner.on_stats(move |ev| {
+                        if let VmStatsEvent::Exit(kind) = ev {
+                            t.vcpu(bsp_id).record_exit_kind(kind);
+                        }
+                        cb(ev);
+                    });
+                }
+                (Some(cb), None) => {
+                    runner = runner.on_stats(cb);
+                }
+                (None, Some(t)) => {
+                    runner = runner.on_stats(move |ev| {
+                        if let VmStatsEvent::Exit(kind) = ev {
+                            t.vcpu(bsp_id).record_exit_kind(kind);
+                        }
+                    });
+                }
+                (None, None) => {}
             }
 
             macro_rules! handle_gdb {
@@ -1758,7 +1813,9 @@ fn dispatch_lapic_mmio<B: HypervisorBackend>(
     Ok(0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_io_exit(
+    vcpu_id: u32,
     port: u16,
     is_in: bool,
     data: &[u8],
@@ -1766,14 +1823,29 @@ fn handle_io_exit(
     npc: u64,
     device_mgr: &Arc<Mutex<vm_device::device_manager::IoManager>>,
     reset_evt: &Arc<AtomicBool>,
+    telemetry: Option<&VmmTelemetry>,
 ) -> anyhow::Result<VmAction> {
     if is_in {
         let len = usize::from(op_size).min(8);
         let mut read_data = [0xffu8; 8];
-        let _ = device_mgr
-            .lock()
-            .map_err(|_| anyhow!("Failed to lock device manager"))?
-            .pio_read(vm_device::bus::PioAddress(port), &mut read_data[..len]);
+        if let Some(t) = telemetry {
+            let t0 = std::time::Instant::now();
+            let guard = device_mgr
+                .lock()
+                .map_err(|_| anyhow!("Failed to lock device manager"))?;
+            let t1 = std::time::Instant::now();
+            let _ = guard.pio_read(vm_device::bus::PioAddress(port), &mut read_data[..len]);
+            drop(guard);
+            t.vcpu(vcpu_id).record_io_lock(
+                t1.duration_since(t0).as_nanos() as u64,
+                t1.elapsed().as_nanos() as u64,
+            );
+        } else {
+            let _ = device_mgr
+                .lock()
+                .map_err(|_| anyhow!("Failed to lock device manager"))?
+                .pio_read(vm_device::bus::PioAddress(port), &mut read_data[..len]);
+        }
 
         let mut val = 0u64;
         for (i, byte) in read_data[..len].iter().enumerate() {
@@ -1793,10 +1865,24 @@ fn handle_io_exit(
             next_rip: npc,
         })
     } else {
-        let _ = device_mgr
-            .lock()
-            .map_err(|_| anyhow!("Failed to lock device manager"))?
-            .pio_write(vm_device::bus::PioAddress(port), data);
+        if let Some(t) = telemetry {
+            let t0 = std::time::Instant::now();
+            let guard = device_mgr
+                .lock()
+                .map_err(|_| anyhow!("Failed to lock device manager"))?;
+            let t1 = std::time::Instant::now();
+            let _ = guard.pio_write(vm_device::bus::PioAddress(port), data);
+            drop(guard);
+            t.vcpu(vcpu_id).record_io_lock(
+                t1.duration_since(t0).as_nanos() as u64,
+                t1.elapsed().as_nanos() as u64,
+            );
+        } else {
+            let _ = device_mgr
+                .lock()
+                .map_err(|_| anyhow!("Failed to lock device manager"))?
+                .pio_write(vm_device::bus::PioAddress(port), data);
+        }
         if reset_evt.load(Ordering::SeqCst) {
             info!("Reset Signal Detected!");
             return Ok(VmAction::Shutdown);
@@ -1818,6 +1904,7 @@ fn handle_mmio_exit<B: HypervisorBackend>(
     injector: &crate::system::vmachine::vcpu::VcpuInjector<B>,
     lapic: &Arc<Mutex<Lapic<B>>>,
     smp: &Arc<SmpCoordinator<B>>,
+    telemetry: Option<&VmmTelemetry>,
 ) -> anyhow::Result<VmAction> {
     let decoded = if inst_len > 0 {
         let clamped = std::cmp::min(usize::from(inst_len), inst_bytes.len());
@@ -1870,19 +1957,49 @@ fn handle_mmio_exit<B: HypervisorBackend>(
     if is_write {
         let val_to_write = mmio.write_val.unwrap_or(value);
         let val_bytes = val_to_write.to_le_bytes();
-        device_mgr
-            .lock()
-            .map_err(|_| anyhow!("Failed to lock device manager"))?
-            .mmio_write(MmioAddress(gpa), &val_bytes[..mmio.size])
-            .map_err(|e| anyhow!("MMIO Write Error at {gpa:#x}: {e:?}"))?;
+        if let Some(t) = telemetry {
+            let t0 = std::time::Instant::now();
+            let guard = device_mgr
+                .lock()
+                .map_err(|_| anyhow!("Failed to lock device manager"))?;
+            let t1 = std::time::Instant::now();
+            let res = guard.mmio_write(MmioAddress(gpa), &val_bytes[..mmio.size]);
+            drop(guard);
+            t.vcpu(vcpu_id).record_io_lock(
+                t1.duration_since(t0).as_nanos() as u64,
+                t1.elapsed().as_nanos() as u64,
+            );
+            res.map_err(|e| anyhow!("MMIO Write Error at {gpa:#x}: {e:?}"))?;
+        } else {
+            device_mgr
+                .lock()
+                .map_err(|_| anyhow!("Failed to lock device manager"))?
+                .mmio_write(MmioAddress(gpa), &val_bytes[..mmio.size])
+                .map_err(|e| anyhow!("MMIO Write Error at {gpa:#x}: {e:?}"))?;
+        }
         Ok(VmAction::AdvanceRip(mmio.len))
     } else {
         let mut data = [0u8; 8];
-        device_mgr
-            .lock()
-            .map_err(|_| anyhow!("Failed to lock device manager"))?
-            .mmio_read(MmioAddress(gpa), &mut data[..mmio.size])
-            .map_err(|e| anyhow!("MMIO Read Error at {gpa:#x}: {e:?}"))?;
+        if let Some(t) = telemetry {
+            let t0 = std::time::Instant::now();
+            let guard = device_mgr
+                .lock()
+                .map_err(|_| anyhow!("Failed to lock device manager"))?;
+            let t1 = std::time::Instant::now();
+            let res = guard.mmio_read(MmioAddress(gpa), &mut data[..mmio.size]);
+            drop(guard);
+            t.vcpu(vcpu_id).record_io_lock(
+                t1.duration_since(t0).as_nanos() as u64,
+                t1.elapsed().as_nanos() as u64,
+            );
+            res.map_err(|e| anyhow!("MMIO Read Error at {gpa:#x}: {e:?}"))?;
+        } else {
+            device_mgr
+                .lock()
+                .map_err(|_| anyhow!("Failed to lock device manager"))?
+                .mmio_read(MmioAddress(gpa), &mut data[..mmio.size])
+                .map_err(|e| anyhow!("MMIO Read Error at {gpa:#x}: {e:?}"))?;
+        }
 
         let raw = u64::from_le_bytes(data);
         let val = regs::extend_mmio_read(Some(mmio.instruction), raw, mmio.size) << mmio.shift;
@@ -1907,6 +2024,7 @@ fn run_ap_vcpu<B: HypervisorBackend + 'static>(
     smp: &Arc<SmpCoordinator<B>>,
     shutdown_flag: &Arc<AtomicBool>,
     reset_evt: &Arc<AtomicBool>,
+    telemetry: Option<Arc<VmmTelemetry>>,
 ) -> anyhow::Result<()> {
     let ap_id = ap.id();
     let mach_ptr = ap.machine.raw_ptr();
@@ -1943,6 +2061,9 @@ fn run_ap_vcpu<B: HypervisorBackend + 'static>(
         let dm_mem = device_mgr.clone();
         let gm_mem = guest_mem.clone();
         let reset_io = reset_evt.clone();
+        let ap_telemetry_io = telemetry.clone();
+        let ap_telemetry_mem = telemetry.clone();
+        let ap_telemetry_stats = telemetry.clone();
 
         let mut runner = VcpuRunner::new(ap)
             .with_stop_flag(shutdown_flag.clone())
@@ -1963,7 +2084,17 @@ fn run_ap_vcpu<B: HypervisorBackend + 'static>(
                 )
             })
             .on_io(move |port, is_in, data, op_size, npc| {
-                handle_io_exit(port, is_in, data, op_size, npc, &dm_io, &reset_io)
+                handle_io_exit(
+                    ap_id,
+                    port,
+                    is_in,
+                    data,
+                    op_size,
+                    npc,
+                    &dm_io,
+                    &reset_io,
+                    ap_telemetry_io.as_deref(),
+                )
             })
             .on_memory(move |gpa, is_write, inst_len, inst_bytes, value| {
                 handle_mmio_exit(
@@ -1978,6 +2109,7 @@ fn run_ap_vcpu<B: HypervisorBackend + 'static>(
                     &injector_mem,
                     &lapic_mem,
                     &smp_mem,
+                    ap_telemetry_mem.as_deref(),
                 )
             })
             .on_unknown(move |reason| {
@@ -1988,6 +2120,14 @@ fn run_ap_vcpu<B: HypervisorBackend + 'static>(
                 debug!("AP {ap_id}: Unknown Exit {reason:#x}");
                 Ok(VmAction::Continue)
             });
+
+        if let Some(t) = ap_telemetry_stats {
+            runner = runner.on_stats(move |ev| {
+                if let VmStatsEvent::Exit(kind) = ev {
+                    t.vcpu(ap_id).record_exit_kind(kind);
+                }
+            });
+        }
 
         while !shutdown_flag.load(Ordering::SeqCst) && !smp.is_waiting_for_sipi(ap_id) {
             let exit = runner.run()?;

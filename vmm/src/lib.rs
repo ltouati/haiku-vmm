@@ -15,5 +15,6 @@
 pub mod devices;
 pub mod os;
 pub mod system;
+pub mod telemetry;
 pub mod types;
 pub mod utils;

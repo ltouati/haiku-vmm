@@ -37,6 +37,7 @@ use crate::devices::virtio::virtio_pci::VirtioConfigAccess;
 use crate::devices::virtio::{DeviceType, signal_virtio_queue_interrupt};
 use crate::system::backend::HypervisorBackend;
 use crate::system::vmachine::vcpu::VcpuInjector;
+use crate::telemetry::VmmTelemetry;
 
 const QUEUE_SIZE: u16 = 256;
 const RX_QUEUE_IDX: usize = 0;
@@ -138,6 +139,7 @@ struct SharedNetState<B: HypervisorBackend> {
     rx_pending: VecDeque<Vec<u8>>,
     tx_scratch: Vec<u8>,
     tx_completions: Vec<u16>,
+    telemetry: Option<Arc<VmmTelemetry>>,
 }
 
 struct WorkerHandle {
@@ -193,6 +195,7 @@ impl<B: HypervisorBackend> VirtioNetDevice<B> {
             rx_pending: VecDeque::with_capacity(64),
             tx_scratch: Vec::with_capacity(VIRTIO_NET_HDR_V1_LEN + MAX_ETH_FRAME_LEN),
             tx_completions: Vec::with_capacity(64),
+            telemetry: None,
         };
 
         Ok(Self {
@@ -222,6 +225,13 @@ impl<B: HypervisorBackend> VirtioNetDevice<B> {
 
     pub fn set_msix(&mut self, msix: Arc<MsixConfig>) {
         self.state.lock().expect("Poisoned VirtioNet lock").msix = Some(msix);
+    }
+
+    pub fn set_telemetry(&mut self, telemetry: Arc<VmmTelemetry>) {
+        self.state
+            .lock()
+            .expect("Poisoned VirtioNet lock")
+            .telemetry = Some(telemetry);
     }
 
     fn stop_worker(&self) {
@@ -309,6 +319,9 @@ impl<B: HypervisorBackend> VirtioNetDevice<B> {
                 );
             }
             let _ = queue.add_used(mem, head_index, offset as u32);
+            if let Some(telemetry) = state.telemetry.as_ref() {
+                telemetry.net.record_rx(frame.len() as u64);
+            }
             used_any = true;
         }
 
@@ -393,6 +406,8 @@ impl<B: HypervisorBackend> VirtioNetDevice<B> {
                 for frame in got_frames {
                     if guard.rx_pending.len() < MAX_PENDING_FRAMES {
                         guard.rx_pending.push_back(frame);
+                    } else if let Some(telemetry) = guard.telemetry.as_ref() {
+                        telemetry.net.record_rx_drop();
                     }
                 }
                 if !guard.rx_pending.is_empty()
@@ -540,6 +555,7 @@ impl<B: HypervisorBackend + 'static> VirtioMmioDevice for VirtioNetDevice<B> {
                         tx_pending,
                         tx_scratch,
                         tx_completions,
+                        telemetry,
                         ..
                     } = &mut *state;
 
@@ -571,19 +587,26 @@ impl<B: HypervisorBackend + 'static> VirtioMmioDevice for VirtioNetDevice<B> {
                                 }
                             }
 
-                            if tx_scratch.len() > hdr_len
-                                && tx_pending.len() < MAX_PENDING_FRAMES
-                            {
-                                let hdr_flags = tx_scratch[0];
-                                let mut frame = tx_scratch[hdr_len..].to_vec();
-                                if (hdr_flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) != 0 {
-                                    let csum_start =
-                                        u16::from_le_bytes([tx_scratch[6], tx_scratch[7]]);
-                                    let csum_offset =
-                                        u16::from_le_bytes([tx_scratch[8], tx_scratch[9]]);
-                                    complete_tx_checksum(&mut frame, csum_start, csum_offset);
+                            if tx_scratch.len() > hdr_len {
+                                if tx_pending.len() < MAX_PENDING_FRAMES {
+                                    let hdr_flags = tx_scratch[0];
+                                    let mut frame = tx_scratch[hdr_len..].to_vec();
+                                    let csum_offloaded =
+                                        (hdr_flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) != 0;
+                                    if csum_offloaded {
+                                        let csum_start =
+                                            u16::from_le_bytes([tx_scratch[6], tx_scratch[7]]);
+                                        let csum_offset =
+                                            u16::from_le_bytes([tx_scratch[8], tx_scratch[9]]);
+                                        complete_tx_checksum(&mut frame, csum_start, csum_offset);
+                                    }
+                                    if let Some(t) = telemetry.as_ref() {
+                                        t.net.record_tx(frame.len() as u64, csum_offloaded);
+                                    }
+                                    tx_pending.push_back(frame);
+                                } else if let Some(t) = telemetry.as_ref() {
+                                    t.net.record_tx_drop();
                                 }
-                                tx_pending.push_back(frame);
                             }
                             tx_completions.push(head_index);
                         });

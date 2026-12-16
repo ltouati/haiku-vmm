@@ -22,6 +22,7 @@ use crate::devices::pic::Pic;
 use crate::devices::virtio::{DeviceType, default_signal_interrupt, signal_level_interrupt};
 use crate::system::backend::HypervisorBackend;
 use crate::system::vmachine::vcpu::VcpuInjector;
+use crate::telemetry::VmmTelemetry;
 
 /// Parsed block request.
 struct ParsedRequest {
@@ -58,6 +59,7 @@ pub struct BlockDevice<B: HypervisorBackend> {
     state: Arc<Mutex<SharedState<B>>>,
     backing: Arc<Mutex<BlockBacking>>,
     injector: Option<VcpuInjector<B>>,
+    telemetry: Option<Arc<VmmTelemetry>>,
 }
 
 impl<B: HypervisorBackend> BlockDevice<B> {
@@ -154,7 +156,12 @@ impl<B: HypervisorBackend> BlockDevice<B> {
             state: Arc::new(Mutex::new(state)),
             backing: Arc::new(Mutex::new(backing)),
             injector: None,
+            telemetry: None,
         })
+    }
+
+    pub fn set_telemetry(&mut self, telemetry: Arc<VmmTelemetry>) {
+        self.telemetry = Some(telemetry);
     }
 
     pub fn set_memory(&mut self, mem: GuestMemoryMmap) {
@@ -624,10 +631,35 @@ impl<B: HypervisorBackend> VirtioMmioDevice for BlockDevice<B> {
                 let parsed = Self::parse_request_from_chain(&request, &mut chain);
 
                 // Synchronous I/O
-                let (used_len, _) = {
+                let io_start = self.telemetry.as_ref().map(|_| std::time::Instant::now());
+                let (used_len, status_byte) = {
                     let mut backing = self.backing.lock().expect("Poisoned lock");
                     Self::process_parsed_request(&mut backing, &parsed, &mem)
                 };
+                if let (Some(telemetry), Some(start)) = (self.telemetry.as_ref(), io_start) {
+                    let elapsed_ns = start.elapsed().as_nanos() as u64;
+                    let ok = u32::from(status_byte) == VIRTIO_BLK_S_OK;
+                    match parsed.request_type {
+                        RequestType::In => {
+                            let bytes = u64::from(used_len.saturating_sub(1));
+                            telemetry.blk.record_read(bytes, elapsed_ns, ok);
+                        }
+                        RequestType::Out => {
+                            let bytes: u64 = parsed
+                                .data_segments
+                                .iter()
+                                .map(|s| match s {
+                                    DataSegment::Write { data } => data.len() as u64,
+                                    DataSegment::Read { .. } => 0,
+                                })
+                                .sum();
+                            telemetry.blk.record_write(bytes, elapsed_ns, ok);
+                        }
+                        RequestType::Flush => telemetry.blk.record_flush(elapsed_ns, ok),
+                        RequestType::Discard => telemetry.blk.record_discard(elapsed_ns, ok),
+                        _ => {}
+                    }
+                }
 
                 let _ = queue.add_used(&mem, head_index, used_len);
                 log::debug!("VirtIO Block Request Processed (head={head_index})");

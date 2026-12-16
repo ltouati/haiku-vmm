@@ -29,6 +29,7 @@ use crate::devices::virtio::virtio_pci::VirtioConfigAccess;
 use crate::devices::virtio::{DeviceType, signal_virtio_queue_interrupt};
 use crate::system::backend::HypervisorBackend;
 use crate::system::vmachine::vcpu::VcpuInjector;
+use crate::telemetry::VmmTelemetry;
 
 pub const VMADDR_CID_HOST: u64 = 2;
 pub const DEFAULT_GUEST_CID: u64 = 3;
@@ -137,6 +138,7 @@ struct SharedVsockState<B: HypervisorBackend> {
     rx_pending: VecDeque<VsockPacket>,
     tx_scratch: Vec<u8>,
     tx_completions: Vec<u16>,
+    telemetry: Option<Arc<VmmTelemetry>>,
 }
 
 struct WorkerHandle {
@@ -268,6 +270,7 @@ impl<B: HypervisorBackend> VirtioVsockDevice<B> {
             rx_pending: VecDeque::with_capacity(64),
             tx_scratch: Vec::with_capacity(VSOCK_HDR_LEN + MAX_RX_PAYLOAD),
             tx_completions: Vec::with_capacity(64),
+            telemetry: None,
         };
 
         Ok(Self {
@@ -300,6 +303,10 @@ impl<B: HypervisorBackend> VirtioVsockDevice<B> {
         self.state.lock().expect("Poisoned vsock lock").msix = Some(msix);
     }
 
+    pub fn set_telemetry(&mut self, telemetry: Arc<VmmTelemetry>) {
+        self.state.lock().expect("Poisoned vsock lock").telemetry = Some(telemetry);
+    }
+
     fn stop_worker(&self) {
         let handle = self
             .worker
@@ -324,6 +331,7 @@ impl<B: HypervisorBackend> VirtioVsockDevice<B> {
             tx_pending,
             tx_scratch,
             tx_completions,
+            telemetry,
             ..
         } = state;
 
@@ -361,6 +369,9 @@ impl<B: HypervisorBackend> VirtioVsockDevice<B> {
                 let pay_len = ({ hdr.len } as usize)
                     .min(tx_scratch.len().saturating_sub(VSOCK_HDR_LEN));
                 let payload = tx_scratch[VSOCK_HDR_LEN..VSOCK_HDR_LEN + pay_len].to_vec();
+                if let Some(t) = telemetry.as_ref() {
+                    t.vsock.record_tx(pay_len as u64);
+                }
                 tx_pending.push_back(VsockPacket { hdr, payload });
             }
             tx_completions.push(head_index);
@@ -426,6 +437,9 @@ impl<B: HypervisorBackend> VirtioVsockDevice<B> {
                 );
             }
             let _ = queue.add_used(mem, head_index, offset as u32);
+            if let Some(t) = state.telemetry.as_ref() {
+                t.vsock.record_rx(pkt.payload.len() as u64);
+            }
             used_any = true;
         }
         used_any

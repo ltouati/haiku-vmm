@@ -88,6 +88,10 @@ struct Args {
     /// Wait for GDB connection before starting VCPU
     #[arg(long)]
     wait_for_gdb: bool,
+
+    /// Write JSON VMM performance & VM-exit telemetry to this path on VM exit
+    #[arg(long)]
+    stats_out: Option<PathBuf>,
 }
 
 struct TuiLogger {
@@ -271,6 +275,31 @@ fn main() -> anyhow::Result<()> {
         );
         guest = guest.with_gui_shm_info(shm_info);
     }
+    let telemetry = args.stats_out.as_ref().map(|_| {
+        std::sync::Arc::new(vmm::telemetry::VmmTelemetry::new(args.cpus, args.memory))
+    });
+    if let Some(t) = telemetry.as_ref() {
+        guest = guest.with_telemetry(t.clone());
+    }
+
+    struct TelemetryFlushGuard {
+        telemetry: Option<std::sync::Arc<vmm::telemetry::VmmTelemetry>>,
+        path: Option<PathBuf>,
+    }
+    impl Drop for TelemetryFlushGuard {
+        fn drop(&mut self) {
+            if let (Some(t), Some(p)) = (self.telemetry.as_ref(), self.path.as_ref())
+                && let Err(e) = t.write_json(p)
+            {
+                eprintln!("Failed to write VMM telemetry to '{}': {e}", p.display());
+            }
+        }
+    }
+    let _telemetry_guard = TelemetryFlushGuard {
+        telemetry: telemetry.clone(),
+        path: args.stats_out.clone(),
+    };
+
     let (guest_mem, mut vcpus) = guest.load(&mut machine)?;
 
     // Create injector for the signal thread (BSP vCPU 0)

@@ -43,6 +43,7 @@ use crate::devices::virtio::virtio_pci::VirtioConfigAccess;
 use crate::devices::virtio::{DeviceType, signal_virtio_queue_interrupt};
 use crate::system::backend::HypervisorBackend;
 use crate::system::vmachine::vcpu::VcpuInjector;
+use crate::telemetry::VmmTelemetry;
 
 pub const VIRTIO_FS_HIPRIO_Q: usize = 0;
 pub const VIRTIO_FS_REQUEST_Q: usize = 1;
@@ -1017,6 +1018,7 @@ pub struct VirtioFsDevice<B: HypervisorBackend> {
     state: Arc<Mutex<SharedFsState<B>>>,
     fs: Mutex<FsServerState>,
     injector: Option<VcpuInjector<B>>,
+    telemetry: Option<Arc<VmmTelemetry>>,
 }
 
 impl<B: HypervisorBackend> VirtioFsDevice<B> {
@@ -1056,7 +1058,12 @@ impl<B: HypervisorBackend> VirtioFsDevice<B> {
             state: Arc::new(Mutex::new(state)),
             fs: Mutex::new(fs_state),
             injector: None,
+            telemetry: None,
         })
+    }
+
+    pub fn set_telemetry(&mut self, telemetry: Arc<VmmTelemetry>) {
+        self.telemetry = Some(telemetry);
     }
 
     pub fn set_memory(&mut self, mem: GuestMemoryMmap) {
@@ -1179,6 +1186,7 @@ impl<B: HypervisorBackend> VirtioMmioDevice for VirtioFsDevice<B> {
                     }
                 }
 
+                let fs_start = self.telemetry.as_ref().map(|_| std::time::Instant::now());
                 let reply_opt = if read_failed {
                     None
                 } else {
@@ -1186,7 +1194,14 @@ impl<B: HypervisorBackend> VirtioMmioDevice for VirtioFsDevice<B> {
                 };
 
                 let mut written = 0usize;
+                let mut reply_ok = !read_failed;
                 if let Some(reply) = reply_opt {
+                    if reply.len() >= 8 {
+                        let err = i32::from_le_bytes([reply[4], reply[5], reply[6], reply[7]]);
+                        if err != 0 {
+                            reply_ok = false;
+                        }
+                    }
                     let mut off = 0usize;
                     for &(addr, dlen) in write_descs.iter() {
                         if off >= reply.len() {
@@ -1199,6 +1214,14 @@ impl<B: HypervisorBackend> VirtioMmioDevice for VirtioFsDevice<B> {
                         off += chunk;
                     }
                     written = off;
+                }
+                if let (Some(t), Some(start)) = (self.telemetry.as_ref(), fs_start) {
+                    t.fs.record_request(
+                        req_scratch.len() as u64,
+                        written as u64,
+                        start.elapsed().as_nanos() as u64,
+                        reply_ok,
+                    );
                 }
 
                 let _ = queue.add_used(&mem, head_index, written as u32);
