@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use rsl_proto::VmConfigSnapshot;
 
+use crate::distro::DistroRegistry;
 use crate::interop::{HaikuHostExecutor, InteropServer, interop_vsock_socket_path};
 use crate::provision::ProvisionConfig;
 use crate::{AgentEndpoint, PortForwardSink, RunningVm, VmLauncher};
@@ -126,6 +127,10 @@ pub struct VmmCliConfig {
     pub default_gui_binary: PathBuf,
     /// Optional persistence callback invoked when runtime VM config is updated.
     pub on_config_updated: Option<ConfigUpdatedHook>,
+    /// Active registered distro name (empty if launched with an ad-hoc `--disk`).
+    pub active_distro: String,
+    /// Config directory containing `distros.conf` (optional; enables multi-distro listing & switching).
+    pub config_dir: Option<PathBuf>,
 }
 
 struct PersistentGui {
@@ -406,6 +411,12 @@ impl VmLauncher for VmmCliLauncher {
         let Ok(cfg) = self.cfg.read() else {
             return VmConfigSnapshot::default();
         };
+        let available_distros = cfg
+            .config_dir
+            .as_ref()
+            .and_then(|dir| DistroRegistry::load(dir).ok())
+            .map(|r| r.names())
+            .unwrap_or_default();
         VmConfigSnapshot {
             memory_mib: cfg.memory_mib,
             cpus: cfg.num_cpus,
@@ -422,7 +433,48 @@ impl VmLauncher for VmmCliLauncher {
                 .unwrap_or(&cfg.default_share_dir)
                 .to_string_lossy()
                 .into_owned(),
+            active_distro: cfg.active_distro.clone(),
+            available_distros,
         }
+    }
+
+    fn switch_distro(&self, name: &str) -> anyhow::Result<u64> {
+        let mut cfg = self
+            .cfg
+            .write()
+            .map_err(|_| anyhow::anyhow!("poisoned VmmCliConfig lock"))?;
+        let Some(ref config_dir) = cfg.config_dir else {
+            anyhow::bail!("multi-distro registry is not configured");
+        };
+        let reg = DistroRegistry::load(config_dir)?;
+        let Some(entry) = reg.get(name) else {
+            anyhow::bail!("distro '{name}' is not registered");
+        };
+        cfg.active_distro = entry.name.clone();
+        cfg.disk = entry.disk_path.clone();
+        cfg.memory_mib = entry.memory_mib;
+        cfg.num_cpus = entry.cpus;
+        cfg.enable_net = entry.enable_net;
+        cfg.enable_balloon = entry.enable_balloon;
+        cfg.share_dir = if entry.enable_share {
+            Some(cfg.default_share_dir.clone())
+        } else {
+            None
+        };
+        cfg.gui_binary = if entry.enable_gui {
+            Some(cfg.default_gui_binary.clone())
+        } else {
+            None
+        };
+        if let Some(ref mut prov) = cfg.provision {
+            prov.disk = entry.disk_path.clone();
+            prov.disk_size_gb = entry.disk_size_gb;
+            prov.memory_mib = entry.memory_mib;
+            if let Ok(d) = crate::provision::Distro::parse(&entry.distro_kind) {
+                prov.distro = d;
+            }
+        }
+        Ok(entry.idle_timeout_secs)
     }
 
     fn update_config(&self, new_cfg: &VmConfigSnapshot) -> anyhow::Result<()> {

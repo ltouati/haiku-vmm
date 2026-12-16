@@ -95,6 +95,20 @@ impl VmController {
         )
     }
 
+    pub fn switch_distro(
+        &self,
+        name: &str,
+        restart_if_running: bool,
+    ) -> Result<VmStatusSnapshot, String> {
+        self.request(
+            &Frame::SwitchDistro {
+                name: name.to_owned(),
+                restart_if_running,
+            },
+            Duration::from_secs(90),
+        )
+    }
+
     fn request(&self, req: &Frame, timeout: Duration) -> Result<VmStatusSnapshot, String> {
         let mut stream = UnixStream::connect(&self.daemon_sock)
             .map_err(|e| format!("cannot connect to rsld ({}): {e}", self.daemon_sock.display()))?;
@@ -153,6 +167,7 @@ enum ControlCmd {
         config: VmConfigSnapshot,
         restart_if_running: bool,
     },
+    SwitchDistro(String),
     RefreshNow,
     Stop,
 }
@@ -245,6 +260,14 @@ impl VmControlService {
                 config,
                 restart_if_running,
             });
+        }
+    }
+
+    pub fn dispatch_switch_distro(&self, name: String) {
+        if let Ok(g) = self.cmd_tx.lock()
+            && let Some(tx) = g.as_ref()
+        {
+            let _ = tx.send(ControlCmd::SwitchDistro(name));
         }
     }
 
@@ -346,6 +369,15 @@ impl VmControlService {
                             }
                             Self::publish(&latest, &sink, snap);
                         }
+                        Err(e) => Self::publish_error(&latest, &sink, e),
+                    }
+                    Self::nudge_poller(&poll_wake);
+                }
+                ControlCmd::SwitchDistro(name) => {
+                    let busy_text = format!("Switching to '{name}'…");
+                    Self::publish_busy(&latest, &sink, &busy_text);
+                    match ctrl.switch_distro(&name, true) {
+                        Ok(snap) => Self::publish(&latest, &sink, snap),
                         Err(e) => Self::publish_error(&latest, &sink, e),
                     }
                     Self::nudge_poller(&poll_wake);
@@ -525,6 +557,8 @@ mod tests {
                 disk_path: "/tmp/disk.qcow2".into(),
                 kernel_path: "/tmp/vmlinux".into(),
                 share_path: "/boot".into(),
+                active_distro: "ubuntu".into(),
+                available_distros: vec!["alpine".into(), "ubuntu".into()],
             };
             for _ in 0..5 {
                 let (mut s, _) = listener.accept().unwrap();

@@ -16,10 +16,13 @@
 #include <IconUtils.h>
 #include <InterfaceDefs.h>
 #include <LayoutBuilder.h>
+#include <MenuField.h>
+#include <MenuItem.h>
 #include <Message.h>
 #include <Messenger.h>
 #include <Mime.h>
 #include <OS.h>
+#include <PopUpMenu.h>
 #include <Screen.h>
 #include <SeparatorView.h>
 #include <Slider.h>
@@ -58,6 +61,8 @@ struct BeVmStatus {
     const char* kernel_path;
     const char* busy_msg;
     const char* notice_msg;
+    const char* active_distro;
+    const char* available_distros;
 };
 
 struct BeVmConfigEdit {
@@ -83,6 +88,7 @@ struct BeCallbacks {
     void (*on_tray_toggle_popup)(void* ud, float screen_x, float screen_y);
     void (*on_vm_action)(void* ud, int32_t action);
     void (*on_vm_set_config)(void* ud, const BeVmConfigEdit* cfg, uint8_t restart_if_running);
+    void (*on_vm_switch_distro)(void* ud, const char* name);
 };
 
 struct BeKeyMapRaw {
@@ -143,6 +149,7 @@ constexpr uint32_t kMsgPopSave = 'PSav';
 constexpr uint32_t kMsgPopApply = 'PApp';
 constexpr uint32_t kMsgPopClose = 'PCls';
 constexpr uint32_t kMsgPopUpdate = 'PUpd';
+constexpr uint32_t kMsgPopSelectDistro = 'PDst';
 
 struct OwnedVmStatus {
     int32_t state = kVmStateStopped;
@@ -157,6 +164,8 @@ struct OwnedVmStatus {
     std::string kernel_path;
     std::string busy_msg;
     std::string notice_msg;
+    std::string active_distro;
+    std::string available_distros;
 
     static OwnedVmStatus FromC(const BeVmStatus* s) {
         OwnedVmStatus out;
@@ -173,6 +182,8 @@ struct OwnedVmStatus {
         if (s->kernel_path != nullptr) out.kernel_path = s->kernel_path;
         if (s->busy_msg != nullptr) out.busy_msg = s->busy_msg;
         if (s->notice_msg != nullptr) out.notice_msg = s->notice_msg;
+        if (s->active_distro != nullptr) out.active_distro = s->active_distro;
+        if (s->available_distros != nullptr) out.available_distros = s->available_distros;
         return out;
     }
 };
@@ -528,6 +539,10 @@ public:
         title_view->SetFont(be_bold_font);
         status_view_ = new BStringView("status", "Status: Stopped");
 
+        // Distribution selector dropdown.
+        distro_menu_ = new BPopUpMenu("(default)");
+        distro_field_ = new BMenuField("distro_field", "Distribution:", distro_menu_);
+
         // VM Lifecycle buttons.
         start_btn_ = new BButton("start", "Start", new BMessage(kMsgPopStart));
         pause_btn_ = new BButton("pause", "Pause", new BMessage(kMsgPopPause));
@@ -612,6 +627,7 @@ public:
                 .AddGlue()
             .End()
             .Add(new BSeparatorView(B_HORIZONTAL))
+            .Add(distro_field_)
             .AddGroup(B_HORIZONTAL, pad * 0.7f)
                 .Add(start_btn_)
                 .Add(pause_btn_)
@@ -647,6 +663,7 @@ public:
         status_view_->SetText(status_txt.String());
 
         bool busy = !st.busy_msg.empty();
+        RebuildDistroMenu(st.active_distro, st.available_distros, busy);
         start_btn_->SetEnabled(!busy && st.state == kVmStateStopped);
         pause_btn_->SetLabel(st.state == kVmStatePaused ? "Resume" : "Pause");
         pause_btn_->SetEnabled(!busy && st.state != kVmStateStopped);
@@ -732,6 +749,15 @@ public:
             case kMsgPopClose:
                 PostMessage(B_QUIT_REQUESTED);
                 return;
+            case kMsgPopSelectDistro: {
+                const char* name = nullptr;
+                if (msg->FindString("distro", &name) == B_OK && name != nullptr && name[0] != '\0'
+                    && cb_.on_vm_switch_distro != nullptr) {
+                    dirty_ = false;
+                    cb_.on_vm_switch_distro(cb_.user_data, name);
+                }
+                return;
+            }
             case kMsgPopUpdate: {
                 OwnedVmStatus snap;
                 msg->FindInt32("state", &snap.state);
@@ -748,7 +774,14 @@ public:
                 if (msg->FindString("kernel", &s) == B_OK && s != nullptr) snap.kernel_path = s;
                 if (msg->FindString("busy", &s) == B_OK && s != nullptr) snap.busy_msg = s;
                 if (msg->FindString("notice", &s) == B_OK && s != nullptr) snap.notice_msg = s;
-                ApplyStatus(snap, false);
+                if (msg->FindString("active_distro", &s) == B_OK && s != nullptr) {
+                    snap.active_distro = s;
+                }
+                if (msg->FindString("available_distros", &s) == B_OK && s != nullptr) {
+                    snap.available_distros = s;
+                }
+                bool distro_changed = (snap.active_distro != current_.active_distro);
+                ApplyStatus(snap, distro_changed);
                 return;
             }
             default:
@@ -898,8 +931,58 @@ private:
     bool dirty_ = false;
     bool syncing_controls_ = false;
 
+    void RebuildDistroMenu(const std::string& active, const std::string& avail, bool busy) {
+        if (distro_menu_ == nullptr || distro_field_ == nullptr) return;
+        distro_field_->SetEnabled(!busy && !avail.empty());
+        if (avail == last_avail_distros_ && active == last_active_distro_) {
+            return;
+        }
+        last_avail_distros_ = avail;
+        last_active_distro_ = active;
+
+        while (distro_menu_->CountItems() > 0) {
+            delete distro_menu_->RemoveItem(static_cast<int32>(0));
+        }
+
+        if (avail.empty()) {
+            const char* lbl = active.empty() ? "(custom disk)" : active.c_str();
+            auto* item = new BMenuItem(lbl, nullptr);
+            item->SetMarked(true);
+            distro_menu_->AddItem(item);
+            return;
+        }
+
+        size_t pos = 0;
+        bool any_marked = false;
+        while (pos <= avail.size()) {
+            size_t nl = avail.find('\n', pos);
+            std::string name =
+                (nl == std::string::npos) ? avail.substr(pos) : avail.substr(pos, nl - pos);
+            if (!name.empty()) {
+                auto* m = new BMessage(kMsgPopSelectDistro);
+                m->AddString("distro", name.c_str());
+                auto* item = new BMenuItem(name.c_str(), m);
+                if (name == active) {
+                    item->SetMarked(true);
+                    any_marked = true;
+                }
+                distro_menu_->AddItem(item);
+            }
+            if (nl == std::string::npos) break;
+            pos = nl + 1;
+        }
+        if (!any_marked && distro_menu_->CountItems() > 0) {
+            distro_menu_->ItemAt(0)->SetMarked(true);
+        }
+        distro_menu_->SetTargetForItems(this);
+    }
+
     RslIconView* icon_view_ = nullptr;
     BStringView* status_view_ = nullptr;
+    BPopUpMenu* distro_menu_ = nullptr;
+    BMenuField* distro_field_ = nullptr;
+    std::string last_active_distro_;
+    std::string last_avail_distros_;
     BButton* start_btn_ = nullptr;
     BButton* pause_btn_ = nullptr;
     BButton* restart_btn_ = nullptr;
@@ -1067,6 +1150,8 @@ public:
             upd.AddString("kernel", snap.kernel_path.c_str());
             upd.AddString("busy", snap.busy_msg.c_str());
             upd.AddString("notice", snap.notice_msg.c_str());
+            upd.AddString("active_distro", snap.active_distro.c_str());
+            upd.AddString("available_distros", snap.available_distros.c_str());
             popup_msgr.SendMessage(&upd);
         }
     }

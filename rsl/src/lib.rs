@@ -3,6 +3,7 @@
 
 pub mod client;
 pub mod daemon;
+pub mod distro;
 pub mod interop;
 pub mod launcher;
 pub mod provision;
@@ -16,8 +17,8 @@ use std::time::Duration;
 use rsl_proto::{VmConfigSnapshot, WinSize};
 
 pub use client::{
-    client_exec_buffered, client_exec_stdio, client_ping, client_shutdown, client_vm_control,
-    client_vm_set_config,
+    client_exec_buffered, client_exec_stdio, client_ping, client_shutdown, client_switch_distro,
+    client_vm_control, client_vm_set_config,
 };
 pub use daemon::RslDaemon;
 
@@ -68,6 +69,9 @@ pub trait VmLauncher: Send + Sync + 'static {
     }
     fn update_config(&self, _cfg: &VmConfigSnapshot) -> anyhow::Result<()> {
         Ok(())
+    }
+    fn switch_distro(&self, _name: &str) -> anyhow::Result<u64> {
+        anyhow::bail!("multi-distro switching is not configured on this launcher")
     }
     fn start_persistent_gui(&self, _daemon_socket: &Path) -> anyhow::Result<()> {
         Ok(())
@@ -596,6 +600,7 @@ mod tests {
             disk_path: "/disk.qcow2".into(),
             kernel_path: "/vmlinux".into(),
             share_path: "/boot".into(),
+            ..VmConfigSnapshot::default()
         }));
 
         struct ControllableVm {

@@ -25,6 +25,7 @@ pub const ALPINE_LATEST_BASE_URL: &str =
     "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/";
 pub const DISTRO_UBUNTU_FALLBACK_URL: &str = "https://cdimage.ubuntu.com/ubuntu-base/releases/26.04/release/ubuntu-base-26.04.1-base-amd64.tar.gz";
 pub const DISTRO_ALPINE_FALLBACK_URL: &str = "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/alpine-minirootfs-3.25.1-x86_64.tar.gz";
+pub const DISTRO_DEBIAN_FALLBACK_URL: &str = "https://github.com/debuerreotype/docker-debian-artifacts/raw/dist-amd64/bookworm/slim/rootfs.tar.xz";
 
 const MIN_DISK_SIZE_GB: u64 = 1;
 const MAX_DISK_SIZE_GB: u64 = 16 * 1024; // 16 TiB
@@ -42,6 +43,8 @@ pub enum Distro {
     UbuntuSeries(String),
     /// Latest stable Alpine Linux minirootfs (dynamically discovered, e.g. 3.25.1).
     Alpine,
+    /// Official Debian stable (bookworm) slim rootfs tarball.
+    Debian,
 }
 
 fn is_valid_ubuntu_series(s: &str) -> bool {
@@ -61,6 +64,7 @@ impl Distro {
             "ubuntu" | "ubuntu-lts" => Ok(Self::UbuntuLts),
             "ubuntu-latest" | "ubuntu-interim" => Ok(Self::UbuntuLatest),
             "alpine" | "alpine-latest" => Ok(Self::Alpine),
+            "debian" | "debian-stable" | "debian-bookworm" => Ok(Self::Debian),
             _ => {
                 if let Some(series) = lower.strip_prefix("ubuntu-")
                     && is_valid_ubuntu_series(series)
@@ -68,7 +72,7 @@ impl Distro {
                     return Ok(Self::UbuntuSeries(series.to_string()));
                 }
                 bail!(
-                    "unsupported distro '{name}' (expected 'ubuntu', 'ubuntu-latest', 'ubuntu-YY.MM', or 'alpine')"
+                    "unsupported distro '{name}' (expected 'ubuntu', 'ubuntu-latest', 'ubuntu-YY.MM', 'alpine', or 'debian')"
                 );
             }
         }
@@ -81,6 +85,7 @@ impl Distro {
             Self::UbuntuLatest => "ubuntu-latest".to_string(),
             Self::UbuntuSeries(s) => format!("ubuntu-{s}"),
             Self::Alpine => "alpine".to_string(),
+            Self::Debian => "debian".to_string(),
         }
     }
 
@@ -92,6 +97,7 @@ impl Distro {
                 format!("{UBUNTU_RELEASES_INDEX_URL}{s}/release/ubuntu-base-{s}-base-amd64.tar.gz")
             }
             Self::Alpine => DISTRO_ALPINE_FALLBACK_URL.to_string(),
+            Self::Debian => DISTRO_DEBIAN_FALLBACK_URL.to_string(),
         }
     }
 }
@@ -217,6 +223,12 @@ fn resolve_distro_download(distro: &Distro) -> (String, String) {
             {
                 return (format!("{rel_url}{fname}"), fname);
             }
+        }
+        Distro::Debian => {
+            return (
+                DISTRO_DEBIAN_FALLBACK_URL.to_string(),
+                "debian-bookworm-slim-amd64.tar.xz".to_string(),
+            );
         }
         Distro::UbuntuLts | Distro::UbuntuLatest => {
             let lts_only = matches!(distro, Distro::UbuntuLts);

@@ -114,6 +114,38 @@ pub fn client_vm_set_config(
     }
 }
 
+/// Switch `rsld`'s active Linux distro to `name` (optionally restarting the VM if running).
+pub fn client_switch_distro(
+    socket_path: &Path,
+    name: &str,
+    restart_if_running: bool,
+) -> anyhow::Result<VmStatusReply> {
+    let mut s = connect_and_hello(socket_path)?;
+    write_frame(
+        &mut s,
+        &Frame::SwitchDistro {
+            name: name.to_owned(),
+            restart_if_running,
+        },
+    )?;
+    match read_frame(&mut s)? {
+        Some(Frame::VmStatus {
+            state,
+            active_sessions,
+            config,
+            ok,
+            message,
+        }) => Ok(VmStatusReply {
+            state,
+            active_sessions,
+            config,
+            ok,
+            message,
+        }),
+        other => anyhow::bail!("Unexpected response to SwitchDistro: {other:?}"),
+    }
+}
+
 /// Run a non-interactive command through `rsld`, returning `(exit_code, stdout, stderr)`.
 pub fn client_exec_buffered(
     socket_path: &Path,

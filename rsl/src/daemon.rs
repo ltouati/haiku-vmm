@@ -383,6 +383,43 @@ impl DaemonInner {
         }
     }
 
+    fn handle_switch_distro(self: &Arc<Self>, name: &str, restart_if_running: bool) -> Frame {
+        let current = self.launcher.config_snapshot();
+        if current.active_distro == name {
+            return self.vm_status_frame(true, format!("Already using distro '{name}'"));
+        }
+        let was_running = self
+            .vm_state
+            .lock()
+            .is_ok_and(|mut g| g.as_mut().is_some_and(|a| a.vm.is_alive()));
+        if was_running {
+            self.shutdown_vm();
+        }
+        let new_idle = match self.launcher.switch_distro(name) {
+            Ok(idle) => idle,
+            Err(e) => return self.vm_status_frame(false, e.to_string()),
+        };
+        if let Ok(mut it) = self.idle_timeout.lock() {
+            *it = if new_idle == 0 {
+                None
+            } else {
+                Some(Duration::from_secs(new_idle))
+            };
+        }
+        self.wake();
+        if was_running && restart_if_running {
+            match self.ensure_agent_writer() {
+                Ok(_) => self.vm_status_frame(true, format!("Switched to '{name}' and started VM")),
+                Err(e) => self.vm_status_frame(
+                    false,
+                    format!("Switched to '{name}' but VM start failed: {e}"),
+                ),
+            }
+        } else {
+            self.vm_status_frame(true, format!("Switched active distro to '{name}'"))
+        }
+    }
+
     fn shutdown_vm(&self) {
         // Hold `vm_state` across the entire teardown so a concurrent `ensure_agent_writer()`
         // cannot launch a new `vmm-cli` before the old one exits and releases `host_agent_port`.
@@ -658,6 +695,15 @@ fn handle_client(mut reader: UnixStream, daemon: Arc<DaemonInner>) {
                 restart_if_running,
             } => {
                 let resp = daemon.handle_vm_set_config(&config, restart_if_running);
+                if let Ok(mut w) = client_writer.lock() {
+                    let _ = write_frame(&mut *w, &resp);
+                }
+            }
+            Frame::SwitchDistro {
+                name,
+                restart_if_running,
+            } => {
+                let resp = daemon.handle_switch_distro(&name, restart_if_running);
                 if let Ok(mut w) = client_writer.lock() {
                     let _ = write_frame(&mut *w, &resp);
                 }

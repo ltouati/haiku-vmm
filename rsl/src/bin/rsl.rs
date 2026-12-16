@@ -1,30 +1,83 @@
 // SPDX-License-Identifier: MIT
-//! `rsl` — WSL-style CLI client for running Linux shells & commands seamlessly on Haiku.
+//! `rsl` — WSL-style CLI client for running Linux shells, commands, and multi-distro
+//! management seamlessly on RenkuOS / Haiku (via `rsld`).
 
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
+use std::time::{Duration, Instant};
 
 use clap::Parser;
-use rsl::provision::{DEFAULT_DISK_SIZE_GB, convert_raw_to_qcow2};
+use rsl::distro::{
+    DistroEntry, DistroRegistry, default_config_dir, managed_disk_path, validate_distro_name,
+};
+use rsl::provision::{
+    DEFAULT_CACHE_DIR, DEFAULT_DISK_SIZE_GB, Distro, ProvisionConfig, convert_raw_to_qcow2,
+    ensure_disk_provisioned,
+};
 use rsl::shortcuts::{
     DEFAULT_DAEMON_AUTOSTART_SCRIPT, DEFAULT_DESKBAR_APPS_DIR, DEFAULT_SHORTCUT_SUBMENU,
     ShortcutSpec, create_shortcut, list_shortcuts, remove_shortcut, sync_desktop_entries,
 };
 use rsl::{
-    DEFAULT_SOCKET_PATH, ExecRequest, client_exec_buffered, client_exec_stdio, client_shutdown,
-    client_vm_control,
+    DEFAULT_SOCKET_PATH, ExecRequest, client_exec_buffered, client_exec_stdio, client_ping,
+    client_shutdown, client_switch_distro, client_vm_control,
 };
 use rsl_proto::{DEFAULT_HOST_MOUNT, VmControlAction, VmRunState, haiku_to_linux_path};
 
 #[derive(Parser, Debug)]
 #[command(
     name = "rsl",
-    about = "Run Linux shells and commands seamlessly on Haiku (via rsld)"
+    about = "Run Linux shells, GUI apps, and manage distros seamlessly on RenkuOS/Haiku (via rsld)"
 )]
 struct Args {
     /// Path to `rsld` Unix socket (overrides `RSL_SOCKET`)
     #[arg(long)]
     socket: Option<PathBuf>,
+
+    /// Target a specific registered Linux distribution (switches `rsld` if needed)
+    #[arg(short = 'd', long = "distro", value_name = "DISTRO")]
+    distro: Option<String>,
+
+    /// List all registered Linux distributions and their status
+    #[arg(short = 'l', long)]
+    list: bool,
+
+    /// Set the default Linux distribution
+    #[arg(long, value_name = "DISTRO")]
+    set_default: Option<String>,
+
+    /// Install & provision a new Linux distribution (`ubuntu`, `ubuntu-latest`, `alpine`, or `debian`)
+    #[arg(long, value_name = "KIND")]
+    install: Option<String>,
+
+    /// Custom name for `--install` (defaults to the distro kind, e.g. `ubuntu`)
+    #[arg(long, value_name = "NAME")]
+    name: Option<String>,
+
+    /// Import a rootfs tarball (`.tar.gz`/`.tar.xz`), `.qcow2`, or raw `.ext4` as a new distro
+    #[arg(long, num_args = 2, value_names = ["NAME", "SOURCE"])]
+    import: Option<Vec<String>>,
+
+    /// Export a registered distribution's root filesystem to a `.tar.gz` archive
+    #[arg(long, num_args = 2, value_names = ["NAME", "OUT_TAR_GZ"])]
+    export: Option<Vec<String>>,
+
+    /// Unregister a distribution and delete its managed QCOW2 disk
+    #[arg(long, value_name = "NAME")]
+    unregister: Option<String>,
+
+    /// Guest RAM in MiB for `--install` / `--import`
+    #[arg(long, default_value_t = 2048)]
+    memory: u64,
+
+    /// Guest vCPU count (1..=15) for `--install` / `--import`
+    #[arg(long, default_value_t = 4)]
+    cpus: u8,
+
+    /// Optional local tarball for `--install` (offline provisioning)
+    #[arg(long)]
+    rootfs_tar: Option<PathBuf>,
 
     /// Working directory inside Linux (defaults to mapped current Haiku `/boot/...` directory)
     #[arg(long)]
@@ -98,7 +151,7 @@ struct Args {
     #[arg(long, num_args = 2, value_names = ["RAW", "QCOW2"])]
     convert_disk: Option<Vec<PathBuf>>,
 
-    /// Virtual size in GiB for `--convert-disk` (default: 64)
+    /// Virtual size in GiB for `--convert-disk`, `--install`, or `--import` (default: 64)
     #[arg(long, default_value_t = DEFAULT_DISK_SIZE_GB)]
     disk_size_gb: u64,
 
@@ -121,8 +174,92 @@ fn resolve_socket_path(arg: Option<PathBuf>) -> PathBuf {
 
 fn resolve_self_bin() -> PathBuf {
     std::env::current_exe()
-        .and_then(std::fs::canonicalize)
+        .and_then(fs::canonicalize)
         .unwrap_or_else(|_| PathBuf::from("rsl"))
+}
+
+fn discover_sibling_or_system(name: &str) -> PathBuf {
+    let self_dir = resolve_self_bin()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    for cand in [
+        self_dir.join(name),
+        PathBuf::from("/boot/system/bin").join(name),
+        PathBuf::from("/boot/system/data/rsl").join(name),
+    ] {
+        if cand.is_file() {
+            return cand;
+        }
+    }
+    self_dir.join(name)
+}
+
+fn discover_kernel_path() -> anyhow::Result<PathBuf> {
+    let self_dir = resolve_self_bin()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    for cand in [
+        self_dir.join("kernels/vmlinux-6.6.14"),
+        self_dir.join("vmlinux-6.6.14"),
+        PathBuf::from("/boot/system/data/rsl/vmlinux-6.6.14"),
+        PathBuf::from("/boot/home/config/settings/rsl/vmlinux-6.6.14"),
+    ] {
+        if cand.is_file() {
+            return Ok(cand);
+        }
+    }
+    anyhow::bail!(
+        "could not locate vmlinux-6.6.14 next to `rsl` or in /boot/system/data/rsl/"
+    )
+}
+
+/// Phase 6e lazy auto-spawn: when targeting the default socket `/tmp/rsld.sock` and `rsld`
+/// is not yet running, automatically launch `start-rsld.sh` (or sibling `rsld`) and wait
+/// up to 4 seconds for `/tmp/rsld.sock` to accept connections.
+fn ensure_rsld_running(sock: &Path) {
+    if sock != Path::new(DEFAULT_SOCKET_PATH) || client_ping(sock).is_ok() {
+        return;
+    }
+    let autostart = Path::new(DEFAULT_DAEMON_AUTOSTART_SCRIPT);
+    let log_file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/tmp/rsld.log")
+        .ok();
+    let stdout = log_file
+        .as_ref()
+        .and_then(|f| f.try_clone().ok())
+        .map(Stdio::from)
+        .unwrap_or_else(Stdio::null);
+    let stderr = log_file.map(Stdio::from).unwrap_or_else(Stdio::null);
+
+    let spawned = if autostart.is_file() {
+        Command::new("/bin/sh")
+            .arg(autostart)
+            .stdin(Stdio::null())
+            .stdout(stdout)
+            .stderr(stderr)
+            .spawn()
+    } else {
+        let rsld_bin = discover_sibling_or_system("rsld");
+        Command::new(rsld_bin)
+            .stdin(Stdio::null())
+            .stdout(stdout)
+            .stderr(stderr)
+            .spawn()
+    };
+    if spawned.is_err() {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        if client_ping(sock).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn resolve_guest_cwd(explicit: Option<String>) -> String {
@@ -180,6 +317,250 @@ done
     Ok(out)
 }
 
+fn cmd_list_distros(sock: &Path) -> ExitCode {
+    let cfg_dir = default_config_dir();
+    let reg = match DistroRegistry::load(&cfg_dir) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("rsl --list failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let live = client_vm_control(sock, VmControlAction::Status).ok();
+    if reg.is_empty() {
+        println!("No distributions registered yet (use `rsl --install ubuntu` or start `rsld`).");
+        return ExitCode::SUCCESS;
+    }
+    println!("{:<2} {:<16} {:<10} {:<10} {:<6} DISK", "", "NAME", "STATE", "MEMORY", "CPUS");
+    let def_name = reg.default_name().unwrap_or("");
+    for entry in reg.list() {
+        let marker = if entry.name == def_name { "*" } else { " " };
+        let state = match live.as_ref() {
+            Some(st) if st.config.active_distro == entry.name => match st.state {
+                VmRunState::Running => "Running",
+                VmRunState::Paused => "Paused",
+                VmRunState::Stopped => "Stopped",
+            },
+            _ => "Stopped",
+        };
+        let disk_mib = fs::metadata(&entry.disk_path)
+            .map(|m| format!(" ({} MiB)", m.len() / (1024 * 1024)))
+            .unwrap_or_default();
+        println!(
+            "{marker:<2} {:<16} {:<10} {:<10} {:<6} {}{disk_mib}",
+            entry.name,
+            state,
+            format!("{} MiB", entry.memory_mib),
+            entry.cpus,
+            entry.disk_path.display()
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_install_distro(args: &Args, kind: &str) -> ExitCode {
+    let distro = match Distro::parse(kind) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("rsl --install failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let name = args.name.clone().unwrap_or_else(|| distro.as_str());
+    if let Err(e) = validate_distro_name(&name) {
+        eprintln!("rsl --install failed: {e}");
+        return ExitCode::from(1);
+    }
+    let cfg_dir = default_config_dir();
+    let mut reg = match DistroRegistry::load(&cfg_dir) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("rsl --install failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if reg.get(&name).is_some() {
+        eprintln!("rsl --install: distribution '{name}' already exists (use --name to pick another name)");
+        return ExitCode::from(1);
+    }
+    let kernel = match discover_kernel_path() {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("rsl --install failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let disk_path = managed_disk_path(&cfg_dir, &name);
+    let prov = ProvisionConfig {
+        vmm_cli: discover_sibling_or_system("vmm-cli"),
+        kernel,
+        disk: disk_path.clone(),
+        disk_size_gb: args.disk_size_gb,
+        memory_mib: args.memory,
+        distro: distro.clone(),
+        rootfs_tar: args.rootfs_tar.clone(),
+        bootstrap_initrd: discover_sibling_or_system("rsl-bootstrap.cpio.gz"),
+        rsl_agent: discover_sibling_or_system("rsl-agent"),
+        wl_demo: None,
+        import_raw: None,
+        cache_dir: PathBuf::from(DEFAULT_CACHE_DIR),
+        log_file: None,
+    };
+    println!(
+        "Installing '{}' ({}) into {} ({} GiB thin QCOW2)...",
+        name,
+        distro.as_str(),
+        disk_path.display(),
+        args.disk_size_gb
+    );
+    if let Err(e) = ensure_disk_provisioned(&prov) {
+        eprintln!("rsl --install failed: {e}");
+        return ExitCode::from(1);
+    }
+    let mut entry = DistroEntry::new_managed(&cfg_dir, &name, &distro.as_str());
+    entry.disk_path = disk_path;
+    entry.disk_size_gb = args.disk_size_gb;
+    entry.memory_mib = args.memory;
+    entry.cpus = args.cpus.clamp(1, 15);
+    let make_default = reg.is_empty();
+    if let Err(e) = reg.upsert(entry, make_default).and_then(|()| reg.save()) {
+        eprintln!("rsl --install failed saving registry: {e}");
+        return ExitCode::from(1);
+    }
+    println!("Installed distribution '{name}'. Run `rsl -d {name}` to launch it.");
+    ExitCode::SUCCESS
+}
+
+fn cmd_import_distro(args: &Args, name: &str, source: &Path) -> ExitCode {
+    if let Err(e) = validate_distro_name(name) {
+        eprintln!("rsl --import failed: {e}");
+        return ExitCode::from(1);
+    }
+    if !source.is_file() {
+        eprintln!("rsl --import: source file '{}' not found", source.display());
+        return ExitCode::from(1);
+    }
+    let cfg_dir = default_config_dir();
+    let mut reg = match DistroRegistry::load(&cfg_dir) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("rsl --import failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if reg.get(name).is_some() {
+        eprintln!("rsl --import: distribution '{name}' already exists");
+        return ExitCode::from(1);
+    }
+    let disk_path = managed_disk_path(&cfg_dir, name);
+    if let Some(parent) = disk_path.parent()
+        && let Err(e) = fs::create_dir_all(parent)
+    {
+        eprintln!("rsl --import failed creating dir: {e}");
+        return ExitCode::from(1);
+    }
+
+    let src_lower = source.to_string_lossy().to_ascii_lowercase();
+    if src_lower.ends_with(".qcow2") {
+        if let Err(e) = fs::copy(source, &disk_path) {
+            eprintln!("rsl --import failed copying qcow2: {e}");
+            return ExitCode::from(1);
+        }
+    } else if src_lower.ends_with(".ext4") || src_lower.ends_with(".raw") || src_lower.ends_with(".img") {
+        if let Err(e) = convert_raw_to_qcow2(source, &disk_path, args.disk_size_gb) {
+            eprintln!("rsl --import failed converting raw disk: {e}");
+            return ExitCode::from(1);
+        }
+    } else {
+        let kernel = match discover_kernel_path() {
+            Ok(k) => k,
+            Err(e) => {
+                eprintln!("rsl --import failed: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let prov = ProvisionConfig {
+            vmm_cli: discover_sibling_or_system("vmm-cli"),
+            kernel,
+            disk: disk_path.clone(),
+            disk_size_gb: args.disk_size_gb,
+            memory_mib: args.memory,
+            distro: Distro::UbuntuLts,
+            rootfs_tar: Some(source.to_path_buf()),
+            bootstrap_initrd: discover_sibling_or_system("rsl-bootstrap.cpio.gz"),
+            rsl_agent: discover_sibling_or_system("rsl-agent"),
+            wl_demo: None,
+            import_raw: None,
+            cache_dir: PathBuf::from(DEFAULT_CACHE_DIR),
+            log_file: None,
+        };
+        if let Err(e) = ensure_disk_provisioned(&prov) {
+            eprintln!("rsl --import failed provisioning tarball: {e}");
+            return ExitCode::from(1);
+        }
+    }
+
+    let mut entry = DistroEntry::new_managed(&cfg_dir, name, "custom");
+    entry.disk_path = disk_path;
+    entry.disk_size_gb = args.disk_size_gb;
+    entry.memory_mib = args.memory;
+    entry.cpus = args.cpus.clamp(1, 15);
+    let make_default = reg.is_empty();
+    if let Err(e) = reg.upsert(entry, make_default).and_then(|()| reg.save()) {
+        eprintln!("rsl --import failed saving registry: {e}");
+        return ExitCode::from(1);
+    }
+    println!("Imported distribution '{name}'. Run `rsl -d {name}` to launch it.");
+    ExitCode::SUCCESS
+}
+
+fn cmd_export_distro(sock: &Path, name: &str, out_path: &Path) -> ExitCode {
+    ensure_rsld_running(sock);
+    if let Ok(st) = client_switch_distro(sock, name, true)
+        && !st.ok
+    {
+        eprintln!("rsl --export: failed to switch to '{name}': {}", st.message);
+        return ExitCode::from(1);
+    }
+    let req = ExecRequest {
+        argv: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "tar -C / --one-file-system --exclude=./proc --exclude=./sys --exclude=./dev --exclude=./tmp --exclude=./run --exclude=./mnt -czf - .".into(),
+        ],
+        env: vec![("RSL_RUN_USER".into(), "root".into())],
+        cwd: "/".into(),
+        pty: None,
+    };
+    match client_exec_buffered(sock, req, &[]) {
+        Ok((0, data, _)) => match fs::write(out_path, &data) {
+            Ok(()) => {
+                println!(
+                    "Exported '{name}' to {} ({} MiB)",
+                    out_path.display(),
+                    data.len() / (1024 * 1024)
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("rsl --export failed writing '{}': {e}", out_path.display());
+                ExitCode::from(1)
+            }
+        },
+        Ok((code, _, stderr)) => {
+            eprintln!(
+                "rsl --export failed (tar exit {code}): {}",
+                String::from_utf8_lossy(&stderr)
+            );
+            ExitCode::from(1)
+        }
+        Err(e) => {
+            eprintln!("rsl --export failed: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args = Args::parse();
 
@@ -209,7 +590,63 @@ fn main() -> ExitCode {
         };
     }
 
-    let sock = resolve_socket_path(args.socket);
+    let sock = resolve_socket_path(args.socket.clone());
+
+    if args.list {
+        return cmd_list_distros(&sock);
+    }
+
+    if let Some(ref name) = args.set_default {
+        let cfg_dir = default_config_dir();
+        return match DistroRegistry::load(&cfg_dir).and_then(|mut r| {
+            r.set_default(name)?;
+            r.save()
+        }) {
+            Ok(()) => {
+                println!("Default distribution set to '{name}'");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("rsl --set-default failed: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
+    if let Some(ref kind) = args.install {
+        return cmd_install_distro(&args, kind);
+    }
+
+    if let Some(ref pair) = args.import {
+        return cmd_import_distro(&args, &pair[0], Path::new(&pair[1]));
+    }
+
+    if let Some(ref pair) = args.export {
+        return cmd_export_distro(&sock, &pair[0], Path::new(&pair[1]));
+    }
+
+    if let Some(ref name) = args.unregister {
+        if let Ok(st) = client_vm_control(&sock, VmControlAction::Status)
+            && st.config.active_distro == *name
+            && st.state != VmRunState::Stopped
+        {
+            let _ = client_shutdown(&sock);
+        }
+        let cfg_dir = default_config_dir();
+        return match DistroRegistry::load(&cfg_dir).and_then(|mut r| {
+            r.unregister(name, true)?;
+            r.save()
+        }) {
+            Ok(()) => {
+                println!("Unregistered distribution '{name}'");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("rsl --unregister failed: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
 
     if args.list_shortcuts {
         return match list_shortcuts(&args.deskbar_dir) {
@@ -287,6 +724,7 @@ fn main() -> ExitCode {
     }
 
     if args.sync_shortcuts {
+        ensure_rsld_running(&sock);
         return match fetch_guest_desktop_files(&sock).and_then(|files| {
             sync_desktop_entries(
                 &args.deskbar_dir,
@@ -321,8 +759,13 @@ fn main() -> ExitCode {
                     VmRunState::Running => "Running",
                     VmRunState::Paused => "Paused",
                 };
+                let distro_suffix = if st.config.active_distro.is_empty() {
+                    String::new()
+                } else {
+                    format!(" | distro={}", st.config.active_distro)
+                };
                 println!(
-                    "rsld is running ({}) — VM: {state_str} | {} MiB RAM | {} vCPU(s) | {} active session(s) | idle={}s",
+                    "rsld is running ({}) — VM: {state_str}{distro_suffix} | {} MiB RAM | {} vCPU(s) | {} active session(s) | idle={}s",
                     sock.display(),
                     st.config.memory_mib,
                     st.config.cpus,
@@ -345,6 +788,9 @@ fn main() -> ExitCode {
         (args.restart, VmControlAction::Restart),
     ] {
         if flag {
+            if action == VmControlAction::Start {
+                ensure_rsld_running(&sock);
+            }
             return match client_vm_control(&sock, action) {
                 Ok(st) if st.ok => {
                     if !st.message.is_empty() {
@@ -372,6 +818,24 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         };
+    }
+
+    // Lazily auto-spawn `rsld` on the default socket if it isn't running yet.
+    ensure_rsld_running(&sock);
+
+    // If `-d <distro>` was requested, switch `rsld` to that distro before opening the session.
+    if let Some(ref target_distro) = args.distro {
+        match client_switch_distro(&sock, target_distro, true) {
+            Ok(st) if st.ok => {}
+            Ok(st) => {
+                eprintln!("rsl -d '{target_distro}' failed: {}", st.message);
+                return ExitCode::from(1);
+            }
+            Err(e) => {
+                eprintln!("rsl -d '{target_distro}' error: {e}");
+                return ExitCode::from(1);
+            }
+        }
     }
 
     let interactive_shell = args.command.is_empty();

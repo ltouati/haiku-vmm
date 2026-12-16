@@ -61,6 +61,7 @@ pub trait GuiEventHandler: Send + Sync + 'static {
     fn on_tray_toggle_popup(&self, _screen_x: f32, _screen_y: f32) {}
     fn on_vm_action(&self, _raw_action: i32) {}
     fn on_vm_set_config(&self, _edit: VmConfigEdit, _restart_if_running: bool) {}
+    fn on_vm_switch_distro(&self, _name: String) {}
 }
 
 #[cfg(target_os = "haiku")]
@@ -92,6 +93,8 @@ pub mod haiku {
         kernel_path: *const c_char,
         busy_msg: *const c_char,
         notice_msg: *const c_char,
+        active_distro: *const c_char,
+        available_distros: *const c_char,
     }
 
     #[repr(C)]
@@ -119,6 +122,7 @@ pub mod haiku {
         on_tray_toggle_popup: extern "C" fn(*mut c_void, f32, f32),
         on_vm_action: extern "C" fn(*mut c_void, i32),
         on_vm_set_config: extern "C" fn(*mut c_void, *const BeVmConfigEdit, u8),
+        on_vm_switch_distro: extern "C" fn(*mut c_void, *const c_char),
     }
 
     #[repr(C)]
@@ -294,6 +298,18 @@ pub mod haiku {
         ctx.handler.on_vm_set_config(edit, restart != 0);
     }
 
+    extern "C" fn cb_vm_switch_distro(ud: *mut c_void, name_ptr: *const c_char) {
+        if name_ptr.is_null() {
+            return;
+        }
+        let ctx = unsafe { &*(ud.cast::<CallbackContext>()) };
+        if let Ok(name) = unsafe { std::ffi::CStr::from_ptr(name_ptr) }.to_str()
+            && !name.is_empty()
+        {
+            ctx.handler.on_vm_switch_distro(name.to_owned());
+        }
+    }
+
     extern "C" fn cb_read_clipboard(ud: *mut c_void, data: *const u8, len: usize) {
         let out = unsafe { &mut *(ud.cast::<Option<String>>()) };
         if data.is_null() || len > MAX_GUI_CLIPBOARD_LEN {
@@ -403,6 +419,10 @@ pub mod haiku {
             .notice_message
             .as_deref()
             .and_then(|s| CString::new(s.replace('\0', " ")).ok());
+        let c_active =
+            CString::new(status.config.active_distro.replace('\0', " ")).unwrap_or_default();
+        let joined_distros = status.config.available_distros.join("\n");
+        let c_avail = CString::new(joined_distros.replace('\0', " ")).unwrap_or_default();
         let raw = BeVmStatus {
             state: encode_vm_state(status.state),
             memory_mib: u32::try_from(status.config.memory_mib).unwrap_or(u32::MAX),
@@ -416,6 +436,8 @@ pub mod haiku {
             kernel_path: c_kernel.as_ptr(),
             busy_msg: c_busy.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
             notice_msg: c_notice.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+            active_distro: c_active.as_ptr(),
+            available_distros: c_avail.as_ptr(),
         };
         f(&raw);
     }
@@ -448,6 +470,7 @@ pub mod haiku {
                 on_tray_toggle_popup: cb_tray_toggle_popup,
                 on_vm_action: cb_vm_action,
                 on_vm_set_config: cb_vm_set_config,
+                on_vm_switch_distro: cb_vm_switch_distro,
             };
             let handle = unsafe { be_app_create(cbs) };
             self.app.store(handle, Ordering::Release);

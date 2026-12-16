@@ -31,6 +31,8 @@ const TAG_PONG: u8 = 0x0E;
 const TAG_VM_CONTROL: u8 = 0x10;
 const TAG_VM_STATUS: u8 = 0x11;
 const TAG_VM_SET_CONFIG: u8 = 0x12;
+const TAG_SWITCH_DISTRO: u8 = 0x13;
+const MAX_DISTRO_LIST: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -89,6 +91,8 @@ pub struct VmConfigSnapshot {
     pub disk_path: String,
     pub kernel_path: String,
     pub share_path: String,
+    pub active_distro: String,
+    pub available_distros: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -164,6 +168,10 @@ pub enum Frame {
         config: VmConfigSnapshot,
         restart_if_running: bool,
     },
+    SwitchDistro {
+        name: String,
+        restart_if_running: bool,
+    },
 }
 
 fn invalid_data(msg: impl Into<String>) -> io::Error {
@@ -193,6 +201,14 @@ fn push_vm_config(out: &mut Vec<u8>, cfg: &VmConfigSnapshot) -> io::Result<()> {
     push_str(out, &cfg.disk_path)?;
     push_str(out, &cfg.kernel_path)?;
     push_str(out, &cfg.share_path)?;
+    push_str(out, &cfg.active_distro)?;
+    if cfg.available_distros.len() > MAX_DISTRO_LIST {
+        return Err(invalid_data("available_distros exceeds MAX_DISTRO_LIST"));
+    }
+    out.extend_from_slice(&(cfg.available_distros.len() as u16).to_le_bytes());
+    for d in &cfg.available_distros {
+        push_str(out, d)?;
+    }
     Ok(())
 }
 
@@ -325,6 +341,14 @@ pub fn encode_frame(frame: &Frame) -> io::Result<Vec<u8>> {
             out.push(u8::from(*restart_if_running));
             push_vm_config(&mut out, config)?;
         }
+        Frame::SwitchDistro {
+            name,
+            restart_if_running,
+        } => {
+            out.push(TAG_SWITCH_DISTRO);
+            out.push(u8::from(*restart_if_running));
+            push_str(&mut out, name)?;
+        }
     }
 
     if out.len() > MAX_FRAME_LEN {
@@ -402,6 +426,15 @@ impl<'a> SliceReader<'a> {
         let disk_path = self.read_str()?;
         let kernel_path = self.read_str()?;
         let share_path = self.read_str()?;
+        let active_distro = self.read_str()?;
+        let count = usize::from(self.read_u16()?);
+        if count > MAX_DISTRO_LIST {
+            return Err(invalid_data("available_distros exceeds MAX_DISTRO_LIST"));
+        }
+        let mut available_distros = Vec::with_capacity(count);
+        for _ in 0..count {
+            available_distros.push(self.read_str()?);
+        }
         Ok(VmConfigSnapshot {
             memory_mib,
             cpus,
@@ -413,6 +446,8 @@ impl<'a> SliceReader<'a> {
             disk_path,
             kernel_path,
             share_path,
+            active_distro,
+            available_distros,
         })
     }
 
@@ -561,6 +596,14 @@ pub fn decode_frame(payload: &[u8]) -> io::Result<Frame> {
             let config = r.read_vm_config()?;
             Frame::VmSetConfig {
                 config,
+                restart_if_running,
+            }
+        }
+        TAG_SWITCH_DISTRO => {
+            let restart_if_running = r.read_bool()?;
+            let name = r.read_str()?;
+            Frame::SwitchDistro {
+                name,
                 restart_if_running,
             }
         }
@@ -762,6 +805,8 @@ mod tests {
                     disk_path: "/boot/home/vmm-cli/kernels/my-linux.qcow2".into(),
                     kernel_path: "/boot/home/vmm-cli/kernels/vmlinux-6.6.14".into(),
                     share_path: "/boot".into(),
+                    active_distro: "ubuntu".into(),
+                    available_distros: vec!["alpine".into(), "ubuntu".into()],
                 },
                 ok: true,
                 message: "VM paused".into(),
@@ -778,7 +823,13 @@ mod tests {
                     disk_path: "/boot/home/vmm-cli/kernels/my-linux.qcow2".into(),
                     kernel_path: "/boot/home/vmm-cli/kernels/vmlinux-6.6.14".into(),
                     share_path: "/boot".into(),
+                    active_distro: "ubuntu".into(),
+                    available_distros: vec!["ubuntu".into()],
                 },
+                restart_if_running: true,
+            },
+            Frame::SwitchDistro {
+                name: "alpine".into(),
                 restart_if_running: true,
             },
         ];

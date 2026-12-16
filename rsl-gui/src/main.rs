@@ -229,6 +229,12 @@ fn run_platform(cli: CliArgs) {
                 ctrl.dispatch_set_config(cfg, restart_if_running);
             }
         }
+
+        fn on_vm_switch_distro(&self, name: String) {
+            if let Some(ref ctrl) = self.control {
+                ctrl.dispatch_switch_distro(name);
+            }
+        }
     }
 
     static SIGNAL_STOP: AtomicBool = AtomicBool::new(false);
