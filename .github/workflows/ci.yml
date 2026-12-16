@@ -134,6 +134,8 @@ jobs:
           RENKU_SYSROOT: /system
         run: |
           set -euo pipefail
+          # Haiku's host `package` tool looks up B_SYSTEM_DATA_DIRECTORY at /boot/system/data
+          mkdir -p /boot && ln -sfn /system /boot/system
           if ! python3 packaging/build_hpkg.py --no-kernel --output target/rsl-0.1.0-1-x86_64.hpkg 2>&1 | tee /tmp/ci-hpkg.log; then
             SUMMARY=$(tail -n 15 /tmp/ci-hpkg.log | tr '\n' ' ')
             echo "::error::build_hpkg.py failed: ${SUMMARY}"
