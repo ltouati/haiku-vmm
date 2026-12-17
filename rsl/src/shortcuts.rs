@@ -358,7 +358,7 @@ pub fn render_shortcut_script(spec: &ShortcutSpec) -> io::Result<String> {
              \tERR_SNIP=\"\"\n\
              \t[ -n \"$ERR_LOG\" ] && ERR_SNIP=$(tail -n 12 \"$ERR_LOG\" 2>/dev/null)\n\
              \tcase \"$ERR_SNIP\" in\n\
-             \t\t*'No such file or directory'*|*'not found'*|*'cannot find'*)\n\
+             \t\t*'rsl error:'*'No such file or directory'*|*'rsl error:'*'not found'*|*'rsl error:'*'cannot find'*)\n\
              \t\t\trsl_alert \"Failed to launch $APP_NAME.\n\n'$APP_PROG' does not appear to be installed in the active Linux distribution.\n\nDetails:\n$ERR_SNIP\"\n\
              \t\t\t;;\n\
              \t\t*'rsl error:'*)\n\
@@ -367,7 +367,7 @@ pub fn render_shortcut_script(spec: &ShortcutSpec) -> io::Result<String> {
              \t\t*)\n\
              \t\t\tif [ \"$RC\" -eq 127 ]; then\n\
              \t\t\t\trsl_alert \"Failed to launch $APP_NAME.\n\n'$APP_PROG' does not appear to be installed in the active Linux distribution.\"\n\
-             \t\t\telif [ \"$RC\" -ne 130 ] && [ \"$RC\" -ne 143 ] && [ \"$ELAPSED\" -lt 10 ]; then\n\
+             \t\t\telif [ \"$RC\" -ne 130 ] && [ \"$RC\" -ne 137 ] && [ \"$RC\" -ne 143 ] && [ \"$ELAPSED\" -lt 10 ]; then\n\
              \t\t\t\tif [ -n \"$ERR_SNIP\" ]; then\n\
              \t\t\t\t\trsl_alert \"$APP_NAME failed to launch (exit code $RC).\n\n$ERR_SNIP\"\n\
              \t\t\t\telse\n\

@@ -1854,6 +1854,35 @@ struct AlignedCmsgBuf<const N: usize> {
     buf: [u8; N],
 }
 
+fn wait_sock_writable(sock_fd: RawFd, timeout_ms: i32) -> io::Result<()> {
+    let mut pfd = libc::pollfd {
+        fd: sock_fd,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    let rc = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == ErrorKind::Interrupted {
+            return Ok(());
+        }
+        return Err(err);
+    }
+    if rc == 0 {
+        return Err(io::Error::new(
+            ErrorKind::TimedOut,
+            "wayland client socket send timeout",
+        ));
+    }
+    if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+        return Err(io::Error::new(
+            ErrorKind::BrokenPipe,
+            "wayland client socket closed while sending",
+        ));
+    }
+    Ok(())
+}
+
 fn send_with_opt_fd(sock_fd: RawFd, data: &[u8], fd: Option<RawFd>) -> io::Result<()> {
     if fd.is_none() {
         let mut written = 0;
@@ -1869,6 +1898,10 @@ fn send_with_opt_fd(sock_fd: RawFd, data: &[u8], fd: Option<RawFd>) -> io::Resul
             if n < 0 {
                 let err = io::Error::last_os_error();
                 if err.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.kind() == ErrorKind::WouldBlock {
+                    wait_sock_writable(sock_fd, 500)?;
                     continue;
                 }
                 return Err(err);
@@ -1923,6 +1956,10 @@ fn send_with_opt_fd(sock_fd: RawFd, data: &[u8], fd: Option<RawFd>) -> io::Resul
         if n < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() == ErrorKind::WouldBlock {
+                wait_sock_writable(sock_fd, 500)?;
                 continue;
             }
             return Err(err);
@@ -2501,8 +2538,13 @@ impl WaylandClient {
                 }
                 break;
             }
-            if self.flush_timed_out_frame_cbs().is_err() || self.flush_deferred_frame_cbs().is_err()
-            {
+            if let Err(e) = self.flush_timed_out_frame_cbs() {
+                Self::log_client_disconnect(self.peer_pid, "flush_timed_out_frame_cbs", &e);
+                self.cleanup_windows();
+                return;
+            }
+            if let Err(e) = self.flush_deferred_frame_cbs() {
+                Self::log_client_disconnect(self.peer_pid, "flush_deferred_frame_cbs", &e);
                 self.cleanup_windows();
                 return;
             }
@@ -2512,7 +2554,12 @@ impl WaylandClient {
 
             if (pfds[1].revents & libc::POLLIN) != 0 {
                 for ev in self.host_events.drain() {
-                    if self.handle_host_event(ev).is_err() || self.force_disconnect {
+                    if let Err(e) = self.handle_host_event(ev) {
+                        Self::log_client_disconnect(self.peer_pid, "handle_host_event", &e);
+                        self.cleanup_windows();
+                        return;
+                    }
+                    if self.force_disconnect {
                         self.cleanup_windows();
                         return;
                     }
@@ -2524,17 +2571,31 @@ impl WaylandClient {
                     Ok(0) => break,
                     Ok(n) => {
                         rx_buf.extend_from_slice(&tmp[..n]);
-                        if self.drain_wl_messages(&mut rx_buf, &mut fds).is_err() {
+                        if let Err(e) = self.drain_wl_messages(&mut rx_buf, &mut fds) {
+                            Self::log_client_disconnect(self.peer_pid, "drain_wl_messages", &e);
                             break;
                         }
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-                    Err(_) => break,
+                    Err(e) => {
+                        Self::log_client_disconnect(self.peer_pid, "recv_with_fds", &e);
+                        break;
+                    }
                 }
             }
         }
 
         self.cleanup_windows();
+    }
+
+    fn log_client_disconnect(peer_pid: Option<i32>, stage: &str, err: &io::Error) {
+        if let Ok(mut f) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/tmp/rsl-wayland.log")
+        {
+            let _ = writeln!(f, "pid={peer_pid:?} stage={stage} err={err}");
+        }
     }
 
     fn fire_frame_callbacks(&self, cbs: Vec<u32>) -> io::Result<()> {
