@@ -1059,6 +1059,10 @@ public:
                 msg->FindBool("balloon", &snap.balloon_enabled);
                 msg->FindBool("share", &snap.share_enabled);
                 msg->FindBool("gui", &snap.gui_enabled);
+                msg->FindBool("audio", &snap.audio_enabled);
+                msg->FindBool("webcam", &snap.webcam_enabled);
+                msg->FindBool("gpu_3d", &snap.gpu_3d_enabled);
+                msg->FindBool("docker", &snap.docker_enabled);
                 const char* s = nullptr;
                 if (msg->FindString("disk", &s) == B_OK && s != nullptr) snap.disk_path = s;
                 if (msg->FindString("kernel", &s) == B_OK && s != nullptr) snap.kernel_path = s;
@@ -1526,6 +1530,10 @@ public:
             upd.AddBool("balloon", snap.balloon_enabled);
             upd.AddBool("share", snap.share_enabled);
             upd.AddBool("gui", snap.gui_enabled);
+            upd.AddBool("audio", snap.audio_enabled);
+            upd.AddBool("webcam", snap.webcam_enabled);
+            upd.AddBool("gpu_3d", snap.gpu_3d_enabled);
+            upd.AddBool("docker", snap.docker_enabled);
             upd.AddString("disk", snap.disk_path.c_str());
             upd.AddString("kernel", snap.kernel_path.c_str());
             upd.AddString("busy", snap.busy_msg.c_str());
