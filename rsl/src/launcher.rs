@@ -146,6 +146,8 @@ struct PersistentGui {
     audio_socket: PathBuf,
     video_socket: PathBuf,
     shm_info: PathBuf,
+    audio_enabled: bool,
+    webcam_enabled: bool,
 }
 
 impl PersistentGui {
@@ -239,10 +241,18 @@ impl VmmCliLauncher {
             .persistent_gui
             .lock()
             .map_err(|_| anyhow::anyhow!("poisoned persistent_gui lock"))?;
-        if let Some(pg) = slot.as_mut()
-            && pg.is_alive()
-        {
-            return Ok(Some(shm_info));
+        if let Some(pg) = slot.as_mut() {
+            if pg.is_alive()
+                && pg.audio_enabled == cfg.enable_audio
+                && pg.webcam_enabled == cfg.enable_webcam
+            {
+                return Ok(Some(shm_info));
+            }
+            // Feature gating changed (e.g. webcam or audio toggled off): restart rsl-gui
+            // so disabled host capture sockets are immediately closed and unlinked.
+            if let Some(mut old) = slot.take() {
+                old.stop();
+            }
         }
         let _ = std::fs::remove_file(&shm_info);
         let daemon_sock = self
@@ -258,11 +268,20 @@ impl VmmCliLauncher {
         gcmd.arg("--unix")
             .arg(&gui_sock)
             .arg("--shm-area-file")
-            .arg(&shm_info)
-            .arg("--audio-unix")
-            .arg(&audio_sock)
-            .arg("--video-unix")
-            .arg(&video_sock);
+            .arg(&shm_info);
+        if cfg.enable_audio {
+            gcmd.arg("--audio-unix").arg(&audio_sock);
+        } else {
+            let _ = std::fs::remove_file(&audio_sock);
+            let mut audio_in = audio_sock.clone().into_os_string();
+            audio_in.push(".in");
+            let _ = std::fs::remove_file(PathBuf::from(audio_in));
+        }
+        if cfg.enable_webcam {
+            gcmd.arg("--video-unix").arg(&video_sock);
+        } else {
+            let _ = std::fs::remove_file(&video_sock);
+        }
         if let Some(ds) = daemon_sock.as_ref() {
             gcmd.arg("--daemon-sock").arg(ds).arg("--deskbar");
         }
@@ -291,6 +310,8 @@ impl VmmCliLauncher {
             audio_socket: audio_sock,
             video_socket: video_sock,
             shm_info: shm_info.clone(),
+            audio_enabled: cfg.enable_audio,
+            webcam_enabled: cfg.enable_webcam,
         });
         Ok(Some(shm_info))
     }

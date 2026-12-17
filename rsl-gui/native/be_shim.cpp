@@ -2294,11 +2294,12 @@ private:
 
         const media_raw_audio_format& rf = format.u.raw_audio;
         const uint32_t src_ch = rf.channel_count > 0 ? rf.channel_count : 1;
+        if (src_ch > 64) return;
         const size_t sample_bytes = rf.format & media_raw_audio_format::B_AUDIO_SIZE_MASK;
         if (sample_bytes == 0 || sample_bytes > 4) return;
         const size_t frame_bytes = sample_bytes * src_ch;
         const size_t num_frames = size / frame_bytes;
-        if (num_frames == 0) return;
+        if (num_frames == 0 || num_frames > 192000) return;
 
         const auto* raw = static_cast<const uint8_t*>(data);
         const double src_rate = rf.frame_rate > 1000.0f ? static_cast<double>(rf.frame_rate) : 48000.0;
@@ -2628,14 +2629,14 @@ private:
 
         if (cs == B_YCbCr422) {
             size_t stride = vf.display.bytes_per_row >= yuyv_row ? vf.display.bytes_per_row : yuyv_row;
-            if (stride * h > size) return;
+            if (stride > size / h) return;
             for (uint32_t y = 0; y < h; ++y) {
                 std::memcpy(yuyv.data() + y * yuyv_row, src + y * stride, yuyv_row);
             }
         } else if (cs == B_RGB32 || cs == B_RGBA32) {
             size_t min_row = static_cast<size_t>(w) * 4;
             size_t stride = vf.display.bytes_per_row >= min_row ? vf.display.bytes_per_row : min_row;
-            if (stride * h > size) return;
+            if (stride > size / h) return;
             for (uint32_t y = 0; y < h; ++y) {
                 const uint8_t* srow = src + y * stride;
                 uint8_t* drow = yuyv.data() + y * yuyv_row;
@@ -2649,7 +2650,7 @@ private:
         } else if (cs == B_RGB24 || cs == B_RGB24_BIG) {
             size_t min_row = static_cast<size_t>(w) * 3;
             size_t stride = vf.display.bytes_per_row >= min_row ? vf.display.bytes_per_row : min_row;
-            if (stride * h > size) return;
+            if (stride > size / h) return;
             const bool big = (cs == B_RGB24_BIG);
             for (uint32_t y = 0; y < h; ++y) {
                 const uint8_t* srow = src + y * stride;
@@ -2667,7 +2668,7 @@ private:
         } else if (cs == B_RGB16) {
             size_t min_row = static_cast<size_t>(w) * 2;
             size_t stride = vf.display.bytes_per_row >= min_row ? vf.display.bytes_per_row : min_row;
-            if (stride * h > size) return;
+            if (stride > size / h) return;
             for (uint32_t y = 0; y < h; ++y) {
                 const uint8_t* srow = src + y * stride;
                 uint8_t* drow = yuyv.data() + y * yuyv_row;
