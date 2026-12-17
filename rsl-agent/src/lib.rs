@@ -906,7 +906,15 @@ fn build_base_command(
             cmd.env("MOZ_ENABLE_WAYLAND", "1");
             cmd.env("ELECTRON_OZONE_PLATFORM_HINT", "wayland");
         }
-        if Path::new("/tmp/.X11-unix/X0").exists() {
+        let x0_sock = Path::new("/tmp/.X11-unix/X0");
+        if wl_sock.exists() && !x0_sock.exists() && Path::new("/usr/bin/Xwayland").exists() {
+            // Cold boot: wait briefly for freshly spawned Xwayland :0 (with VirGL Glamor) to bind X0.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !x0_sock.exists() && std::time::Instant::now() < deadline {
+                thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
+        if x0_sock.exists() {
             cmd.env("DISPLAY", ":0");
         }
         let pulse_dir = xdg_dir.join("pulse");
