@@ -514,6 +514,18 @@ fn main() -> std::io::Result<()> {
     // If built-in v4l2loopback (/dev/video0) is present, start the on-demand webcam bridge
     // streaming frames from RenkuOS Media Kit (BMediaRecorder) over AF_VSOCK port 20003.
     #[cfg(target_os = "linux")]
+    let mut _ssh_agent_bridge = if init_mode {
+        let owner = default_user.as_ref().map(|u| (u.uid, u.gid));
+        rsl_agent::interop::SshAgentGuestBridge::start(
+            PathBuf::from(rsl_agent::interop::DEFAULT_SSH_AGENT_GUEST_SOCK),
+            owner,
+        )
+        .ok()
+    } else {
+        None
+    };
+
+    #[cfg(target_os = "linux")]
     let mut _video_bridge: Option<rsl_agent::video::VideoBridge> =
         if guest_features.webcam && (init_mode || enable_gui) && Path::new("/dev/video0").exists() {
             match rsl_agent::video::VideoBridge::start(PathBuf::from("/dev/video0")) {

@@ -405,6 +405,147 @@ impl Drop for InteropServer {
     }
 }
 
+/// Resolve the host `SSH_AUTH_SOCK` path: prefer the `SSH_AUTH_SOCK` env var, otherwise
+/// scan `/tmp/ssh-*/agent.*` for a Unix socket owned by the current user.
+fn resolve_host_ssh_agent_sock(override_path: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = override_path {
+        return Some(p.to_path_buf());
+    }
+    if let Ok(val) = std::env::var("SSH_AUTH_SOCK") {
+        let p = PathBuf::from(val);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let uid = unsafe { libc::geteuid() };
+    let entries = std::fs::read_dir("/tmp").ok()?;
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("ssh-") {
+            continue;
+        }
+        let Ok(sub) = std::fs::read_dir(entry.path()) else {
+            continue;
+        };
+        for f in sub.flatten() {
+            if !f.file_name().to_string_lossy().starts_with("agent.") {
+                continue;
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(f.path())
+                && meta.file_type().is_socket()
+                && meta.uid() == uid
+            {
+                let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                if best.as_ref().is_none_or(|(t, _)| mtime > *t) {
+                    best = Some((mtime, f.path()));
+                }
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// Bidirectional byte proxy between guest vsock `<vsock_sock>_20004` and the host SSH agent.
+pub struct SshAgentHostBridge {
+    socket_path: PathBuf,
+    stop: Arc<AtomicBool>,
+    accept_thread: Option<JoinHandle<()>>,
+}
+
+impl SshAgentHostBridge {
+    pub fn start(socket_path: PathBuf) -> io::Result<Self> {
+        Self::start_with_target(socket_path, None)
+    }
+
+    pub fn start_with_target(
+        socket_path: PathBuf,
+        target_override: Option<PathBuf>,
+    ) -> io::Result<Self> {
+        let listener = rsl_proto::bind_private_unix_listener(&socket_path)?;
+        listener.set_nonblocking(true)?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let active_workers = Arc::new(AtomicUsize::new(0));
+        let stop_c = Arc::clone(&stop);
+
+        let handle = thread::Builder::new()
+            .name("rsld-ssh-agent".into())
+            .spawn(move || {
+                while !stop_c.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((guest_stream, _)) => {
+                            if active_workers.load(Ordering::Acquire)
+                                >= MAX_CONCURRENT_INTEROP_WORKERS
+                            {
+                                drop(guest_stream);
+                                continue;
+                            }
+                            let target = target_override.clone();
+                            let workers = Arc::clone(&active_workers);
+                            workers.fetch_add(1, Ordering::AcqRel);
+                            let guard = WorkerGuard(workers);
+                            let _ = thread::Builder::new()
+                                .name("rsld-ssh-w".into())
+                                .spawn(move || {
+                                    let _guard = guard;
+                                    Self::proxy_connection(guest_stream, target.as_deref());
+                                });
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            socket_path,
+            stop,
+            accept_thread: Some(handle),
+        })
+    }
+
+    fn proxy_connection(guest_stream: UnixStream, target_override: Option<&Path>) {
+        let Some(host_sock) = resolve_host_ssh_agent_sock(target_override) else {
+            return;
+        };
+        let Ok(host_stream) = UnixStream::connect(&host_sock) else {
+            return;
+        };
+        let _ = guest_stream.set_nonblocking(false);
+        let _ = host_stream.set_nonblocking(false);
+        let (Ok(mut g_r), Ok(mut h_w)) = (guest_stream.try_clone(), host_stream.try_clone()) else {
+            return;
+        };
+        let mut h_r = host_stream;
+        let mut g_w = guest_stream;
+        let t = thread::spawn(move || {
+            let _ = io::copy(&mut g_r, &mut h_w);
+            let _ = h_w.shutdown(std::net::Shutdown::Write);
+        });
+        let _ = io::copy(&mut h_r, &mut g_w);
+        let _ = g_w.shutdown(std::net::Shutdown::Write);
+        let _ = t.join();
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.accept_thread.take() {
+            let _ = h.join();
+        }
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+impl Drop for SshAgentHostBridge {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -581,6 +722,42 @@ mod tests {
         let err2 = validate_safe_renku_open_path(&sym).unwrap_err();
         assert!(err2.contains("symlink"), "unexpected err: {err2}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_ssh_agent_host_bridge_proxies_bytes() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("rsl-ssh-bridge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let fake_agent_sock = dir.join("host-agent.sock");
+        let bridge_sock = dir.join("vsock_20004");
+        let agent_listener = UnixListener::bind(&fake_agent_sock).unwrap();
+
+        let echo_thread = thread::spawn(move || {
+            let (mut s, _) = agent_listener.accept().unwrap();
+            let mut buf = [0u8; 64];
+            let n = s.read(&mut buf).unwrap();
+            s.write_all(&buf[..n]).unwrap();
+        });
+
+        let mut bridge =
+            SshAgentHostBridge::start_with_target(bridge_sock.clone(), Some(fake_agent_sock))
+                .unwrap();
+
+        let mut client = UnixStream::connect(&bridge_sock).unwrap();
+        let msg = b"\x00\x00\x00\x01\x0b"; // SSH_AGENTC_REQUEST_IDENTITIES
+        client.write_all(msg).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).unwrap();
+        assert_eq!(reply, msg);
+
+        echo_thread.join().unwrap();
+        bridge.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

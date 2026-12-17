@@ -673,6 +673,103 @@ impl Drop for AudioFifoBridge {
     }
 }
 
+pub const DEFAULT_SSH_AGENT_GUEST_SOCK: &str = "/run/rsl-ssh-agent.sock";
+
+/// Guest-side Unix socket listener (`/run/rsl-ssh-agent.sock`) that forwards SSH agent
+/// connections over VirtIO-Vsock port `20004` to the RenkuOS host `SSH_AUTH_SOCK`.
+pub struct SshAgentGuestBridge {
+    socket_path: PathBuf,
+    stop: Arc<AtomicBool>,
+    accept_thread: Option<JoinHandle<()>>,
+}
+
+impl SshAgentGuestBridge {
+    pub fn start(socket_path: PathBuf, owner: Option<(u32, u32)>) -> io::Result<Self> {
+        let listener = rsl_proto::bind_private_unix_listener(&socket_path)?;
+        #[cfg(target_os = "linux")]
+        if let Some((uid, gid)) = owner {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            if let Ok(cpath) = CString::new(socket_path.as_os_str().as_bytes()) {
+                unsafe {
+                    libc::chown(cpath.as_ptr(), uid, gid);
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = owner;
+        listener.set_nonblocking(true)?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let handle = thread::Builder::new()
+            .name("rsl-ssh-agent".into())
+            .spawn(move || {
+                let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                while !stop_c.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((client, _)) => {
+                            if active.load(Ordering::Acquire) >= 16 {
+                                drop(client);
+                                continue;
+                            }
+                            active.fetch_add(1, Ordering::AcqRel);
+                            let act = Arc::clone(&active);
+                            let _ = thread::Builder::new()
+                                .name("rsl-ssh-w".into())
+                                .spawn(move || {
+                                    let _ = client.set_nonblocking(false);
+                                    if let Ok(host_vsock) =
+                                        connect_host_vsock(rsl_proto::interop::DEFAULT_SSH_AGENT_PORT)
+                                        && let (Ok(mut c_r), Ok(mut h_w)) =
+                                            (client.try_clone(), host_vsock.try_clone())
+                                    {
+                                        let mut h_r = host_vsock;
+                                        let mut c_w = client;
+                                        let t = thread::spawn(move || {
+                                            let _ = io::copy(&mut c_r, &mut h_w);
+                                            use std::os::fd::AsRawFd;
+                                            unsafe {
+                                                libc::shutdown(h_w.as_raw_fd(), libc::SHUT_WR);
+                                            }
+                                        });
+                                        let _ = io::copy(&mut h_r, &mut c_w);
+                                        let _ = c_w.shutdown(std::net::Shutdown::Write);
+                                        let _ = t.join();
+                                    }
+                                    act.fetch_sub(1, Ordering::AcqRel);
+                                });
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(25));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            socket_path,
+            stop,
+            accept_thread: Some(handle),
+        })
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.accept_thread.take() {
+            let _ = h.join();
+        }
+        let _ = fs::remove_file(&self.socket_path);
+    }
+}
+
+impl Drop for SshAgentGuestBridge {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

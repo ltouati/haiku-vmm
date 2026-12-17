@@ -924,6 +924,10 @@ fn build_base_command(
         {
             cmd.env("PULSE_SERVER", format!("unix:{}", pulse_sock.display()));
         }
+        let ssh_sock = Path::new(interop::DEFAULT_SSH_AGENT_GUEST_SOCK);
+        if ssh_sock.exists() {
+            cmd.env("SSH_AUTH_SOCK", ssh_sock);
+        }
     }
     #[cfg(not(target_os = "linux"))]
     let _ = xdg_runtime_dir;

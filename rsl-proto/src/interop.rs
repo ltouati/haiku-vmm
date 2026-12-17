@@ -10,6 +10,7 @@ use crate::{DEFAULT_HOST_MOUNT, linux_to_renku_path};
 pub const DEFAULT_INTEROP_PORT: u32 = 20_001;
 pub const DEFAULT_AUDIO_PORT: u32 = 20_002;
 pub const DEFAULT_VIDEO_PORT: u32 = 20_003;
+pub const DEFAULT_SSH_AGENT_PORT: u32 = 20_004;
 
 pub const MAX_INTEROP_FRAME_LEN: usize = 2 * 1024 * 1024;
 pub const MAX_INTEROP_ARGS: usize = 128;

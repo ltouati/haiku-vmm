@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 use rsl_proto::VmConfigSnapshot;
 
 use crate::distro::DistroRegistry;
-use crate::interop::{InteropServer, RenkuHostExecutor, interop_vsock_socket_path};
+use crate::interop::{
+    InteropServer, RenkuHostExecutor, SshAgentHostBridge, interop_vsock_socket_path,
+};
 use crate::provision::ProvisionConfig;
 use crate::{AgentEndpoint, PortForwardSink, RouteSink, RunningVm, VmLauncher};
 
@@ -186,6 +188,7 @@ pub struct VmmCliLauncher {
     daemon_socket: RwLock<Option<PathBuf>>,
     persistent_gui: Mutex<Option<PersistentGui>>,
     interop_server: Mutex<Option<InteropServer>>,
+    ssh_agent_bridge: Mutex<Option<SshAgentHostBridge>>,
 }
 
 impl VmmCliLauncher {
@@ -196,6 +199,7 @@ impl VmmCliLauncher {
             daemon_socket: RwLock::new(None),
             persistent_gui: Mutex::new(None),
             interop_server: Mutex::new(None),
+            ssh_agent_bridge: Mutex::new(None),
         }
     }
 
@@ -221,6 +225,18 @@ impl VmmCliLauncher {
         });
         if let Ok(srv) = InteropServer::start(sock, exec) {
             *slot = Some(srv);
+        }
+        drop(slot);
+        if let Ok(mut ssh_slot) = self.ssh_agent_bridge.lock()
+            && ssh_slot.is_none()
+        {
+            let ssh_sock = interop_vsock_socket_path(
+                &vsock_path,
+                rsl_proto::interop::DEFAULT_SSH_AGENT_PORT,
+            );
+            if let Ok(bridge) = SshAgentHostBridge::start(ssh_sock) {
+                *ssh_slot = Some(bridge);
+            }
         }
     }
 
