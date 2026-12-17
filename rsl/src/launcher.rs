@@ -117,6 +117,10 @@ pub struct VmmCliConfig {
     pub vsock_socket: Option<PathBuf>,
     pub enable_net: bool,
     pub enable_balloon: bool,
+    pub enable_audio: bool,
+    pub enable_webcam: bool,
+    pub enable_gpu_3d: bool,
+    pub enable_docker: bool,
     pub gui_binary: Option<PathBuf>,
     pub gui_port: u16,
     pub log_file: Option<PathBuf>,
@@ -459,6 +463,10 @@ impl VmLauncher for VmmCliLauncher {
             enable_balloon: cfg.enable_balloon,
             enable_gui: cfg.gui_binary.is_some(),
             enable_share: cfg.share_dir.is_some(),
+            enable_audio: cfg.enable_audio,
+            enable_webcam: cfg.enable_webcam,
+            enable_gpu_3d: cfg.enable_gpu_3d,
+            enable_docker: cfg.enable_docker,
             disk_path: cfg.disk.to_string_lossy().into_owned(),
             kernel_path: cfg.kernel.to_string_lossy().into_owned(),
             share_path: cfg
@@ -505,6 +513,10 @@ impl VmLauncher for VmmCliLauncher {
         cfg.num_cpus = entry.cpus;
         cfg.enable_net = entry.enable_net;
         cfg.enable_balloon = entry.enable_balloon;
+        cfg.enable_audio = entry.enable_audio;
+        cfg.enable_webcam = entry.enable_webcam;
+        cfg.enable_gpu_3d = entry.enable_gpu_3d;
+        cfg.enable_docker = entry.enable_docker;
         cfg.share_dir = if entry.enable_share {
             Some(cfg.default_share_dir.clone())
         } else {
@@ -545,6 +557,10 @@ impl VmLauncher for VmmCliLauncher {
             cfg.num_cpus = new_cfg.cpus;
             cfg.enable_net = new_cfg.enable_net;
             cfg.enable_balloon = new_cfg.enable_balloon;
+            cfg.enable_audio = new_cfg.enable_audio;
+            cfg.enable_webcam = new_cfg.enable_webcam;
+            cfg.enable_gpu_3d = new_cfg.enable_gpu_3d;
+            cfg.enable_docker = new_cfg.enable_docker;
             if new_cfg.enable_share {
                 let p = if new_cfg.share_path.trim().is_empty() {
                     cfg.default_share_dir.clone()
@@ -598,6 +614,27 @@ impl VmLauncher for VmmCliLauncher {
         if cfg.vsock_socket.is_some() {
             cmdline.push_str(" rsl.vsock_only=1");
         }
+        let mut feats: Vec<&str> = Vec::new();
+        if cfg.gui_binary.is_some() {
+            feats.push("gui");
+        }
+        if cfg.enable_audio {
+            feats.push("audio");
+        }
+        if cfg.enable_webcam {
+            feats.push("webcam");
+        }
+        if cfg.enable_gpu_3d {
+            feats.push("gpu3d");
+        }
+        if cfg.enable_docker {
+            feats.push("docker");
+        }
+        if feats.is_empty() {
+            cmdline.push_str(" rsl.features=none");
+        } else {
+            cmdline.push_str(&format!(" rsl.features={}", feats.join(",")));
+        }
         let mut cmd = Command::new(&cfg.vmm_cli);
         cmd.arg("--kernel")
             .arg(&cfg.kernel)
@@ -621,12 +658,14 @@ impl VmLauncher for VmmCliLauncher {
         }
         if let Some(vsock) = cfg.vsock_socket.as_ref() {
             cmd.arg("--vsock").arg(vsock);
-            if cfg.gui_binary.is_some() {
+            if cfg.enable_audio {
                 let audio_sock =
                     interop_vsock_socket_path(vsock, rsl_proto::interop::DEFAULT_AUDIO_PORT);
                 cmd.arg("--audio-sock").arg(audio_sock);
-                cmd.arg("--gpu");
             }
+        }
+        if cfg.enable_gpu_3d {
+            cmd.arg("--gpu");
         }
         if let Some(shm_info) = gui_shm_info.as_ref() {
             cmd.arg("--gui-shm-info").arg(shm_info);

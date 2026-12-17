@@ -247,6 +247,10 @@ fn main() -> anyhow::Result<()> {
         resolved_balloon,
         resolved_share,
         resolved_gui,
+        resolved_audio,
+        resolved_webcam,
+        resolved_gpu_3d,
+        resolved_docker,
         resolved_disk_gb,
     ) = if let Some(ref explicit_disk) = args.disk {
         let d_abs = absolutize(explicit_disk);
@@ -272,6 +276,10 @@ fn main() -> anyhow::Result<()> {
                         enable_balloon: args.balloon,
                         enable_share: !args.no_share,
                         enable_gui: args.gui,
+                        enable_audio: args.gui,
+                        enable_webcam: false,
+                        enable_gpu_3d: false,
+                        enable_docker: false,
                     };
                     if reg.upsert(entry, true).is_ok() {
                         let _ = reg.save();
@@ -296,6 +304,10 @@ fn main() -> anyhow::Result<()> {
             args.balloon,
             !args.no_share,
             args.gui,
+            args.gui,
+            false,
+            false,
+            false,
             args.disk_size_gb,
         )
     } else {
@@ -336,6 +348,10 @@ fn main() -> anyhow::Result<()> {
                 entry.enable_share
             },
             default_gui,
+            entry.enable_audio,
+            entry.enable_webcam,
+            entry.enable_gpu_3d,
+            entry.enable_docker,
             entry.disk_size_gb,
         )
     };
@@ -513,6 +529,10 @@ fn main() -> anyhow::Result<()> {
                 entry.enable_balloon = snap.enable_balloon;
                 entry.enable_share = snap.enable_share;
                 entry.enable_gui = snap.enable_gui;
+                entry.enable_audio = snap.enable_audio;
+                entry.enable_webcam = snap.enable_webcam;
+                entry.enable_gpu_3d = snap.enable_gpu_3d;
+                entry.enable_docker = snap.enable_docker;
                 if reg.upsert(entry, false).is_ok() {
                     let _ = reg.save();
                 }
@@ -622,6 +642,10 @@ fn main() -> anyhow::Result<()> {
         vsock_socket,
         enable_net: resolved_net,
         enable_balloon: resolved_balloon,
+        enable_audio: resolved_audio,
+        enable_webcam: resolved_webcam,
+        enable_gpu_3d: resolved_gpu_3d,
+        enable_docker: resolved_docker,
         gui_binary: if resolved_gui {
             Some(rsl_gui_abs)
         } else {

@@ -250,6 +250,10 @@ pub struct VmConfigSnapshot {
     pub enable_balloon: bool,
     pub enable_gui: bool,
     pub enable_share: bool,
+    pub enable_audio: bool,
+    pub enable_webcam: bool,
+    pub enable_gpu_3d: bool,
+    pub enable_docker: bool,
     pub disk_path: String,
     pub kernel_path: String,
     pub share_path: String,
@@ -368,7 +372,11 @@ fn push_vm_config(out: &mut Vec<u8>, cfg: &VmConfigSnapshot) -> io::Result<()> {
     let flags = u8::from(cfg.enable_net)
         | (u8::from(cfg.enable_balloon) << 1)
         | (u8::from(cfg.enable_gui) << 2)
-        | (u8::from(cfg.enable_share) << 3);
+        | (u8::from(cfg.enable_share) << 3)
+        | (u8::from(cfg.enable_audio) << 4)
+        | (u8::from(cfg.enable_webcam) << 5)
+        | (u8::from(cfg.enable_gpu_3d) << 6)
+        | (u8::from(cfg.enable_docker) << 7);
     out.push(flags);
     push_str(out, &cfg.disk_path)?;
     push_str(out, &cfg.kernel_path)?;
@@ -683,6 +691,10 @@ impl<'a> SliceReader<'a> {
             enable_balloon: (flags & 2) != 0,
             enable_gui: (flags & 4) != 0,
             enable_share: (flags & 8) != 0,
+            enable_audio: (flags & 16) != 0,
+            enable_webcam: (flags & 32) != 0,
+            enable_gpu_3d: (flags & 64) != 0,
+            enable_docker: (flags & 128) != 0,
             disk_path,
             kernel_path,
             share_path,
@@ -1240,6 +1252,10 @@ mod tests {
                     enable_balloon: true,
                     enable_gui: true,
                     enable_share: true,
+                    enable_audio: true,
+                    enable_webcam: false,
+                    enable_gpu_3d: true,
+                    enable_docker: true,
                     disk_path: "/boot/home/vmm-cli/kernels/my-linux.qcow2".into(),
                     kernel_path: "/boot/home/vmm-cli/kernels/vmlinux-6.6.14".into(),
                     share_path: "/boot".into(),
@@ -1258,6 +1274,10 @@ mod tests {
                     enable_balloon: true,
                     enable_gui: true,
                     enable_share: false,
+                    enable_audio: false,
+                    enable_webcam: true,
+                    enable_gpu_3d: false,
+                    enable_docker: true,
                     disk_path: "/boot/home/vmm-cli/kernels/my-linux.qcow2".into(),
                     kernel_path: "/boot/home/vmm-cli/kernels/vmlinux-6.6.14".into(),
                     share_path: "/boot".into(),

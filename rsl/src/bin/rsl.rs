@@ -24,7 +24,7 @@ use rsl::snapshots::{create_snapshot, delete_snapshot, list_snapshots, restore_s
 use rsl::{
     DEFAULT_SOCKET_PATH, ExecRequest, client_exec_buffered, client_exec_stdio,
     client_exec_to_writer, client_list_routes, client_ping, client_shutdown, client_switch_distro,
-    client_vm_control,
+    client_vm_control, client_vm_set_config,
 };
 use rsl_proto::{DEFAULT_HOST_MOUNT, VmControlAction, VmRunState, renku_to_linux_path};
 
@@ -113,6 +113,18 @@ struct Args {
     /// Restart the Linux VM cleanly
     #[arg(long)]
     restart: bool,
+
+    /// Show enabled/disabled optional VM features (gui, audio, webcam, 3d, docker)
+    #[arg(long)]
+    features: bool,
+
+    /// Enable one or more VM features (comma-separated: gui, audio, webcam, 3d, docker)
+    #[arg(long, value_name = "FEATURES")]
+    enable: Vec<String>,
+
+    /// Disable one or more VM features (comma-separated: gui, audio, webcam, 3d, docker)
+    #[arg(long, value_name = "FEATURES")]
+    disable: Vec<String>,
 
     /// Check `rsld` and VM status & configuration
     #[arg(long)]
@@ -904,6 +916,76 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         };
+    }
+
+    if args.features || !args.enable.is_empty() || !args.disable.is_empty() {
+        let Ok(st) = client_vm_control(&sock, VmControlAction::Status) else {
+            eprintln!("rsl: failed to query rsld at '{}' (is rsld running?)", sock.display());
+            return ExitCode::from(1);
+        };
+        let mut cfg = st.config;
+        let mut changed = false;
+        let apply_list = |list: &[String], val: bool, cfg: &mut rsl_proto::VmConfigSnapshot| -> Result<bool, String> {
+            let mut any = false;
+            for item in list {
+                for tok in item.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    match tok.to_ascii_lowercase().as_str() {
+                        "gui" => cfg.enable_gui = val,
+                        "audio" | "sound" | "mic" => cfg.enable_audio = val,
+                        "webcam" | "camera" | "video" => cfg.enable_webcam = val,
+                        "3d" | "gpu" | "gpu3d" | "virgl" => cfg.enable_gpu_3d = val,
+                        "docker" => cfg.enable_docker = val,
+                        "net" | "network" => cfg.enable_net = val,
+                        "balloon" => cfg.enable_balloon = val,
+                        "share" => cfg.enable_share = val,
+                        other => {
+                            return Err(format!(
+                                "unknown feature '{other}' (valid: gui, audio, webcam, 3d, docker, net, balloon, share)"
+                            ));
+                        }
+                    }
+                    any = true;
+                }
+            }
+            Ok(any)
+        };
+        match apply_list(&args.enable, true, &mut cfg) {
+            Ok(a) => changed |= a,
+            Err(e) => {
+                eprintln!("rsl: {e}");
+                return ExitCode::from(2);
+            }
+        }
+        match apply_list(&args.disable, false, &mut cfg) {
+            Ok(a) => changed |= a,
+            Err(e) => {
+                eprintln!("rsl: {e}");
+                return ExitCode::from(2);
+            }
+        }
+        if changed {
+            match client_vm_set_config(&sock, cfg.clone(), true) {
+                Ok(updated) => cfg = updated.config,
+                Err(e) => {
+                    eprintln!("rsl: failed to update VM features: {e}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+        let yn = |b: bool| if b { "enabled" } else { "disabled" };
+        println!("VM features ({}):", if cfg.active_distro.is_empty() { "default" } else { &cfg.active_distro });
+        println!("  gui     : {}", yn(cfg.enable_gui));
+        println!("  audio   : {}", yn(cfg.enable_audio));
+        println!("  webcam  : {}", yn(cfg.enable_webcam));
+        println!("  3d      : {}", yn(cfg.enable_gpu_3d));
+        println!("  docker  : {}", yn(cfg.enable_docker));
+        println!("  net     : {}", yn(cfg.enable_net));
+        println!("  balloon : {}", yn(cfg.enable_balloon));
+        println!("  share   : {}", yn(cfg.enable_share));
+        if changed {
+            println!("Updated and saved. Any missing guest packages for newly enabled features will install automatically on boot.");
+        }
+        return ExitCode::SUCCESS;
     }
 
     if args.routes {

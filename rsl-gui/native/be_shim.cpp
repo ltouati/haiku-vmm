@@ -70,6 +70,10 @@ struct BeVmStatus {
     uint8_t balloon_enabled;
     uint8_t share_enabled;
     uint8_t gui_enabled;
+    uint8_t audio_enabled;
+    uint8_t webcam_enabled;
+    uint8_t gpu_3d_enabled;
+    uint8_t docker_enabled;
     const char* disk_path;
     const char* kernel_path;
     const char* busy_msg;
@@ -87,6 +91,10 @@ struct BeVmConfigEdit {
     uint8_t balloon_enabled;
     uint8_t share_enabled;
     uint8_t gui_enabled;
+    uint8_t audio_enabled;
+    uint8_t webcam_enabled;
+    uint8_t gpu_3d_enabled;
+    uint8_t docker_enabled;
 };
 
 struct BeCallbacks {
@@ -322,6 +330,10 @@ struct OwnedVmStatus {
     bool balloon_enabled = true;
     bool share_enabled = true;
     bool gui_enabled = true;
+    bool audio_enabled = false;
+    bool webcam_enabled = false;
+    bool gpu_3d_enabled = false;
+    bool docker_enabled = false;
     std::string disk_path;
     std::string kernel_path;
     std::string busy_msg;
@@ -341,6 +353,10 @@ struct OwnedVmStatus {
         out.balloon_enabled = s->balloon_enabled != 0;
         out.share_enabled = s->share_enabled != 0;
         out.gui_enabled = s->gui_enabled != 0;
+        out.audio_enabled = s->audio_enabled != 0;
+        out.webcam_enabled = s->webcam_enabled != 0;
+        out.gpu_3d_enabled = s->gpu_3d_enabled != 0;
+        out.docker_enabled = s->docker_enabled != 0;
         if (s->disk_path != nullptr) out.disk_path = s->disk_path;
         if (s->kernel_path != nullptr) out.kernel_path = s->kernel_path;
         if (s->busy_msg != nullptr) out.busy_msg = s->busy_msg;
@@ -813,13 +829,25 @@ public:
                                   new BMessage(kMsgPopFieldEdited));
         gui_cb_ = new BCheckBox("gui_cb", "GUI window bridge",
                                 new BMessage(kMsgPopFieldEdited));
+        audio_cb_ = new BCheckBox("audio_cb", "Audio & microphone",
+                                  new BMessage(kMsgPopFieldEdited));
+        webcam_cb_ = new BCheckBox("webcam_cb", "Webcam passthrough",
+                                   new BMessage(kMsgPopFieldEdited));
+        gpu_3d_cb_ = new BCheckBox("gpu_3d_cb", "3D acceleration (VirGL)",
+                                   new BMessage(kMsgPopFieldEdited));
+        docker_cb_ = new BCheckBox("docker_cb", "Docker engine",
+                                   new BMessage(kMsgPopFieldEdited));
 
         BLayoutBuilder::Grid<>(dev_box, pad, pad * 0.5f)
             .SetInsets(pad, pad * 2.0f, pad, pad)
             .Add(net_cb_, 0, 0)
             .Add(balloon_cb_, 1, 0)
             .Add(share_cb_, 0, 1)
-            .Add(gui_cb_, 1, 1);
+            .Add(gui_cb_, 1, 1)
+            .Add(audio_cb_, 0, 2)
+            .Add(webcam_cb_, 1, 2)
+            .Add(gpu_3d_cb_, 0, 3)
+            .Add(docker_cb_, 1, 3);
 
         // Notice / disk info line.
         notice_view_ = new BStringView("notice", "");
@@ -938,6 +966,10 @@ public:
             balloon_cb_->SetValue(st.balloon_enabled ? B_CONTROL_ON : B_CONTROL_OFF);
             share_cb_->SetValue(st.share_enabled ? B_CONTROL_ON : B_CONTROL_OFF);
             gui_cb_->SetValue(st.gui_enabled ? B_CONTROL_ON : B_CONTROL_OFF);
+            audio_cb_->SetValue(st.audio_enabled ? B_CONTROL_ON : B_CONTROL_OFF);
+            webcam_cb_->SetValue(st.webcam_enabled ? B_CONTROL_ON : B_CONTROL_OFF);
+            gpu_3d_cb_->SetValue(st.gpu_3d_enabled ? B_CONTROL_ON : B_CONTROL_OFF);
+            docker_cb_->SetValue(st.docker_enabled ? B_CONTROL_ON : B_CONTROL_OFF);
             dirty_ = false;
             syncing_controls_ = false;
         }
@@ -1136,7 +1168,11 @@ private:
             || ((net_cb_->Value() == B_CONTROL_ON) != current_.net_enabled)
             || ((balloon_cb_->Value() == B_CONTROL_ON) != current_.balloon_enabled)
             || ((share_cb_->Value() == B_CONTROL_ON) != current_.share_enabled)
-            || ((gui_cb_->Value() == B_CONTROL_ON) != current_.gui_enabled);
+            || ((gui_cb_->Value() == B_CONTROL_ON) != current_.gui_enabled)
+            || ((audio_cb_->Value() == B_CONTROL_ON) != current_.audio_enabled)
+            || ((webcam_cb_->Value() == B_CONTROL_ON) != current_.webcam_enabled)
+            || ((gpu_3d_cb_->Value() == B_CONTROL_ON) != current_.gpu_3d_enabled)
+            || ((docker_cb_->Value() == B_CONTROL_ON) != current_.docker_enabled);
 
         dirty_ = changed;
         bool busy = !current_.busy_msg.empty();
@@ -1180,6 +1216,10 @@ private:
         edit.balloon_enabled = (balloon_cb_->Value() == B_CONTROL_ON) ? 1 : 0;
         edit.share_enabled = (share_cb_->Value() == B_CONTROL_ON) ? 1 : 0;
         edit.gui_enabled = (gui_cb_->Value() == B_CONTROL_ON) ? 1 : 0;
+        edit.audio_enabled = (audio_cb_->Value() == B_CONTROL_ON) ? 1 : 0;
+        edit.webcam_enabled = (webcam_cb_->Value() == B_CONTROL_ON) ? 1 : 0;
+        edit.gpu_3d_enabled = (gpu_3d_cb_->Value() == B_CONTROL_ON) ? 1 : 0;
+        edit.docker_enabled = (docker_cb_->Value() == B_CONTROL_ON) ? 1 : 0;
         dirty_ = false;
         cb_.on_vm_set_config(cb_.user_data, &edit, restart_if_running ? 1 : 0);
     }
@@ -1305,6 +1345,10 @@ private:
     BCheckBox* balloon_cb_ = nullptr;
     BCheckBox* share_cb_ = nullptr;
     BCheckBox* gui_cb_ = nullptr;
+    BCheckBox* audio_cb_ = nullptr;
+    BCheckBox* webcam_cb_ = nullptr;
+    BCheckBox* gpu_3d_cb_ = nullptr;
+    BCheckBox* docker_cb_ = nullptr;
     BStringView* notice_view_ = nullptr;
     BButton* save_btn_ = nullptr;
     BButton* apply_btn_ = nullptr;

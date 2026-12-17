@@ -2,6 +2,7 @@
 //! Linux guest agent library for RSL (multiplexed PTY & piped command execution).
 
 pub mod docker;
+pub mod features;
 pub mod interop;
 pub mod ports;
 #[cfg(target_os = "linux")]

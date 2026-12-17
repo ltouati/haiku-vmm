@@ -362,7 +362,9 @@ fn main() -> std::io::Result<()> {
         {
             vsock_only = true;
         }
-        maybe_autostart_docker();
+        if rsl_agent::features::GuestFeatures::from_proc_cmdline().docker {
+            maybe_autostart_docker();
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -370,6 +372,15 @@ fn main() -> std::io::Result<()> {
         .as_ref()
         .map(|u| PathBuf::from(format!("/run/user/{}", u.uid)))
         .unwrap_or_else(|| PathBuf::from(DEFAULT_XDG_RUNTIME_DIR));
+
+    #[cfg(target_os = "linux")]
+    let guest_features = rsl_agent::features::GuestFeatures::from_proc_cmdline();
+    #[cfg(target_os = "linux")]
+    let enable_gui = enable_gui && guest_features.gui;
+    #[cfg(target_os = "linux")]
+    if init_mode {
+        rsl_agent::features::spawn_feature_provisioner(guest_features);
+    }
 
     #[cfg(target_os = "linux")]
     let _wayland_bridge: Option<WaylandBridge> = if enable_gui {
@@ -415,7 +426,7 @@ fn main() -> std::io::Result<()> {
 
     #[cfg(target_os = "linux")]
     let mut _audio_fifo: Option<rsl_agent::interop::AudioFifoBridge> =
-        if !has_hw_snd && (init_mode || enable_gui) {
+        if !has_hw_snd && guest_features.audio && (init_mode || enable_gui) {
             match rsl_agent::interop::AudioFifoBridge::start(PathBuf::from(
                 rsl_agent::interop::DEFAULT_AUDIO_FIFO_PATH,
             )) {
@@ -502,7 +513,7 @@ fn main() -> std::io::Result<()> {
     // streaming frames from RenkuOS Media Kit (BMediaRecorder) over AF_VSOCK port 20003.
     #[cfg(target_os = "linux")]
     let mut _video_bridge: Option<rsl_agent::video::VideoBridge> =
-        if (init_mode || enable_gui) && Path::new("/dev/video0").exists() {
+        if guest_features.webcam && (init_mode || enable_gui) && Path::new("/dev/video0").exists() {
             match rsl_agent::video::VideoBridge::start(PathBuf::from("/dev/video0")) {
                 Ok(b) => Some(b),
                 Err(e) => {

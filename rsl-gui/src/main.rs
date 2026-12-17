@@ -249,6 +249,10 @@ fn run_platform(cli: CliArgs) {
                 cfg.enable_balloon = edit.balloon_enabled;
                 cfg.enable_share = edit.share_enabled;
                 cfg.enable_gui = edit.gui_enabled;
+                cfg.enable_audio = edit.audio_enabled;
+                cfg.enable_webcam = edit.webcam_enabled;
+                cfg.enable_gpu_3d = edit.gpu_3d_enabled;
+                cfg.enable_docker = edit.docker_enabled;
                 ctrl.dispatch_set_config(cfg, restart_if_running);
             }
         }

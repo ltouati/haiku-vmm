@@ -16,6 +16,10 @@ pub struct VmConfigEdit {
     pub balloon_enabled: bool,
     pub share_enabled: bool,
     pub gui_enabled: bool,
+    pub audio_enabled: bool,
+    pub webcam_enabled: bool,
+    pub gpu_3d_enabled: bool,
+    pub docker_enabled: bool,
 }
 
 /// Blit rectangle parameters delivered to the native window backend.
@@ -98,6 +102,10 @@ pub mod renku {
         balloon_enabled: u8,
         share_enabled: u8,
         gui_enabled: u8,
+        audio_enabled: u8,
+        webcam_enabled: u8,
+        gpu_3d_enabled: u8,
+        docker_enabled: u8,
         disk_path: *const c_char,
         kernel_path: *const c_char,
         busy_msg: *const c_char,
@@ -116,6 +124,10 @@ pub mod renku {
         balloon_enabled: u8,
         share_enabled: u8,
         gui_enabled: u8,
+        audio_enabled: u8,
+        webcam_enabled: u8,
+        gpu_3d_enabled: u8,
+        docker_enabled: u8,
     }
 
     #[repr(C)]
@@ -366,6 +378,10 @@ pub mod renku {
             balloon_enabled: raw.balloon_enabled != 0,
             share_enabled: raw.share_enabled != 0,
             gui_enabled: raw.gui_enabled != 0,
+            audio_enabled: raw.audio_enabled != 0,
+            webcam_enabled: raw.webcam_enabled != 0,
+            gpu_3d_enabled: raw.gpu_3d_enabled != 0,
+            docker_enabled: raw.docker_enabled != 0,
         };
         ctx.handler.on_vm_set_config(edit, restart != 0);
     }
@@ -518,6 +534,10 @@ pub mod renku {
             balloon_enabled: u8::from(status.config.enable_balloon),
             share_enabled: u8::from(status.config.enable_share),
             gui_enabled: u8::from(status.config.enable_gui),
+            audio_enabled: u8::from(status.config.enable_audio),
+            webcam_enabled: u8::from(status.config.enable_webcam),
+            gpu_3d_enabled: u8::from(status.config.enable_gpu_3d),
+            docker_enabled: u8::from(status.config.enable_docker),
             disk_path: c_disk.as_ptr(),
             kernel_path: c_kernel.as_ptr(),
             busy_msg: c_busy.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),

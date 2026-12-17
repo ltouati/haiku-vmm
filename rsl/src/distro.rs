@@ -63,6 +63,10 @@ pub struct DistroEntry {
     pub enable_balloon: bool,
     pub enable_share: bool,
     pub enable_gui: bool,
+    pub enable_audio: bool,
+    pub enable_webcam: bool,
+    pub enable_gpu_3d: bool,
+    pub enable_docker: bool,
 }
 
 impl DistroEntry {
@@ -79,7 +83,11 @@ impl DistroEntry {
             enable_net: true,
             enable_balloon: true,
             enable_share: true,
-            enable_gui: true,
+            enable_gui: false,
+            enable_audio: false,
+            enable_webcam: false,
+            enable_gpu_3d: false,
+            enable_docker: false,
         }
     }
 }
@@ -166,6 +174,10 @@ impl DistroRegistry {
                     "enable_balloon" => entry.enable_balloon = v == "true" || v == "1",
                     "enable_share" => entry.enable_share = v == "true" || v == "1",
                     "enable_gui" => entry.enable_gui = v == "true" || v == "1",
+                    "enable_audio" => entry.enable_audio = v == "true" || v == "1",
+                    "enable_webcam" => entry.enable_webcam = v == "true" || v == "1",
+                    "enable_gpu_3d" => entry.enable_gpu_3d = v == "true" || v == "1",
+                    "enable_docker" => entry.enable_docker = v == "true" || v == "1",
                     _ => {}
                 }
             } else if k == "default" && !v.is_empty() {
@@ -213,7 +225,11 @@ impl DistroRegistry {
                  enable_net={}\n\
                  enable_balloon={}\n\
                  enable_share={}\n\
-                 enable_gui={}\n",
+                 enable_gui={}\n\
+                 enable_audio={}\n\
+                 enable_webcam={}\n\
+                 enable_gpu_3d={}\n\
+                 enable_docker={}\n",
                 entry.name,
                 entry.distro_kind,
                 entry.disk_path.display(),
@@ -225,6 +241,10 @@ impl DistroRegistry {
                 entry.enable_balloon,
                 entry.enable_share,
                 entry.enable_gui,
+                entry.enable_audio,
+                entry.enable_webcam,
+                entry.enable_gpu_3d,
+                entry.enable_docker,
             ));
         }
 
