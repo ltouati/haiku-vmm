@@ -240,6 +240,10 @@ fn discover_kernel_path() -> anyhow::Result<PathBuf> {
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
     for cand in [
+        self_dir.join("kernels/vmlinux-7.3.9"),
+        self_dir.join("vmlinux-7.3.9"),
+        PathBuf::from("/boot/system/data/rsl/vmlinux-7.3.9"),
+        PathBuf::from("/boot/home/config/settings/rsl/vmlinux-7.3.9"),
         self_dir.join("kernels/vmlinux-6.6.14"),
         self_dir.join("vmlinux-6.6.14"),
         PathBuf::from("/boot/system/data/rsl/vmlinux-6.6.14"),

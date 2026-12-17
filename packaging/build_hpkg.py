@@ -155,9 +155,12 @@ def main() -> None:
         if bootstrap.is_file():
             shutil.copy2(bootstrap, stage / "data/rsl/rsl-bootstrap.cpio.gz")
 
-        kernel = (VMM_ROOT / "kernels/vmlinux-6.6.14").resolve()
-        if not args.no_kernel and kernel.is_file():
-            shutil.copy2(kernel, stage / "data/rsl/vmlinux-6.6.14")
+        if not args.no_kernel:
+            for kname in ("vmlinux-7.3.9", "vmlinux-6.6.14"):
+                kernel = (VMM_ROOT / "kernels" / kname).resolve()
+                if kernel.is_file():
+                    shutil.copy2(kernel, stage / "data/rsl" / kname)
+                    break
 
         # Optional VirGL 3D runtime libraries (libepoxy + libvirglrenderer) for VirtIO-GPU 3D
         renku_prefix_lib = VMM_ROOT / "scripts/vm_build/renku-prefix/lib"

@@ -170,23 +170,23 @@ jobs:
             exit 1
           fi
 
-      - name: Fetch & verify runtime assets (vmlinux-6.6.14 + VirGL libs)
+      - name: Fetch & verify runtime assets (vmlinux-7.3.9 + VirGL libs)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           mkdir -p kernels scripts/vm_build/renku-prefix/lib /tmp/rsl-assets
           BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/rsl-runtime-assets"
-          curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -o /tmp/rsl-assets/vmlinux-6.6.14.gz "${BASE_URL}/vmlinux-6.6.14.gz"
+          curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -o /tmp/rsl-assets/vmlinux-7.3.9.gz "${BASE_URL}/vmlinux-7.3.9.gz"
           curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -o /tmp/rsl-assets/libepoxy.so.0.0.0 "${BASE_URL}/libepoxy.so.0.0.0"
           curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -o /tmp/rsl-assets/libvirglrenderer.so.1.8.9 "${BASE_URL}/libvirglrenderer.so.1.8.9"
           cat > /tmp/rsl-assets/SHA256SUMS << 'EOF'
-          dc057eb522367acac4b384715fec32c4c9f08a6b5015051d63066b45937e4fad  vmlinux-6.6.14.gz
+          0aa5c4cca1ce83c77235be5095a5390433e0000403de10ff0a90863287fb6c34  vmlinux-7.3.9.gz
           474881b8f73ea834cb843fdf0ebec32b0a92be1782e5025824e1ed4ec841ffa6  libepoxy.so.0.0.0
           92e0294811449849a057bb4e44b7d51ebe83a779cf39a5d58c594a7f9eaf91b6  libvirglrenderer.so.1.8.9
           EOF
           (cd /tmp/rsl-assets && sha256sum -c SHA256SUMS)
-          gzip -d -c /tmp/rsl-assets/vmlinux-6.6.14.gz > kernels/vmlinux-6.6.14
+          gzip -d -c /tmp/rsl-assets/vmlinux-7.3.9.gz > kernels/vmlinux-7.3.9
           install -m 755 /tmp/rsl-assets/libepoxy.so.0.0.0 scripts/vm_build/renku-prefix/lib/libepoxy.so.0.0.0
           install -m 755 /tmp/rsl-assets/libvirglrenderer.so.1.8.9 scripts/vm_build/renku-prefix/lib/libvirglrenderer.so.1.8.9
           rm -rf /tmp/rsl-assets

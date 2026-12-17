@@ -54,6 +54,10 @@ fn discover_kernel(explicit: Option<&Path>, base_dir: &Path) -> anyhow::Result<P
         return Ok(absolutize(p));
     }
     let candidates = [
+        base_dir.join("kernels/vmlinux-7.3.9"),
+        base_dir.join("vmlinux-7.3.9"),
+        PathBuf::from("/boot/system/data/rsl/vmlinux-7.3.9"),
+        PathBuf::from("/boot/home/config/settings/rsl/vmlinux-7.3.9"),
         base_dir.join("kernels/vmlinux-6.6.14"),
         base_dir.join("vmlinux-6.6.14"),
         PathBuf::from("/boot/system/data/rsl/vmlinux-6.6.14"),
