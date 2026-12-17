@@ -148,6 +148,7 @@ struct PersistentGui {
     audio_socket: PathBuf,
     video_socket: PathBuf,
     shm_info: PathBuf,
+    gui_enabled: bool,
     audio_enabled: bool,
     webcam_enabled: bool,
 }
@@ -246,56 +247,78 @@ impl VmmCliLauncher {
             .read()
             .map_err(|_| anyhow::anyhow!("poisoned VmmCliConfig lock"))?
             .clone();
-        let (Some(gui_bin), Some(vsock_path)) =
-            (cfg.gui_binary.as_ref(), cfg.vsock_socket.as_ref())
-        else {
+        let gui_enabled = cfg.gui_binary.is_some();
+        let daemon_sock = self
+            .daemon_socket
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        let gui_bin = if let Some(ref b) = cfg.gui_binary {
+            b.clone()
+        } else if cfg.default_gui_binary.is_file() && daemon_sock.is_some() {
+            // Even when guest GUI is disabled (lean default on a fresh install), keep the
+            // Deskbar tray icon & Configuration Panel running so users can start/configure VMs.
+            cfg.default_gui_binary.clone()
+        } else {
             return Ok(None);
         };
-        let gui_sock = gui_vsock_socket_path(vsock_path, cfg.gui_port);
-        let shm_info = gui_shm_info_path(vsock_path);
+        let (gui_sock, shm_info, audio_sock, video_sock) =
+            if let Some(vsock_path) = cfg.vsock_socket.as_ref() {
+                (
+                    gui_vsock_socket_path(vsock_path, cfg.gui_port),
+                    gui_shm_info_path(vsock_path),
+                    interop_vsock_socket_path(vsock_path, rsl_proto::interop::DEFAULT_AUDIO_PORT),
+                    interop_vsock_socket_path(vsock_path, rsl_proto::interop::DEFAULT_VIDEO_PORT),
+                )
+            } else {
+                (
+                    PathBuf::new(),
+                    PathBuf::new(),
+                    PathBuf::new(),
+                    PathBuf::new(),
+                )
+            };
         let mut slot = self
             .persistent_gui
             .lock()
             .map_err(|_| anyhow::anyhow!("poisoned persistent_gui lock"))?;
         if let Some(pg) = slot.as_mut() {
             if pg.is_alive()
+                && pg.gui_enabled == gui_enabled
                 && pg.audio_enabled == cfg.enable_audio
                 && pg.webcam_enabled == cfg.enable_webcam
             {
-                return Ok(Some(shm_info));
+                return Ok((gui_enabled && !shm_info.as_os_str().is_empty()).then_some(shm_info));
             }
-            // Feature gating changed (e.g. webcam or audio toggled off): restart rsl-gui
-            // so disabled host capture sockets are immediately closed and unlinked.
+            // Feature gating changed (e.g. GUI, webcam, or audio toggled): restart rsl-gui
+            // so disabled host bridge/capture sockets are immediately closed and unlinked.
             if let Some(mut old) = slot.take() {
                 old.stop();
             }
         }
-        let _ = std::fs::remove_file(&shm_info);
-        let daemon_sock = self
-            .daemon_socket
-            .read()
-            .ok()
-            .and_then(|g| g.clone());
-        let mut gcmd = Command::new(gui_bin);
-        let audio_sock =
-            interop_vsock_socket_path(vsock_path, rsl_proto::interop::DEFAULT_AUDIO_PORT);
-        let video_sock =
-            interop_vsock_socket_path(vsock_path, rsl_proto::interop::DEFAULT_VIDEO_PORT);
-        gcmd.arg("--unix")
-            .arg(&gui_sock)
-            .arg("--shm-area-file")
-            .arg(&shm_info);
-        if cfg.enable_audio {
+        if !shm_info.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&shm_info);
+        }
+        let mut gcmd = Command::new(&gui_bin);
+        if gui_enabled && !gui_sock.as_os_str().is_empty() {
+            gcmd.arg("--unix")
+                .arg(&gui_sock)
+                .arg("--shm-area-file")
+                .arg(&shm_info);
+        } else if !gui_sock.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&gui_sock);
+        }
+        if cfg.enable_audio && !audio_sock.as_os_str().is_empty() {
             gcmd.arg("--audio-unix").arg(&audio_sock);
-        } else {
+        } else if !audio_sock.as_os_str().is_empty() {
             let _ = std::fs::remove_file(&audio_sock);
             let mut audio_in = audio_sock.clone().into_os_string();
             audio_in.push(".in");
             let _ = std::fs::remove_file(PathBuf::from(audio_in));
         }
-        if cfg.enable_webcam {
+        if cfg.enable_webcam && !video_sock.as_os_str().is_empty() {
             gcmd.arg("--video-unix").arg(&video_sock);
-        } else {
+        } else if !video_sock.as_os_str().is_empty() {
             let _ = std::fs::remove_file(&video_sock);
         }
         if let Some(ds) = daemon_sock.as_ref() {
@@ -307,18 +330,20 @@ impl VmmCliLauncher {
         let mut gchild = gcmd.spawn().map_err(|e| {
             anyhow::anyhow!("Failed to spawn rsl-gui '{}': {e}", gui_bin.display())
         })?;
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(1) {
-            if gui_sock.exists() {
-                break;
+        if gui_enabled && !gui_sock.as_os_str().is_empty() {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(1) {
+                if gui_sock.exists() {
+                    break;
+                }
+                if let Ok(Some(status)) = gchild.try_wait() {
+                    anyhow::bail!(
+                        "rsl-gui '{}' exited early with status {status}",
+                        gui_bin.display()
+                    );
+                }
+                thread::sleep(Duration::from_millis(15));
             }
-            if let Ok(Some(status)) = gchild.try_wait() {
-                anyhow::bail!(
-                    "rsl-gui '{}' exited early with status {status}",
-                    gui_bin.display()
-                );
-            }
-            thread::sleep(Duration::from_millis(15));
         }
         *slot = Some(PersistentGui {
             child: gchild,
@@ -326,10 +351,11 @@ impl VmmCliLauncher {
             audio_socket: audio_sock,
             video_socket: video_sock,
             shm_info: shm_info.clone(),
+            gui_enabled,
             audio_enabled: cfg.enable_audio,
             webcam_enabled: cfg.enable_webcam,
         });
-        Ok(Some(shm_info))
+        Ok((gui_enabled && !shm_info.as_os_str().is_empty()).then_some(shm_info))
     }
 }
 

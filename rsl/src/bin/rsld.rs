@@ -660,7 +660,11 @@ fn main() -> anyhow::Result<()> {
         provision: Some(provision_cfg),
         guest_user,
         default_share_dir: share_default,
-        default_gui_binary: gui_default,
+        default_gui_binary: if args.no_gui {
+            PathBuf::new()
+        } else {
+            gui_default
+        },
         on_config_updated,
         active_distro,
         config_dir: use_registry.then_some(config_dir),
