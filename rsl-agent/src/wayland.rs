@@ -79,9 +79,12 @@ const WL_SHM_FORMAT_XRGB8888: u32 = 1;
 const WL_SEAT_CAPABILITY_POINTER: u32 = 1;
 const WL_SEAT_CAPABILITY_KEYBOARD: u32 = 2;
 
-// Wayland xdg_toplevel states & decoration modes
-const XDG_TOPLEVEL_STATE_RESIZING: u32 = 3;
+// Wayland xdg_toplevel states & decoration modes (xdg_wm_base v2)
 const XDG_TOPLEVEL_STATE_ACTIVATED: u32 = 4;
+const XDG_TOPLEVEL_STATE_TILED_LEFT: u32 = 5;
+const XDG_TOPLEVEL_STATE_TILED_RIGHT: u32 = 6;
+const XDG_TOPLEVEL_STATE_TILED_TOP: u32 = 7;
+const XDG_TOPLEVEL_STATE_TILED_BOTTOM: u32 = 8;
 const ZXDG_DECORATION_MODE_SERVER_SIDE: u32 = 2;
 
 // Wayland keyboard keymap format
@@ -4938,29 +4941,20 @@ impl WaylandClient {
                 };
                 let xs_id = tl.xdg_surface_id;
                 let surf_id = tl.surface_id;
-                let size_changed = width > 0 && height > 0 && (width, height) != tl.last_sent_size;
 
                 if tl_id < WL_SERVER_ID_START {
-                    // GTK3 (e.g. Firefox) ignores width/height in xdg_toplevel.configure unless
-                    // XDG_TOPLEVEL_STATE_RESIZING is set. Send RESIZING first on size change so
-                    // GTK3 resizes its toplevel, then clear RESIZING so interactive-resize mode ends.
-                    if size_changed {
-                        let mut rstates = Vec::with_capacity(8);
-                        rstates.extend_from_slice(&XDG_TOPLEVEL_STATE_RESIZING.to_le_bytes());
-                        if active {
-                            rstates.extend_from_slice(&XDG_TOPLEVEL_STATE_ACTIVATED.to_le_bytes());
-                        }
-                        let rserial = self.next_serial();
-                        let mut rtc = WlMsgWriter::new(tl_id, 0);
-                        rtc.i32(width as i32).i32(height as i32).array(&rstates);
-                        self.send_wl(rtc.finish())?;
-                        let mut rxc = WlMsgWriter::new(xs_id, 0);
-                        rxc.u32(rserial);
-                        self.send_wl(rxc.finish())?;
-                    }
-                    let mut states = Vec::with_capacity(4);
+                    // Advertise all four TILED states (xdg_wm_base v2) when sending an explicit
+                    // host window size so GTK3/Firefox strictly honors (width, height) and drops
+                    // invisible CSD shadow margins instead of ignoring non-interactive configures.
+                    let mut states = Vec::with_capacity(20);
                     if active {
                         states.extend_from_slice(&XDG_TOPLEVEL_STATE_ACTIVATED.to_le_bytes());
+                    }
+                    if width > 0 && height > 0 {
+                        states.extend_from_slice(&XDG_TOPLEVEL_STATE_TILED_LEFT.to_le_bytes());
+                        states.extend_from_slice(&XDG_TOPLEVEL_STATE_TILED_RIGHT.to_le_bytes());
+                        states.extend_from_slice(&XDG_TOPLEVEL_STATE_TILED_TOP.to_le_bytes());
+                        states.extend_from_slice(&XDG_TOPLEVEL_STATE_TILED_BOTTOM.to_le_bytes());
                     }
                     let serial = self.next_serial();
                     let mut tc = WlMsgWriter::new(tl_id, 0);
