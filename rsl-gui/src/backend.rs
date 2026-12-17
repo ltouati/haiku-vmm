@@ -76,6 +76,7 @@ pub trait GuiEventHandler: Send + Sync + 'static {
     fn on_vm_switch_distro(&self, _name: String) {}
     fn on_open_url(&self, _url: String) {}
     fn on_file_drop(&self, _wid: u32, _x: f32, _y: f32, _paths: String) {}
+    fn on_rsl_cli_action(&self, _action: String, _arg: String) {}
 }
 
 #[cfg(target_os = "haiku")]
@@ -148,6 +149,7 @@ pub mod renku {
         on_vm_switch_distro: extern "C" fn(*mut c_void, *const c_char),
         on_open_url: extern "C" fn(*mut c_void, *const c_char),
         on_file_drop: extern "C" fn(*mut c_void, u32, f32, f32, *const c_char),
+        on_rsl_cli_action: extern "C" fn(*mut c_void, *const c_char, *const c_char),
     }
 
     #[repr(C)]
@@ -430,6 +432,24 @@ pub mod renku {
         }
     }
 
+    extern "C" fn cb_rsl_cli_action(
+        ud: *mut c_void,
+        action_ptr: *const c_char,
+        arg_ptr: *const c_char,
+    ) {
+        if ud.is_null() || action_ptr.is_null() || arg_ptr.is_null() {
+            return;
+        }
+        let ctx = unsafe { &*(ud.cast::<CallbackContext>()) };
+        if let (Ok(action), Ok(arg)) = (
+            unsafe { std::ffi::CStr::from_ptr(action_ptr) }.to_str(),
+            unsafe { std::ffi::CStr::from_ptr(arg_ptr) }.to_str(),
+        ) {
+            ctx.handler
+                .on_rsl_cli_action(action.to_owned(), arg.to_owned());
+        }
+    }
+
     extern "C" fn cb_read_clipboard(ud: *mut c_void, data: *const u8, len: usize) {
         let out = unsafe { &mut *(ud.cast::<Option<String>>()) };
         if data.is_null() || len > MAX_GUI_CLIPBOARD_LEN {
@@ -611,6 +631,7 @@ pub mod renku {
                 on_vm_switch_distro: cb_vm_switch_distro,
                 on_open_url: cb_open_url,
                 on_file_drop: cb_file_drop,
+                on_rsl_cli_action: cb_rsl_cli_action,
             };
             let handle = unsafe { be_app_create(cbs) };
             if let Ok(mut guard) = self.app.write() {

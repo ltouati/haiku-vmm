@@ -42,6 +42,7 @@
 #include <TranslationUtils.h>
 #include <View.h>
 #include <Window.h>
+#include <dirent.h>
 
 #include <algorithm>
 #include <atomic>
@@ -115,6 +116,7 @@ struct BeCallbacks {
     void (*on_vm_switch_distro)(void* ud, const char* name);
     void (*on_open_url)(void* ud, const char* url);
     void (*on_file_drop)(void* ud, uint32_t wid, float x, float y, const char* paths);
+    void (*on_rsl_cli_action)(void* ud, const char* action, const char* arg);
 };
 
 struct BeKeyMapRaw {
@@ -185,7 +187,12 @@ constexpr uint32_t kMsgPopApply = 'PApp';
 constexpr uint32_t kMsgPopClose = 'PCls';
 constexpr uint32_t kMsgPopUpdate = 'PUpd';
 constexpr uint32_t kMsgPopSelectDistro = 'PDst';
+constexpr uint32_t kMsgPopAddDistro = 'PAdd';
 constexpr uint32_t kMsgPopRouteClicked = 'PRtc';
+constexpr uint32_t kMsgPopSnapCreate = 'PSCr';
+constexpr uint32_t kMsgPopSnapRestore = 'PSRs';
+constexpr uint32_t kMsgPopSnapDelete = 'PSDl';
+constexpr uint32_t kMsgPopSnapRefresh = 'PSRf';
 
 struct WindowIconData {
     int32_t width = 0;
@@ -918,9 +925,36 @@ public:
             .Add(routes_hint)
             .Add(routes_scroll, 1.0f);
 
+        // Tab 3: Snapshots (create / restore / delete QCOW2 snapshots for active distro)
+        auto* snaps_tab = new BView("Snapshots", B_WILL_DRAW);
+        snaps_tab->SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
+        snap_name_ctrl_ = new BTextControl("snap_name", "New snapshot:", "", nullptr);
+        snap_create_btn_ = new BButton("snap_create", "Create", new BMessage(kMsgPopSnapCreate));
+        snap_list_ = new BListView("snap_list", B_SINGLE_SELECTION_LIST);
+        snap_list_->SetExplicitMinSize(BSize(360.0f, 150.0f));
+        auto* snap_scroll = new BScrollView(
+            "snap_scroll", snap_list_, 0, false, true, B_FANCY_BORDER);
+        snap_restore_btn_ = new BButton("snap_restore", "Restore", new BMessage(kMsgPopSnapRestore));
+        snap_delete_btn_ = new BButton("snap_delete", "Delete", new BMessage(kMsgPopSnapDelete));
+        auto* snap_refresh_btn = new BButton("snap_refresh", "Refresh", new BMessage(kMsgPopSnapRefresh));
+        BLayoutBuilder::Group<>(snaps_tab, B_VERTICAL, pad * 0.7f)
+            .SetInsets(pad)
+            .AddGroup(B_HORIZONTAL, pad * 0.5f)
+                .Add(snap_name_ctrl_, 1.0f)
+                .Add(snap_create_btn_)
+            .End()
+            .Add(snap_scroll, 1.0f)
+            .AddGroup(B_HORIZONTAL, pad * 0.5f)
+                .Add(snap_restore_btn_)
+                .Add(snap_delete_btn_)
+                .AddGlue()
+                .Add(snap_refresh_btn)
+            .End();
+
         auto* tab_view = new BTabView("rsl_tabs", B_WIDTH_FROM_LABEL);
         tab_view->AddTab(config_tab);
         tab_view->AddTab(routes_tab);
+        tab_view->AddTab(snaps_tab);
 
         BLayoutBuilder::Group<>(this, B_VERTICAL, pad)
             .SetInsets(B_USE_WINDOW_INSETS)
@@ -960,6 +994,7 @@ public:
         bool busy = !st.busy_msg.empty();
         RebuildDistroMenu(st.active_distro, st.available_distros, busy);
         RebuildRoutesList(st.routes_spec);
+        RefreshSnapshotsList(st.active_distro);
         start_btn_->SetEnabled(!busy && st.state == kVmStateStopped);
         pause_btn_->SetLabel(st.state == kVmStatePaused ? "Resume" : "Pause");
         pause_btn_->SetEnabled(!busy && st.state != kVmStateStopped);
@@ -1056,6 +1091,57 @@ public:
                     dirty_ = false;
                     cb_.on_vm_switch_distro(cb_.user_data, name);
                 }
+                return;
+            }
+            case kMsgPopAddDistro: {
+                const char* kind = nullptr;
+                if (msg->FindString("kind", &kind) == B_OK && kind != nullptr && kind[0] != '\0'
+                    && cb_.on_rsl_cli_action != nullptr) {
+                    notice_view_->SetText("Adding distribution in background...");
+                    cb_.on_rsl_cli_action(cb_.user_data, "add_distro", kind);
+                }
+                return;
+            }
+            case kMsgPopSnapCreate: {
+                if (snap_name_ctrl_ != nullptr && cb_.on_rsl_cli_action != nullptr) {
+                    const char* name = snap_name_ctrl_->Text();
+                    if (name != nullptr && name[0] != '\0') {
+                        notice_view_->SetText("Creating snapshot...");
+                        cb_.on_rsl_cli_action(cb_.user_data, "snap_create", name);
+                        snap_name_ctrl_->SetText("");
+                    }
+                }
+                return;
+            }
+            case kMsgPopSnapRestore: {
+                if (snap_list_ != nullptr && cb_.on_rsl_cli_action != nullptr) {
+                    int32 sel = snap_list_->CurrentSelection();
+                    if (sel >= 0 && static_cast<size_t>(sel) < snap_names_.size()
+                        && !snap_names_[static_cast<size_t>(sel)].empty()) {
+                        notice_view_->SetText("Restoring snapshot...");
+                        cb_.on_rsl_cli_action(
+                            cb_.user_data, "snap_restore",
+                            snap_names_[static_cast<size_t>(sel)].c_str());
+                    }
+                }
+                return;
+            }
+            case kMsgPopSnapDelete: {
+                if (snap_list_ != nullptr && cb_.on_rsl_cli_action != nullptr) {
+                    int32 sel = snap_list_->CurrentSelection();
+                    if (sel >= 0 && static_cast<size_t>(sel) < snap_names_.size()
+                        && !snap_names_[static_cast<size_t>(sel)].empty()) {
+                        notice_view_->SetText("Deleting snapshot...");
+                        cb_.on_rsl_cli_action(
+                            cb_.user_data, "snap_delete",
+                            snap_names_[static_cast<size_t>(sel)].c_str());
+                    }
+                }
+                return;
+            }
+            case kMsgPopSnapRefresh: {
+                last_snap_distro_.clear();
+                RefreshSnapshotsList(current_.active_distro);
                 return;
             }
             case kMsgPopRouteClicked: {
@@ -1313,7 +1399,52 @@ private:
         if (!any_marked && distro_menu_->CountItems() > 0) {
             distro_menu_->ItemAt(0)->SetMarked(true);
         }
+        distro_menu_->AddSeparatorItem();
+        auto* add_menu = new BMenu("Add distribution");
+        for (const char* kind : {"ubuntu", "alpine", "debian", "fedora"}) {
+            auto* m = new BMessage(kMsgPopAddDistro);
+            m->AddString("kind", kind);
+            add_menu->AddItem(new BMenuItem(kind, m));
+        }
+        add_menu->SetTargetForItems(this);
+        distro_menu_->AddItem(add_menu);
         distro_menu_->SetTargetForItems(this);
+    }
+
+    void RefreshSnapshotsList(const std::string& active_distro) {
+        if (snap_list_ == nullptr) return;
+        std::string distro = active_distro.empty() ? "ubuntu" : active_distro;
+        std::string dir_path = "/boot/home/config/settings/rsl/snapshots/" + distro;
+        std::vector<std::string> found;
+        if (DIR* d = opendir(dir_path.c_str())) {
+            while (struct dirent* ent = readdir(d)) {
+                std::string name(ent->d_name);
+                if (name.size() > 6 && name.compare(name.size() - 6, 6, ".qcow2") == 0) {
+                    found.push_back(name.substr(0, name.size() - 6));
+                }
+            }
+            closedir(d);
+        }
+        std::sort(found.begin(), found.end());
+        if (distro == last_snap_distro_ && found == snap_names_ && snap_list_->CountItems() > 0) {
+            return;
+        }
+        last_snap_distro_ = distro;
+        while (snap_list_->CountItems() > 0) {
+            delete snap_list_->RemoveItem(static_cast<int32>(0));
+        }
+        snap_names_.clear();
+        if (found.empty()) {
+            auto* empty_item = new BStringItem("No snapshots yet — enter a name above and click Create.");
+            empty_item->SetEnabled(false);
+            snap_list_->AddItem(empty_item);
+            snap_names_.push_back("");
+            return;
+        }
+        for (const auto& s : found) {
+            snap_list_->AddItem(new BStringItem(s.c_str()));
+            snap_names_.push_back(s);
+        }
     }
 
     void RebuildRoutesList(const std::string& routes_spec) {
@@ -1361,6 +1492,13 @@ private:
     BListView* routes_list_ = nullptr;
     std::string last_routes_spec_;
     std::vector<std::string> route_urls_;
+    BTextControl* snap_name_ctrl_ = nullptr;
+    BButton* snap_create_btn_ = nullptr;
+    BButton* snap_restore_btn_ = nullptr;
+    BButton* snap_delete_btn_ = nullptr;
+    BListView* snap_list_ = nullptr;
+    std::vector<std::string> snap_names_;
+    std::string last_snap_distro_;
     BButton* start_btn_ = nullptr;
     BButton* pause_btn_ = nullptr;
     BButton* restart_btn_ = nullptr;

@@ -263,6 +263,41 @@ fn run_platform(cli: CliArgs) {
             }
         }
 
+        fn on_rsl_cli_action(&self, action: String, arg: String) {
+            let valid_token = !arg.is_empty()
+                && arg.len() <= 64
+                && arg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                && !arg.starts_with('.')
+                && !arg.contains("..");
+            if !valid_token {
+                return;
+            }
+            let flag = match action.as_str() {
+                "add_distro" => "--add-distro",
+                "snap_create" => "--snapshot-create",
+                "snap_restore" => "--snapshot-restore",
+                "snap_delete" => "--snapshot-delete",
+                _ => return,
+            };
+            let _ = std::thread::Builder::new()
+                .name("rsl-gui-cli-act".into())
+                .spawn(move || {
+                    let rsl_bin = if std::path::Path::new("/boot/system/bin/rsl").exists() {
+                        "/boot/system/bin/rsl"
+                    } else {
+                        "rsl"
+                    };
+                    let _ = std::process::Command::new(rsl_bin)
+                        .args([flag, &arg])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                });
+        }
+
         fn on_file_drop(&self, wid: u32, x: f32, y: f32, paths: String) {
             let mut uris = String::new();
             for line in paths.lines() {
