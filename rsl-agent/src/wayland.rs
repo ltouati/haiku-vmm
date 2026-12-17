@@ -2291,6 +2291,7 @@ struct WaylandClient {
     dmabuf_params: HashMap<u32, DmabufParamsState>,
     is_xwayland_client: bool,
     cursor_surfaces: HashSet<u32>,
+    deferred_frame_cbs: Vec<(Instant, u32)>,
 }
 
 fn is_pid_xwayland(pid: Option<i32>) -> bool {
@@ -2362,6 +2363,7 @@ impl WaylandClient {
             dmabuf_params: HashMap::new(),
             is_xwayland_client,
             cursor_surfaces: HashSet::new(),
+            deferred_frame_cbs: Vec::new(),
         })
     }
 
@@ -2481,11 +2483,16 @@ impl WaylandClient {
                 },
             ];
 
-            let poll_ms = if self.toplevels.values().any(|t| t.awaiting_ack.is_some()) {
+            let mut poll_ms = if self.toplevels.values().any(|t| t.awaiting_ack.is_some()) {
                 16
             } else {
                 100
             };
+            if let Some(earliest) = self.deferred_frame_cbs.iter().map(|(at, _)| *at).min() {
+                let rem = earliest.saturating_duration_since(Instant::now());
+                let rem_ms = rem.as_millis().clamp(1, 16) as i32;
+                poll_ms = poll_ms.min(rem_ms);
+            }
             let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, poll_ms) };
             if rc < 0 {
                 if io::Error::last_os_error().kind() == ErrorKind::Interrupted {
@@ -2493,7 +2500,8 @@ impl WaylandClient {
                 }
                 break;
             }
-            if self.flush_timed_out_frame_cbs().is_err() {
+            if self.flush_timed_out_frame_cbs().is_err() || self.flush_deferred_frame_cbs().is_err()
+            {
                 self.cleanup_windows();
                 return;
             }
@@ -2540,6 +2548,23 @@ impl WaylandClient {
             self.send_delete_id(cb_id)?;
         }
         Ok(())
+    }
+
+    fn flush_deferred_frame_cbs(&mut self) -> io::Result<()> {
+        if self.deferred_frame_cbs.is_empty() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let mut ready = Vec::new();
+        self.deferred_frame_cbs.retain(|&(fire_at, cb_id)| {
+            if now >= fire_at {
+                ready.push(cb_id);
+                false
+            } else {
+                true
+            }
+        });
+        self.fire_frame_callbacks(ready)
     }
 
     fn flush_timed_out_frame_cbs(&mut self) -> io::Result<()> {
@@ -4657,18 +4682,28 @@ impl WaylandClient {
 
         // Pace wl_surface.frame callbacks to host FrameAck when supported so video players
         // (e.g. YouTube) render at display cadence instead of queueing redundant frames.
+        // For commits that did not present a toplevel buffer (e.g. Firefox's hidden VSync
+        // root surface), pace at ~60 Hz (16 ms) instead of firing synchronously at 0 ms,
+        // which would otherwise spin the client's main thread at 4,000+ Hz and starve UI startup.
         if !frame_cbs.is_empty() {
-            if self.bridge.host_supports_ack()
-                && let Some((tl_id, strips)) = presented_tl
-                && let Some(tl) = self.toplevels.get_mut(&tl_id)
-            {
-                let avail = MAX_PENDING_FRAME_CBS.saturating_sub(tl.pending_frame_cbs.len());
-                tl.pending_frame_cbs
-                    .extend(frame_cbs.into_iter().take(avail));
-                tl.pending_acks = tl.pending_acks.saturating_add(strips);
-                tl.awaiting_ack = Some(Instant::now());
+            if let Some((tl_id, strips)) = presented_tl {
+                if self.bridge.host_supports_ack()
+                    && let Some(tl) = self.toplevels.get_mut(&tl_id)
+                {
+                    let avail = MAX_PENDING_FRAME_CBS.saturating_sub(tl.pending_frame_cbs.len());
+                    tl.pending_frame_cbs
+                        .extend(frame_cbs.into_iter().take(avail));
+                    tl.pending_acks = tl.pending_acks.saturating_add(strips);
+                    tl.awaiting_ack = Some(Instant::now());
+                } else {
+                    self.fire_frame_callbacks(frame_cbs)?;
+                }
             } else {
-                self.fire_frame_callbacks(frame_cbs)?;
+                let fire_at = Instant::now() + Duration::from_millis(16);
+                let avail = MAX_PENDING_FRAME_CBS.saturating_sub(self.deferred_frame_cbs.len());
+                for cb_id in frame_cbs.into_iter().take(avail) {
+                    self.deferred_frame_cbs.push((fire_at, cb_id));
+                }
             }
         }
         Ok(())
