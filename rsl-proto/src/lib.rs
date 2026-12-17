@@ -42,6 +42,7 @@ const TAG_SWITCH_DISTRO: u8 = 0x13;
 const TAG_ROUTES_UPDATE: u8 = 0x14;
 const TAG_LIST_ROUTES: u8 = 0x15;
 const TAG_ROUTES_LIST: u8 = 0x16;
+const TAG_RESOURCE_STATS: u8 = 0x17;
 const MAX_DISTRO_LIST: usize = 64;
 
 /// Active host-routed `*.rsl.local` entry returned by `rsld` for `rsl --routes`.
@@ -348,6 +349,12 @@ pub enum Frame {
     RoutesList {
         routes: Vec<ActiveRouteInfo>,
     },
+    /// Periodic guest CPU/RAM telemetry sent by `rsl-agent` to `rsld`.
+    ResourceStats {
+        cpu_pct_tenths: u16,
+        mem_used_mib: u32,
+        mem_total_mib: u32,
+    },
 }
 
 fn invalid_data(msg: impl Into<String>) -> io::Error {
@@ -596,6 +603,16 @@ pub fn encode_frame(frame: &Frame) -> io::Result<Vec<u8>> {
                     out.extend_from_slice(&port.to_le_bytes());
                 }
             }
+        }
+        Frame::ResourceStats {
+            cpu_pct_tenths,
+            mem_used_mib,
+            mem_total_mib,
+        } => {
+            out.push(TAG_RESOURCE_STATS);
+            out.extend_from_slice(&cpu_pct_tenths.to_le_bytes());
+            out.extend_from_slice(&mem_used_mib.to_le_bytes());
+            out.extend_from_slice(&mem_total_mib.to_le_bytes());
         }
     }
 
@@ -964,6 +981,16 @@ pub fn decode_frame(payload: &[u8]) -> io::Result<Frame> {
                 });
             }
             Frame::RoutesList { routes }
+        }
+        TAG_RESOURCE_STATS => {
+            let cpu_pct_tenths = r.read_u16()?;
+            let mem_used_mib = r.read_u32()?;
+            let mem_total_mib = r.read_u32()?;
+            Frame::ResourceStats {
+                cpu_pct_tenths,
+                mem_used_mib,
+                mem_total_mib,
+            }
         }
         other => return Err(invalid_data(format!("unknown frame tag 0x{other:02x}"))),
     };

@@ -99,6 +99,8 @@ pub trait VmLauncher: Send + Sync + 'static {
     fn reserved_ports(&self) -> Vec<u16> {
         Vec::new()
     }
+    /// Adjust dynamic VirtIO-Balloon target reclamation in MiB (`0` = deflate back to full RAM).
+    fn set_balloon_target_mib(&self, _mib: u32) {}
 }
 
 pub struct DaemonConfig {

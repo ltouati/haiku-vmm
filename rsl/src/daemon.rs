@@ -102,6 +102,8 @@ struct DaemonInner {
     router: SessionRouter,
     next_session_id: AtomicU32,
     idle_since: Mutex<Option<Instant>>,
+    resource_stats: Mutex<Option<(u16, u32, u32)>>,
+    balloon_reclaimed_mib: AtomicU32,
     stop: AtomicBool,
     wake_tx: OwnedFd,
 }
@@ -130,6 +132,9 @@ impl DaemonInner {
     fn mark_activity(&self) {
         if let Ok(mut idle) = self.idle_since.lock() {
             *idle = None;
+        }
+        if self.balloon_reclaimed_mib.swap(0, Ordering::AcqRel) > 0 {
+            self.launcher.set_balloon_target_mib(0);
         }
     }
 
@@ -275,12 +280,42 @@ impl DaemonInner {
         config.idle_timeout_secs = self
             .current_idle_timeout()
             .map_or(0, |d| d.as_secs());
+        let message = message.into();
+        let msg_str = if message.is_empty() && state == VmRunState::Running {
+            if let Ok(g) = self.resource_stats.lock()
+                && let Some((cpu_tenths, used_mib, total_mib)) = *g
+            {
+                let reclaimed = self.balloon_reclaimed_mib.load(Ordering::Acquire);
+                if reclaimed > 0 {
+                    format!(
+                        "CPU {}.{}% · RAM {} / {} MiB (reclaimed {} MiB)",
+                        cpu_tenths / 10,
+                        cpu_tenths % 10,
+                        used_mib,
+                        total_mib,
+                        reclaimed
+                    )
+                } else {
+                    format!(
+                        "CPU {}.{}% · RAM {} / {} MiB",
+                        cpu_tenths / 10,
+                        cpu_tenths % 10,
+                        used_mib,
+                        total_mib
+                    )
+                }
+            } else {
+                String::new()
+            }
+        } else {
+            message
+        };
         Frame::VmStatus {
             state,
             active_sessions,
             config,
             ok,
-            message: message.into(),
+            message: msg_str,
         }
     }
 
@@ -434,6 +469,10 @@ impl DaemonInner {
     }
 
     fn shutdown_vm(&self) {
+        if let Ok(mut rs) = self.resource_stats.lock() {
+            *rs = None;
+        }
+        self.balloon_reclaimed_mib.store(0, Ordering::Release);
         // Hold `vm_state` across the entire teardown so a concurrent `ensure_agent_writer()`
         // cannot launch a new `vmm-cli` before the old one exits and releases `host_agent_port`.
         if let Ok(mut guard) = self.vm_state.lock()
@@ -641,6 +680,37 @@ fn run_agent_reader(
                 if let Some(rsink) = route_sink.as_ref() {
                     let distro = daemon.launcher.config_snapshot().active_distro;
                     rsink.update_routes(&distro, &routes);
+                }
+                continue;
+            }
+            Frame::ResourceStats {
+                cpu_pct_tenths,
+                mem_used_mib,
+                mem_total_mib,
+            } => {
+                if let Ok(mut rs) = daemon.resource_stats.lock() {
+                    *rs = Some((cpu_pct_tenths, mem_used_mib, mem_total_mib));
+                }
+                // Automatic idle memory reclamation: when the VM has 0 active sessions for >= 20s
+                // and VirtIO-Balloon is enabled, reclaim unused page cache (keeping >= 256 MiB headroom).
+                let is_idle_long = daemon.router.lock().is_ok_and(|r| r.is_empty())
+                    && daemon
+                        .idle_since
+                        .lock()
+                        .is_ok_and(|i| i.is_some_and(|t| t.elapsed() >= Duration::from_secs(20)));
+                if is_idle_long && daemon.launcher.config_snapshot().enable_balloon {
+                    let reclaim = mem_total_mib
+                        .saturating_sub(mem_used_mib)
+                        .saturating_sub(256)
+                        .min(mem_total_mib / 2);
+                    if reclaim >= 64
+                        && daemon.balloon_reclaimed_mib.load(Ordering::Acquire) != reclaim
+                    {
+                        daemon.launcher.set_balloon_target_mib(reclaim);
+                        daemon
+                            .balloon_reclaimed_mib
+                            .store(reclaim, Ordering::Release);
+                    }
                 }
                 continue;
             }
@@ -935,6 +1005,8 @@ impl RslDaemon {
             router: Arc::new(Mutex::new(HashMap::new())),
             next_session_id: AtomicU32::new(1),
             idle_since: Mutex::new(None),
+            resource_stats: Mutex::new(None),
+            balloon_reclaimed_mib: AtomicU32::new(0),
             stop: AtomicBool::new(false),
             wake_tx,
         });

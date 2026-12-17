@@ -642,6 +642,7 @@ fn handle_connection_with_options(
             .spawn(move || {
                 let mut watcher = ports::PortWatcher::new();
                 let mut last_routes: Option<Vec<rsl_proto::RouteEntry>> = None;
+                let mut prev_cpu: Option<(u64, u64)> = sample_proc_cpu_ticks();
                 let mut tick: u64 = 0;
                 while alive.load(Ordering::Acquire) {
                     let current = ports::scan_system_listening_ports(exclude_port);
@@ -703,6 +704,39 @@ fn handle_connection_with_options(
                                 break;
                             }
                             last_routes = Some(routes);
+                        }
+                    }
+                    // Poll guest CPU/RAM telemetry every 3s (and immediately on tick 0).
+                    if tick.is_multiple_of(12) {
+                        let cpu_pct_tenths = match (prev_cpu, sample_proc_cpu_ticks()) {
+                            (Some((p_busy, p_tot)), Some((c_busy, c_tot))) => {
+                                prev_cpu = Some((c_busy, c_tot));
+                                let d_tot = c_tot.saturating_sub(p_tot);
+                                let d_busy = c_busy.saturating_sub(p_busy);
+                                d_busy
+                                    .saturating_mul(1000)
+                                    .checked_div(d_tot)
+                                    .unwrap_or(0)
+                                    .min(1000) as u16
+                            }
+                            (_, cur) => {
+                                prev_cpu = cur;
+                                0
+                            }
+                        };
+                        let (mem_used_mib, mem_total_mib) = read_proc_meminfo_mib();
+                        if mem_total_mib > 0
+                            && send_frame(
+                                &w,
+                                &Frame::ResourceStats {
+                                    cpu_pct_tenths,
+                                    mem_used_mib,
+                                    mem_total_mib,
+                                },
+                            )
+                            .is_err()
+                        {
+                            break;
                         }
                     }
                     tick = tick.wrapping_add(1);
@@ -1337,6 +1371,49 @@ fn signal_session(sessions: &SessionTable, id: u32, sig: i32) {
             libc::kill(-sess.pid, sig);
         }
     }
+}
+
+/// Read aggregate `(busy_ticks, total_ticks)` from `/proc/stat`'s `cpu ` line.
+fn sample_proc_cpu_ticks() -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string("/proc/stat").ok()?;
+    let line = text.lines().next()?;
+    let mut parts = line.split_whitespace();
+    if parts.next()? != "cpu" {
+        return None;
+    }
+    let vals: Vec<u64> = parts.filter_map(|p| p.parse::<u64>().ok()).collect();
+    if vals.len() < 4 {
+        return None;
+    }
+    let idle = vals[3].saturating_add(vals.get(4).copied().unwrap_or(0));
+    let total: u64 = vals.iter().copied().fold(0u64, u64::saturating_add);
+    Some((total.saturating_sub(idle), total))
+}
+
+/// Read `(used_mib, total_mib)` from `/proc/meminfo` (`MemTotal - MemAvailable`).
+fn read_proc_meminfo_mib() -> (u32, u32) {
+    let Ok(text) = std::fs::read_to_string("/proc/meminfo") else {
+        return (0, 0);
+    };
+    let mut total_kib: u64 = 0;
+    let mut avail_kib: u64 = 0;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total_kib = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail_kib = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+        }
+    }
+    let used_kib = total_kib.saturating_sub(avail_kib);
+    ((used_kib / 1024) as u32, (total_kib / 1024) as u32)
 }
 
 #[cfg(all(test, target_os = "linux"))]

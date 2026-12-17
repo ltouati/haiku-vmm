@@ -709,6 +709,10 @@ impl VmLauncher for VmmCliLauncher {
         }
         if cfg.enable_balloon {
             cmd.arg("--balloon");
+            if let Some(balloon_sock) = self.balloon_ctl_socket_path() {
+                let _ = std::fs::remove_file(&balloon_sock);
+                cmd.arg("--balloon-ctl").arg(balloon_sock);
+            }
         }
         if let Some(share) = cfg.share_dir.as_ref() {
             cmd.arg("--share").arg(format!("host:{}", share.display()));
@@ -773,6 +777,30 @@ impl VmLauncher for VmmCliLauncher {
             sink,
             route_sink,
         }))
+    }
+
+    fn set_balloon_target_mib(&self, mib: u32) {
+        let Some(sock) = self.balloon_ctl_socket_path() else {
+            return;
+        };
+        if let Ok(mut stream) = UnixStream::connect(&sock) {
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+            let _ = writeln!(stream, "SET {mib}");
+            let _ = stream.flush();
+        }
+    }
+}
+
+impl VmmCliLauncher {
+    fn balloon_ctl_socket_path(&self) -> Option<PathBuf> {
+        let cfg = self.cfg.read().ok()?;
+        let base = cfg
+            .vsock_socket
+            .as_ref()
+            .or(cfg.net_ctl_socket.as_ref())?;
+        let mut s = base.clone().into_os_string();
+        s.push(".balloon");
+        Some(PathBuf::from(s))
     }
 }
 
