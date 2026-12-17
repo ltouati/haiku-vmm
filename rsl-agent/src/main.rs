@@ -197,6 +197,8 @@ fn bootstrap_guest_init() -> Option<GuestUser> {
         ],
     );
 
+    maybe_self_update_from_host();
+
     let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
     if let Some(spec) = user::parse_cmdline_user(&cmdline) {
         match user::ensure_user_in_root(Path::new("/"), &spec) {
@@ -644,9 +646,82 @@ fn main() -> std::io::Result<()> {
     res
 }
 
+const HOST_AGENT_CANDIDATE: &str = "/mnt/boot/system/data/rsl/rsl-agent";
+const GUEST_AGENT_PATH: &str = "/sbin/rsl-agent";
+const MIN_AGENT_ELF_BYTES: u64 = 64 * 1024;
+const MAX_AGENT_ELF_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Copy `host_bin` atomically over `guest_bin` if `host_bin` is a valid ELF64 Linux binary
+/// whose contents differ from `guest_bin`. Returns `Ok(true)` if an update was written.
+fn sync_agent_binary(host_bin: &Path, guest_bin: &Path) -> std::io::Result<bool> {
+    let meta = fs::metadata(host_bin)?;
+    if !meta.is_file() || meta.len() < MIN_AGENT_ELF_BYTES || meta.len() > MAX_AGENT_ELF_BYTES {
+        return Ok(false);
+    }
+    let host_bytes = fs::read(host_bin)?;
+    // Verify ELF64 little-endian x86_64 header (\x7fELF, class=2, data=1, e_machine=0x3e).
+    if host_bytes.len() < 20
+        || &host_bytes[0..4] != b"\x7fELF"
+        || host_bytes[4] != 2
+        || host_bytes[5] != 1
+        || u16::from_le_bytes([host_bytes[18], host_bytes[19]]) != 0x3e
+    {
+        return Ok(false);
+    }
+    if let Ok(cur_bytes) = fs::read(guest_bin)
+        && cur_bytes == host_bytes
+    {
+        return Ok(false);
+    }
+    let tmp_path = guest_bin.with_extension("new");
+    {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let mut f = fs::File::create(&tmp_path)?;
+        f.write_all(&host_bytes)?;
+        f.sync_all()?;
+        f.set_permissions(fs::Permissions::from_mode(0o755))?;
+    }
+    fs::rename(&tmp_path, guest_bin)?;
+    Ok(true)
+}
+
+#[cfg(target_os = "linux")]
+fn maybe_self_update_from_host() {
+    if std::env::var_os("RSL_AGENT_UPDATED").is_some() {
+        return;
+    }
+    let host_bin = Path::new(HOST_AGENT_CANDIDATE);
+    let guest_bin = Path::new(GUEST_AGENT_PATH);
+    match sync_agent_binary(host_bin, guest_bin) {
+        Ok(true) => {
+            eprintln!("rsl-agent: updated {GUEST_AGENT_PATH} from host .hpkg; re-execing");
+            if std::process::id() == 1 {
+                use std::os::unix::process::CommandExt;
+                let args: Vec<String> = std::env::args().skip(1).collect();
+                let err = Command::new(guest_bin)
+                    .args(&args)
+                    .env("RSL_AGENT_UPDATED", "1")
+                    .exec();
+                eprintln!("rsl-agent: re-exec failed: {err}");
+            }
+        }
+        Ok(false) => {}
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("rsl-agent: host self-update skipped: {e}");
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn maybe_self_update_from_host() {}
+
 #[cfg(test)]
 mod tests {
-    use super::should_resize_root;
+    use super::{should_resize_root, sync_agent_binary};
+    use std::fs;
 
     #[test]
     fn test_should_resize_root_threshold() {
@@ -658,5 +733,32 @@ mod tests {
         // Fresh 64 GiB ext4 reports ~63943 MiB data blocks (97.6%): must NOT trigger resize.
         assert!(!should_resize_root(64 * gib, 63_943 * mib));
         assert!(!should_resize_root(256 * mib, 200 * mib));
+    }
+
+    #[test]
+    fn test_sync_agent_binary_validates_elf_and_updates_atomically() {
+        let dir = std::env::temp_dir().join(format!("rsl-selfupd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let host = dir.join("host-agent");
+        let guest = dir.join("guest-agent");
+
+        // Non-ELF file is rejected.
+        fs::write(&host, vec![0x41u8; 80 * 1024]).unwrap();
+        assert!(!sync_agent_binary(&host, &guest).unwrap());
+        assert!(!guest.exists());
+
+        // Valid ELF64 x86_64 header updates guest atomically, and second call is a no-op.
+        let mut elf = vec![0u8; 80 * 1024];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2; // ELFCLASS64
+        elf[5] = 1; // ELFDATA2LSB
+        elf[18..20].copy_from_slice(&0x003eu16.to_le_bytes()); // EM_X86_64
+        fs::write(&host, &elf).unwrap();
+        assert!(sync_agent_binary(&host, &guest).unwrap());
+        assert_eq!(fs::read(&guest).unwrap(), elf);
+        assert!(!sync_agent_binary(&host, &guest).unwrap());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
