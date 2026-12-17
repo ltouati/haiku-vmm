@@ -625,6 +625,7 @@ impl VmLauncher for VmmCliLauncher {
                 let audio_sock =
                     interop_vsock_socket_path(vsock, rsl_proto::interop::DEFAULT_AUDIO_PORT);
                 cmd.arg("--audio-sock").arg(audio_sock);
+                cmd.arg("--gpu");
             }
         }
         if let Some(shm_info) = gui_shm_info.as_ref() {

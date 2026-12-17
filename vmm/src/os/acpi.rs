@@ -281,6 +281,8 @@ pub const PCI_SLOT_FS: u8 = 10;
 pub const PCI_IRQ_FS: u8 = 11;
 pub const PCI_SLOT_SND: u8 = 12;
 pub const PCI_IRQ_SND: u8 = 5;
+pub const PCI_SLOT_GPU: u8 = 13;
+pub const PCI_IRQ_GPU: u8 = 10;
 
 // AML source (for reference):
 //   Scope(_SB) {
@@ -305,19 +307,19 @@ pub const PCI_IRQ_SND: u8 = 5;
 //
 // PkgLength accounting (2-byte PkgLength when >= 64):
 //   Inner Package(4) : 1 (PkgLen=0x0B) + 1 (NumElem=4) + 5 (DWord) + 1 (0) + 1 (0) + 2 (Byte) = 11 (12 w/ op)
-//   Outer Package(10): 2 (PkgLen=123=0x7B -> [0x4B, 0x07]) + 1 (NumElem=10) + 10*12 = 123 (124 w/ op)
-//   Name(_PRT, ...)  : 5 + 124 = 129 bytes
-//   Device(PCI0)     : 2 (PkgLen=159=0x9F -> [0x4F, 0x09]) + 4 ("PCI0") + 24 + 129 = 159 (161 w/ ExtOp+DeviceOp)
-//   Scope(_SB)       : 2 (PkgLen=167=0xA7 -> [0x47, 0x0A]) + 4 ("_SB_") + 161 = 167 (168 w/ ScopeOp)
+//   Outer Package(11): 2 (PkgLen=135=0x87 -> [0x47, 0x08]) + 1 (NumElem=11) + 11*12 = 135 (136 w/ op)
+//   Name(_PRT, ...)  : 5 + 136 = 141 bytes
+//   Device(PCI0)     : 2 (PkgLen=171=0xAB -> [0x4B, 0x0A]) + 4 ("PCI0") + 24 + 141 = 171 (173 w/ ExtOp+DeviceOp)
+//   Scope(_SB)       : 2 (PkgLen=179=0xB3 -> [0x43, 0x0B]) + 4 ("_SB_") + 173 = 179 (180 w/ ScopeOp)
 #[rustfmt::skip]
 const PCI0_AML: &[u8] = &[
     // Scope(_SB)
-    0x10, 0x47, 0x0A,                         // ScopeOp, PkgLength=167 (0xA7)
+    0x10, 0x43, 0x0B,                         // ScopeOp, PkgLength=179 (0xB3)
     0x5F, 0x53, 0x42, 0x5F,                   // "_SB_"
 
         // Device(PCI0)
         0x5B, 0x82,                           // ExtOpPrefix + DeviceOp
-        0x4F, 0x09,                           // PkgLength=159 (0x9F)
+        0x4B, 0x0A,                           // PkgLength=171 (0xAB)
         0x50, 0x43, 0x49, 0x30,               // "PCI0"
 
             // Name(_HID, EisaId("PNP0A03"))
@@ -332,9 +334,9 @@ const PCI0_AML: &[u8] = &[
             0x08, 0x5F, 0x42, 0x42, 0x4E,
             0x0A, 0x00,
 
-            // Name(_PRT, Package(10) { ... })
+            // Name(_PRT, Package(11) { ... })
             0x08, 0x5F, 0x50, 0x52, 0x54,
-            0x12, 0x4B, 0x07, 0x0A,           // PackageOp, PkgLength=123 (0x7B), NumElements=10
+            0x12, 0x47, 0x08, 0x0B,           // PackageOp, PkgLength=135 (0x87), NumElements=11
                 // Slot 2, INTA -> GSI 5
                 0x12, 0x0B, 0x04, 0x0C, 0xFF, 0xFF, PCI_SLOT_CONSOLE, 0x00, 0x00, 0x00, 0x0A, PCI_IRQ_CONSOLE,
                 // Slot 3, INTA -> GSI 11
@@ -355,6 +357,8 @@ const PCI0_AML: &[u8] = &[
                 0x12, 0x0B, 0x04, 0x0C, 0xFF, 0xFF, PCI_SLOT_FS, 0x00, 0x00, 0x00, 0x0A, PCI_IRQ_FS,
                 // Slot 12, INTA -> GSI 5 (VirtIO-Snd)
                 0x12, 0x0B, 0x04, 0x0C, 0xFF, 0xFF, PCI_SLOT_SND, 0x00, 0x00, 0x00, 0x0A, PCI_IRQ_SND,
+                // Slot 13, INTA -> GSI 10 (VirtIO-GPU)
+                0x12, 0x0B, 0x04, 0x0C, 0xFF, 0xFF, PCI_SLOT_GPU, 0x00, 0x00, 0x00, 0x0A, PCI_IRQ_GPU,
 ];
 
 #[rustfmt::skip]

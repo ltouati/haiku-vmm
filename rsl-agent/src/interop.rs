@@ -398,10 +398,20 @@ pub fn install_guest_interop_shims(agent_path: &Path) {
     }
 
     // Ensure unprivileged guest users (and Chrome's sandboxed AudioService) can access /dev/snd/*
-    // when VirtIO-Snd is attached.
+    // when VirtIO-Snd is attached, and /dev/dri/* when VirtIO-GPU is attached.
     let has_hw_snd = has_hardware_sound_card();
     #[cfg(unix)]
     if has_hw_snd && let Ok(entries) = fs::read_dir("/dev/snd") {
+        use std::os::unix::fs::PermissionsExt;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
+                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o666));
+            }
+        }
+    }
+    #[cfg(unix)]
+    if let Ok(entries) = fs::read_dir("/dev/dri") {
         use std::os::unix::fs::PermissionsExt;
         for entry in entries.flatten() {
             let p = entry.path();

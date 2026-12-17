@@ -40,6 +40,7 @@ use crate::devices::virtio::virtio_9p::Virtio9pDevice;
 use crate::devices::virtio::virtio_balloon::VirtioBalloonDevice;
 use crate::devices::virtio::virtio_blk::BlockDevice;
 use crate::devices::virtio::virtio_fs::VirtioFsDevice;
+use crate::devices::virtio::virtio_gpu::VirtioGpuDevice;
 use crate::devices::virtio::virtio_net::VirtioNetDevice;
 use crate::devices::virtio::virtio_pci::VirtioPciDevice;
 use crate::devices::virtio::virtio_pci_modern::{MODERN_BAR_SIZE, VirtioPciModernDevice};
@@ -47,9 +48,9 @@ use crate::devices::virtio::virtio_snd::VirtioSndDevice;
 use crate::devices::virtio::virtio_vsock::{DEFAULT_GUEST_CID, VirtioVsockDevice};
 use crate::os::acpi::{
     IOAPIC_ID, PCI_IRQ_BALLOON, PCI_IRQ_BLK, PCI_IRQ_CIDATA, PCI_IRQ_CONSOLE, PCI_IRQ_FS,
-    PCI_IRQ_NET, PCI_IRQ_P9, PCI_IRQ_RNG, PCI_IRQ_SND, PCI_IRQ_VSOCK, PCI_SLOT_BALLOON,
-    PCI_SLOT_BLK, PCI_SLOT_CIDATA, PCI_SLOT_CONSOLE, PCI_SLOT_FS, PCI_SLOT_NET, PCI_SLOT_P9,
-    PCI_SLOT_RNG, PCI_SLOT_SND, PCI_SLOT_VSOCK,
+    PCI_IRQ_GPU, PCI_IRQ_NET, PCI_IRQ_P9, PCI_IRQ_RNG, PCI_IRQ_SND, PCI_IRQ_VSOCK,
+    PCI_SLOT_BALLOON, PCI_SLOT_BLK, PCI_SLOT_CIDATA, PCI_SLOT_CONSOLE, PCI_SLOT_FS, PCI_SLOT_GPU,
+    PCI_SLOT_NET, PCI_SLOT_P9, PCI_SLOT_RNG, PCI_SLOT_SND, PCI_SLOT_VSOCK,
 };
 use crate::os::smp::{
     ICR_DELIVERY_INIT, ICR_DELIVERY_STARTUP, MAX_VCPUS, SmpCoordinator, build_ap_sipi_state,
@@ -115,6 +116,9 @@ const VIRTIO_BLK_MMIO_BAR0: u32 = 0xE002_0000;
 const VIRTIO_SND_IRQ: u8 = PCI_IRQ_SND;
 const VIRTIO_SND_SLOT: u8 = PCI_SLOT_SND;
 const VIRTIO_SND_MMIO_BAR0: u32 = 0xE002_8000;
+const VIRTIO_GPU_IRQ: u8 = PCI_IRQ_GPU;
+const VIRTIO_GPU_SLOT: u8 = PCI_SLOT_GPU;
+const VIRTIO_GPU_MMIO_BAR0: u32 = 0xE003_0000;
 
 pub struct Linux64Guest {
     pub kernel_path: PathBuf,
@@ -132,6 +136,7 @@ pub struct Linux64Guest {
     pub balloon_ctl_socket: Option<PathBuf>,
     pub vsock_uds_path: Option<PathBuf>,
     pub audio_socket: Option<PathBuf>,
+    pub enable_gpu: bool,
     pub gui_shm_info: Option<PathBuf>,
     pub telemetry: Option<Arc<VmmTelemetry>>,
 }
@@ -161,6 +166,7 @@ impl Linux64Guest {
             balloon_ctl_socket: None,
             vsock_uds_path: None,
             audio_socket: None,
+            enable_gpu: false,
             gui_shm_info: None,
             telemetry: None,
         }
@@ -230,6 +236,12 @@ impl Linux64Guest {
     #[must_use]
     pub fn with_audio_socket(mut self, path: PathBuf) -> Self {
         self.audio_socket = Some(path);
+        self
+    }
+
+    #[must_use]
+    pub fn with_gpu(mut self, enabled: bool) -> Self {
+        self.enable_gpu = enabled;
         self
     }
 
@@ -1301,6 +1313,59 @@ impl Linux64Guest {
                         virtio_pci_snd,
                     )
                     .context("VirtIO-Snd Modern PCI MMIO")?;
+            }
+
+            // Initialize VirtIO-GPU 2D/3D VirGL (Modern PCI 1.0, Slot 13, IRQ 10, MMIO BAR0 0xE003_0000)
+            if self.enable_gpu {
+                anyhow::ensure!(
+                    self.memory_size_mib.saturating_mul(1024 * 1024)
+                        <= u64::from(VIRTIO_BALLOON_MMIO_BAR0),
+                    "Guest RAM ({} MiB) overlaps Modern PCI MMIO window at {VIRTIO_BALLOON_MMIO_BAR0:#x}",
+                    self.memory_size_mib
+                );
+                let mut gpu_dev = VirtioGpuDevice::<B>::new_with_virgl(1280, 720)?;
+                info!(
+                    "Initializing VirtIO-GPU (Modern PCI 1.0, Slot {VIRTIO_GPU_SLOT}, IRQ {VIRTIO_GPU_IRQ}, BAR0 {VIRTIO_GPU_MMIO_BAR0:#x}, virgl={})",
+                    gpu_dev.is_virgl_enabled()
+                );
+                gpu_dev.set_memory(guest_mem.clone());
+                gpu_dev.set_injector(bsp_injector.clone(), pic.clone(), VIRTIO_GPU_IRQ);
+                gpu_dev.set_level_trigger(true);
+                let gpu_msix = make_msix(2);
+                gpu_dev.set_msix(gpu_msix.clone());
+
+                let pic_clone = pic.clone();
+                let params_irq = VIRTIO_GPU_IRQ;
+                let ack_handler = Box::new(move || {
+                    debug!("Acking IRQ {params_irq} (VirtIO-GPU)");
+                    if let Ok(mut p) = pic_clone.lock() {
+                        p.set_irq(params_irq, false);
+                    }
+                });
+
+                let virtio_pci_gpu = Arc::new(Mutex::new(VirtioPciModernDevice::new_with_msix(
+                    gpu_dev,
+                    VIRTIO_GPU_IRQ,
+                    VIRTIO_GPU_MMIO_BAR0,
+                    ack_handler,
+                    Some(gpu_msix),
+                )));
+
+                pci_host
+                    .lock()
+                    .map_err(|_| anyhow!("Poisoned PCI host lock"))?
+                    .add_device(VIRTIO_GPU_SLOT, virtio_pci_gpu.clone());
+
+                device_mgr
+                    .register_mmio(
+                        MmioRange::new(
+                            MmioAddress(u64::from(VIRTIO_GPU_MMIO_BAR0)),
+                            u64::from(MODERN_BAR_SIZE),
+                        )
+                        .map_err(|e| anyhow!("Invalid MMIO Range: {e:?}"))?,
+                        virtio_pci_gpu,
+                    )
+                    .context("VirtIO-GPU Modern PCI MMIO")?;
             }
 
             // Add IOAPIC (Always)

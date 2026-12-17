@@ -73,6 +73,10 @@ struct Args {
     #[arg(long)]
     audio_sock: Option<PathBuf>,
 
+    /// Enable Modern VirtIO-GPU 2D/3D (VirGL via libvirglrenderer.so when available)
+    #[arg(long)]
+    gpu: bool,
+
     /// Path to initrd
     #[arg(long)]
     initrd: Option<PathBuf>,
@@ -287,6 +291,10 @@ fn main() -> anyhow::Result<()> {
             audio_sock.display()
         );
         guest = guest.with_audio_socket(audio_sock);
+    }
+    if args.gpu {
+        println!("VirtIO-GPU: enabled (Modern PCI 1.0, VirGL 3D when libvirglrenderer present)");
+        guest = guest.with_gpu(true);
     }
     if let Some(shm_info) = args.gui_shm_info {
         println!(

@@ -224,6 +224,7 @@ pub fn write_mp_table(mem: &GuestMemoryMmap, base_addr: u64, cpus: u8) -> anyhow
             crate::os::acpi::PCI_SLOT_VSOCK => crate::os::acpi::PCI_IRQ_VSOCK,
             crate::os::acpi::PCI_SLOT_FS => crate::os::acpi::PCI_IRQ_FS,
             crate::os::acpi::PCI_SLOT_SND => crate::os::acpi::PCI_IRQ_SND,
+            crate::os::acpi::PCI_SLOT_GPU => crate::os::acpi::PCI_IRQ_GPU,
             _ => 10 + (slot % 4), // Fallback for others
         };
 

@@ -159,6 +159,21 @@ def main() -> None:
         if not args.no_kernel and kernel.is_file():
             shutil.copy2(kernel, stage / "data/rsl/vmlinux-6.6.14")
 
+        # Optional VirGL 3D runtime libraries (libepoxy + libvirglrenderer) for VirtIO-GPU 3D
+        renku_prefix_lib = VMM_ROOT / "scripts/vm_build/renku-prefix/lib"
+        if renku_prefix_lib.is_dir():
+            lib_dst = stage / "lib"
+            for name in ("libepoxy.so.0.0.0", "libvirglrenderer.so.1.8.9"):
+                src_lib = renku_prefix_lib / name
+                if src_lib.is_file():
+                    copy_exec(src_lib, lib_dst / name)
+            if (lib_dst / "libepoxy.so.0.0.0").is_file():
+                os.symlink("libepoxy.so.0.0.0", lib_dst / "libepoxy.so.0")
+                os.symlink("libepoxy.so.0", lib_dst / "libepoxy.so")
+            if (lib_dst / "libvirglrenderer.so.1.8.9").is_file():
+                os.symlink("libvirglrenderer.so.1.8.9", lib_dst / "libvirglrenderer.so.1")
+                os.symlink("libvirglrenderer.so.1", lib_dst / "libvirglrenderer.so")
+
         (stage / ".PackageInfo").write_text(
             PACKAGE_INFO_TEMPLATE.format(version=args.version), encoding="utf-8"
         )
