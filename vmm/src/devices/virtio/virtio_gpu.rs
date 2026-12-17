@@ -1145,7 +1145,16 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                 };
                 let size = read_u32_le(req, CTRL_HDR_SIZE) as usize;
                 let payload_off = CTRL_HDR_SIZE + 8;
-                if !size.is_multiple_of(4) || req.len() < payload_off + size {
+                let Some(payload_end) = payload_off.checked_add(size) else {
+                    return encode_ctrl_hdr(
+                        VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER,
+                        flags,
+                        fence_id,
+                        ctx_id,
+                    )
+                    .to_vec();
+                };
+                if !size.is_multiple_of(4) || req.len() < payload_end {
                     return encode_ctrl_hdr(
                         VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER,
                         flags,
@@ -1155,7 +1164,7 @@ impl<B: HypervisorBackend + 'static> VirtioGpuDevice<B> {
                     .to_vec();
                 }
                 let mut words = Vec::with_capacity(size / 4);
-                for chunk in req[payload_off..payload_off + size].as_chunks::<4>().0 {
+                for chunk in req[payload_off..payload_end].as_chunks::<4>().0 {
                     words.push(u32::from_le_bytes(*chunk));
                 }
                 if v.submit_cmd(ctx_id, &mut words).is_err() {

@@ -116,7 +116,17 @@ fn missing_packages(features: GuestFeatures, pm: PkgManager) -> Vec<&'static str
         ])
     {
         match pm {
-            PkgManager::Apt => pkgs.push("libasound2t64"),
+            PkgManager::Apt => {
+                let has_t64 = Command::new("/usr/bin/apt-cache")
+                    .args(["show", "libasound2t64"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                pkgs.push(if has_t64 { "libasound2t64" } else { "libasound2" });
+            }
             PkgManager::Apk | PkgManager::Dnf => pkgs.push("alsa-lib"),
         }
     }

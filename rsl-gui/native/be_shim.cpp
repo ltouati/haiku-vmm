@@ -2259,6 +2259,7 @@ private:
             case media_raw_audio_format::B_AUDIO_FLOAT: {
                 float v = 0.0f;
                 std::memcpy(&v, p, sizeof(v));
+                if (!std::isfinite(v)) return 0.0f;
                 return std::clamp(v, -1.0f, 1.0f);
             }
             case media_raw_audio_format::B_AUDIO_SHORT: {

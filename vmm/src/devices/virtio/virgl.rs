@@ -106,6 +106,7 @@ pub trait VirglBackend: Send {
 }
 
 type FnInit = unsafe extern "C" fn(*mut c_void, c_int, *mut VirglRendererCallbacks) -> c_int;
+type FnCleanup = unsafe extern "C" fn(*mut c_void);
 type FnPoll = unsafe extern "C" fn();
 type FnGetCapSet = unsafe extern "C" fn(u32, *mut u32, *mut u32);
 type FnFillCaps = unsafe extern "C" fn(u32, u32, *mut c_void);
@@ -145,6 +146,7 @@ type FnCreateFence = unsafe extern "C" fn(c_int, u32) -> c_int;
 
 struct VirglFns {
     init: FnInit,
+    cleanup: Option<FnCleanup>,
     poll: FnPoll,
     get_cap_set: FnGetCapSet,
     fill_caps: FnFillCaps,
@@ -265,33 +267,41 @@ impl EglWinsys {
             create_pbuffer,
             destroy_surface,
             make_current,
-        ) = unsafe {
-            let get_display: FnEglGetDisplay = load(egl_handle, c"eglGetDisplay")?;
-            let get_platform_display: Option<FnEglGetPlatformDisplay> =
-                load(egl_handle, c"eglGetPlatformDisplay").ok();
-            let initialize: FnEglInitialize = load(egl_handle, c"eglInitialize")?;
-            let terminate: FnEglTerminate = load(egl_handle, c"eglTerminate")?;
-            let bind_api: FnEglBindApi = load(egl_handle, c"eglBindAPI")?;
-            let choose_config: FnEglChooseConfig = load(egl_handle, c"eglChooseConfig")?;
-            let create_context: FnEglCreateContext = load(egl_handle, c"eglCreateContext")?;
-            let destroy_context: FnEglDestroyContext = load(egl_handle, c"eglDestroyContext")?;
-            let create_pbuffer: FnEglCreatePbufferSurface =
-                load(egl_handle, c"eglCreatePbufferSurface")?;
-            let destroy_surface: FnEglDestroySurface = load(egl_handle, c"eglDestroySurface")?;
-            let make_current: FnEglMakeCurrent = load(egl_handle, c"eglMakeCurrent")?;
-            (
-                get_display,
-                get_platform_display,
-                initialize,
-                terminate,
-                bind_api,
-                choose_config,
-                create_context,
-                destroy_context,
-                create_pbuffer,
-                destroy_surface,
-                make_current,
-            )
+        ) = match (|| -> Result<_, String> {
+            unsafe {
+                let get_display: FnEglGetDisplay = load(egl_handle, c"eglGetDisplay")?;
+                let get_platform_display: Option<FnEglGetPlatformDisplay> =
+                    load(egl_handle, c"eglGetPlatformDisplay").ok();
+                let initialize: FnEglInitialize = load(egl_handle, c"eglInitialize")?;
+                let terminate: FnEglTerminate = load(egl_handle, c"eglTerminate")?;
+                let bind_api: FnEglBindApi = load(egl_handle, c"eglBindAPI")?;
+                let choose_config: FnEglChooseConfig = load(egl_handle, c"eglChooseConfig")?;
+                let create_context: FnEglCreateContext = load(egl_handle, c"eglCreateContext")?;
+                let destroy_context: FnEglDestroyContext = load(egl_handle, c"eglDestroyContext")?;
+                let create_pbuffer: FnEglCreatePbufferSurface =
+                    load(egl_handle, c"eglCreatePbufferSurface")?;
+                let destroy_surface: FnEglDestroySurface = load(egl_handle, c"eglDestroySurface")?;
+                let make_current: FnEglMakeCurrent = load(egl_handle, c"eglMakeCurrent")?;
+                Ok((
+                    get_display,
+                    get_platform_display,
+                    initialize,
+                    terminate,
+                    bind_api,
+                    choose_config,
+                    create_context,
+                    destroy_context,
+                    create_pbuffer,
+                    destroy_surface,
+                    make_current,
+                ))
+            }
+        })() {
+            Ok(syms) => syms,
+            Err(e) => {
+                unsafe { libc::dlclose(egl_handle) };
+                return Err(e);
+            }
         };
 
         let mut major = 0i32;
@@ -451,13 +461,21 @@ impl OsMesaWinsys {
             Ok(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&p) })
         }
 
-        let (create_attribs, create_ext, destroy_ctx, make_current) = unsafe {
-            let create_attribs: Option<FnOsMesaCreateContextAttribs> =
-                load(handle, c"OSMesaCreateContextAttribs").ok();
-            let create_ext: FnOsMesaCreateContextExt = load(handle, c"OSMesaCreateContextExt")?;
-            let destroy_ctx: FnOsMesaDestroyContext = load(handle, c"OSMesaDestroyContext")?;
-            let make_current: FnOsMesaMakeCurrent = load(handle, c"OSMesaMakeCurrent")?;
-            (create_attribs, create_ext, destroy_ctx, make_current)
+        let (create_attribs, create_ext, destroy_ctx, make_current) = match (|| -> Result<_, String> {
+            unsafe {
+                let create_attribs: Option<FnOsMesaCreateContextAttribs> =
+                    load(handle, c"OSMesaCreateContextAttribs").ok();
+                let create_ext: FnOsMesaCreateContextExt = load(handle, c"OSMesaCreateContextExt")?;
+                let destroy_ctx: FnOsMesaDestroyContext = load(handle, c"OSMesaDestroyContext")?;
+                let make_current: FnOsMesaMakeCurrent = load(handle, c"OSMesaMakeCurrent")?;
+                Ok((create_attribs, create_ext, destroy_ctx, make_current))
+            }
+        })() {
+            Ok(syms) => syms,
+            Err(e) => {
+                unsafe { libc::dlclose(handle) };
+                return Err(e);
+            }
         };
 
         log::info!("VirtIO-GPU 3D: OSMesa OpenGL 4.5 winsys initialized (EGL fallback)");
@@ -749,6 +767,7 @@ impl DynVirglBackend {
             match (|| -> Result<VirglFns, String> {
                 Ok(VirglFns {
                     init: load_sym(handle, c"virgl_renderer_init")?,
+                    cleanup: load_sym(handle, c"virgl_renderer_cleanup").ok(),
                     poll: load_sym(handle, c"virgl_renderer_poll")?,
                     get_cap_set: load_sym(handle, c"virgl_renderer_get_cap_set")?,
                     fill_caps: load_sym(handle, c"virgl_renderer_fill_caps")?,
@@ -825,6 +844,11 @@ impl DynVirglBackend {
 impl Drop for DynVirglBackend {
     fn drop(&mut self) {
         if !self.handle.is_null() {
+            if let Some(cleanup) = self.fns.cleanup {
+                let cookie = (&mut *self._winsys as *mut GlWinsys) as *mut c_void;
+                unsafe { cleanup(cookie) };
+            }
+            self.attached_iovs.clear();
             unsafe { libc::dlclose(self.handle) };
             self.handle = ptr::null_mut();
         }
@@ -849,8 +873,8 @@ impl VirglBackend for DynVirglBackend {
     }
 
     fn resource_unref(&mut self, res_id: u32) {
-        self.attached_iovs.remove(&res_id);
         unsafe { (self.fns.resource_unref)(res_id) };
+        self.attached_iovs.remove(&res_id);
     }
 
     fn resource_attach_iov(&mut self, res_id: u32, iovs: &[libc::iovec]) -> Result<(), i32> {
