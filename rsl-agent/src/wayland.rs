@@ -12,7 +12,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -574,6 +574,7 @@ struct SharedHostBridge {
     host_supports_ack: AtomicBool,
     in_flight_shm: AtomicU32,
     next_window_id: AtomicU32,
+    conn_gen: AtomicU64,
     window_routes: Mutex<HashMap<u32, Arc<ClientEventQueue>>>,
     client_queues: Mutex<Vec<Weak<ClientEventQueue>>>,
     stop: Arc<AtomicBool>,
@@ -608,6 +609,7 @@ impl SharedHostBridge {
             host_supports_ack: AtomicBool::new(false),
             in_flight_shm: AtomicU32::new(0),
             next_window_id: AtomicU32::new(1),
+            conn_gen: AtomicU64::new(0),
             window_routes: Mutex::new(HashMap::new()),
             client_queues: Mutex::new(Vec::new()),
             stop,
@@ -616,6 +618,10 @@ impl SharedHostBridge {
 
     fn host_supports_ack(&self) -> bool {
         self.host_supports_ack.load(Ordering::Acquire)
+    }
+
+    fn conn_gen(&self) -> u64 {
+        self.conn_gen.load(Ordering::Acquire)
     }
 
     /// Attempt zero-copy frame transmission through the IVSHMEM PCI BAR ring.
@@ -877,6 +883,7 @@ impl SharedHostBridge {
                 .map_err(|_| io::Error::other("poisoned host tx lock"))?;
             q.writer_active = true;
         }
+        self.conn_gen.fetch_add(1, Ordering::AcqRel);
 
         let rx_bridge = Arc::clone(self);
         thread::Builder::new()
@@ -916,7 +923,8 @@ impl SharedHostBridge {
             let Some(msg) = next else {
                 break;
             };
-            if write_gui_guest_msg(&mut writer, &msg).is_err() {
+            if let Err(e) = write_gui_guest_msg(&mut writer, &msg) {
+                WaylandClient::log_client_disconnect(None, "host_writer_loop", &e);
                 break;
             }
         }
@@ -997,7 +1005,10 @@ impl SharedHostBridge {
                         }
                     }
                 }
-                Err(_) => break,
+                Err(e) => {
+                    WaylandClient::log_client_disconnect(None, "host_reader_loop", &e);
+                    break;
+                }
             }
         }
         // Mark writer inactive and reset negotiated capabilities so reconnect starts clean.
@@ -1531,7 +1542,7 @@ struct XdgToplevelState {
     xdg_surface_id: u32,
     surface_id: u32,
     window_id: u32,
-    created_on_host: bool,
+    created_on_gen: u64,
     last_sent_size: (u32, u32),
     last_crop: (i32, i32),
     pending_frame_cbs: Vec<u32>,
@@ -3198,7 +3209,7 @@ impl WaylandClient {
                         xdg_surface_id: obj_id,
                         surface_id: surf_id,
                         window_id: wid,
-                        created_on_host: false,
+                        created_on_gen: 0,
                         last_sent_size: (0, 0),
                         last_crop: (0, 0),
                         pending_frame_cbs: Vec::new(),
@@ -3288,7 +3299,7 @@ impl WaylandClient {
                 if let Some(tl) = self.toplevels.remove(&obj_id) {
                     self.window_to_toplevel.remove(&tl.window_id);
                     self.bridge.unregister_window(tl.window_id);
-                    if tl.created_on_host {
+                    if tl.created_on_gen != 0 {
                         let _ = self.bridge.send(GuiGuestMsg::WindowDestroy {
                             window_id: tl.window_id,
                         });
@@ -3302,7 +3313,7 @@ impl WaylandClient {
                 let title = r.string()?;
                 let notify = if let Some(tl) = self.toplevels.get_mut(&obj_id) {
                     tl.title.clone_from(&title);
-                    if tl.created_on_host {
+                    if tl.created_on_gen != 0 {
                         Some(tl.window_id)
                     } else {
                         None
@@ -3325,7 +3336,7 @@ impl WaylandClient {
                         tl.app_id = app_id;
                         tl.icon_sent = false;
                     }
-                    tl.created_on_host && !tl.icon_sent && !tl.app_id.is_empty()
+                    tl.created_on_gen != 0 && !tl.icon_sent && !tl.app_id.is_empty()
                 } else {
                     false
                 };
@@ -4244,13 +4255,14 @@ impl WaylandClient {
         tl_id: u32,
         window_damage: Option<&[(i32, i32, i32, i32)]>,
     ) -> io::Result<u32> {
+        let cur_gen = self.bridge.conn_gen();
         let Some((root_surf_id, root_xs_id, wid, created, last_size, last_crop)) =
             self.toplevels.get(&tl_id).map(|t| {
                 (
                     t.surface_id,
                     t.xdg_surface_id,
                     t.window_id,
-                    t.created_on_host,
+                    cur_gen != 0 && t.created_on_gen == cur_gen,
                     t.last_sent_size,
                     t.last_crop,
                 )
@@ -4441,9 +4453,15 @@ impl WaylandClient {
     }
 
     fn ensure_host_window_created(&mut self, tl_id: u32, width: u32, height: u32) {
+        let _ = self.bridge.ensure_connected();
+        let cur_gen = self.bridge.conn_gen();
+        if cur_gen == 0 {
+            return;
+        }
         let create_msg = if let Some(tl) = self.toplevels.get_mut(&tl_id) {
-            if !tl.created_on_host {
-                tl.created_on_host = true;
+            if tl.created_on_gen != cur_gen {
+                tl.created_on_gen = cur_gen;
+                tl.icon_sent = false;
                 Some(GuiGuestMsg::WindowCreate {
                     window_id: tl.window_id,
                     width,
@@ -4465,7 +4483,7 @@ impl WaylandClient {
 
     fn send_window_icon_if_available(&mut self, tl_id: u32) {
         let lookup = self.toplevels.get_mut(&tl_id).and_then(|tl| {
-            if !tl.created_on_host || tl.icon_sent || tl.app_id.is_empty() {
+            if tl.created_on_gen == 0 || tl.icon_sent || tl.app_id.is_empty() {
                 return None;
             }
             tl.icon_sent = true;
@@ -4565,7 +4583,7 @@ impl WaylandClient {
             if let Some(tl) = self.toplevels.remove(&tl_id) {
                 self.window_to_toplevel.remove(&tl.window_id);
                 self.bridge.unregister_window(tl.window_id);
-                if tl.created_on_host {
+                if tl.created_on_gen != 0 {
                     let _ = self.bridge.send(GuiGuestMsg::WindowDestroy {
                         window_id: tl.window_id,
                     });
@@ -4665,7 +4683,7 @@ impl WaylandClient {
                     xdg_surface_id: xs_id,
                     surface_id: surf_id,
                     window_id,
-                    created_on_host: false,
+                    created_on_gen: 0,
                     last_sent_size: (0, 0),
                     last_crop: (0, 0),
                     pending_frame_cbs: Vec::new(),
@@ -5023,7 +5041,7 @@ impl WaylandClient {
                         if let Some(tl) = self.toplevels.remove(&tl_id) {
                             self.window_to_toplevel.remove(&tl.window_id);
                             self.bridge.unregister_window(tl.window_id);
-                            if tl.created_on_host {
+                            if tl.created_on_gen != 0 {
                                 let _ = self.bridge.send(GuiGuestMsg::WindowDestroy {
                                     window_id: tl.window_id,
                                 });
@@ -5636,7 +5654,10 @@ impl WaylandBridge {
                         Err(e) if e.kind() == ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(20));
                         }
-                        Err(_) => break,
+                        Err(e) => {
+                    WaylandClient::log_client_disconnect(None, "host_reader_loop", &e);
+                    break;
+                }
                     }
                 }
             })
@@ -7766,7 +7787,10 @@ mod tests {
                         break;
                     }
                     Ok(_) => continue,
-                    Err(_) => break,
+                    Err(e) => {
+                    WaylandClient::log_client_disconnect(None, "host_reader_loop", &e);
+                    break;
+                }
                 }
             }
             assert!(got_destroy, "repeated WindowClose must emit WindowDestroy");
