@@ -181,12 +181,31 @@ pub mod renku {
         _private: [u8; 0],
     }
 
+    #[repr(C)]
+    pub struct BeAudioInHandle {
+        _private: [u8; 0],
+    }
+
     unsafe extern "C" {
         fn be_audio_create() -> *mut BeAudioHandle;
         fn be_audio_configure(audio: *mut BeAudioHandle, sample_rate: u32, channels: u16);
         fn be_audio_write(audio: *mut BeAudioHandle, pcm: *const u8, len: usize);
         fn be_audio_flush(audio: *mut BeAudioHandle);
         fn be_audio_destroy(audio: *mut BeAudioHandle);
+        fn be_audio_in_create() -> *mut BeAudioInHandle;
+        fn be_audio_in_start(
+            audio_in: *mut BeAudioInHandle,
+            sample_rate: u32,
+            channels: u16,
+        ) -> bool;
+        fn be_audio_in_read(
+            audio_in: *mut BeAudioInHandle,
+            out: *mut u8,
+            max_len: usize,
+            timeout_ms: u32,
+        ) -> usize;
+        fn be_audio_in_stop(audio_in: *mut BeAudioInHandle);
+        fn be_audio_in_destroy(audio_in: *mut BeAudioInHandle);
         fn be_app_create(cb: BeCallbacks) -> *mut BeAppHandle;
         fn be_app_run(app: *mut BeAppHandle);
         fn be_app_quit(app: *mut BeAppHandle);
@@ -700,6 +719,55 @@ pub mod renku {
         fn flush(&self) {
             if !self.handle.is_null() {
                 unsafe { be_audio_flush(self.handle) };
+            }
+        }
+    }
+
+    /// Native RenkuOS Media Kit (`BMediaRecorder`) microphone source backing `AudioCaptureBridge`.
+    pub struct RenkuAudioSource {
+        handle: *mut BeAudioInHandle,
+    }
+
+    // SAFETY: `RslAudioRecorder` synchronizes all ring-buffer & lifecycle ops internally.
+    unsafe impl Send for RenkuAudioSource {}
+    unsafe impl Sync for RenkuAudioSource {}
+
+    impl RenkuAudioSource {
+        #[must_use]
+        pub fn new() -> Arc<Self> {
+            Arc::new(Self {
+                handle: unsafe { be_audio_in_create() },
+            })
+        }
+    }
+
+    impl Drop for RenkuAudioSource {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                unsafe { be_audio_in_destroy(self.handle) };
+                self.handle = std::ptr::null_mut();
+            }
+        }
+    }
+
+    impl crate::audio::AudioSource for RenkuAudioSource {
+        fn start(&self, sample_rate: u32, channels: u16) -> bool {
+            if self.handle.is_null() {
+                return false;
+            }
+            unsafe { be_audio_in_start(self.handle, sample_rate, channels) }
+        }
+
+        fn read_pcm(&self, out: &mut [u8], timeout_ms: u32) -> usize {
+            if self.handle.is_null() || out.is_empty() {
+                return 0;
+            }
+            unsafe { be_audio_in_read(self.handle, out.as_mut_ptr(), out.len(), timeout_ms) }
+        }
+
+        fn stop(&self) {
+            if !self.handle.is_null() {
+                unsafe { be_audio_in_stop(self.handle) };
             }
         }
     }

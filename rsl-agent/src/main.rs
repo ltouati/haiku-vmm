@@ -471,9 +471,15 @@ fn main() -> std::io::Result<()> {
                         "module-pipe-sink file={} format=s16le rate=48000 channels=2 sink_name=rsl_sink use_system_clock_for_timing=yes",
                         rsl_agent::interop::DEFAULT_AUDIO_FIFO_PATH
                     ),
+                ]);
+            if Path::new("/dev/snd/pcmC0D0c").exists() {
+                pa_cmd.args([
                     "--load",
-                    "module-suspend-on-idle timeout=1",
-                ])
+                    "module-alsa-source device=hw:0,0 format=s16le rate=48000 channels=2 tsched=0 source_name=rsl_mic source_properties=device.description=RSL_Microphone",
+                ]);
+            }
+            pa_cmd
+                .args(["--load", "module-suspend-on-idle timeout=1"])
                 .env("XDG_RUNTIME_DIR", &xdg_runtime_dir)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())

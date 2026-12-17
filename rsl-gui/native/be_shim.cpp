@@ -19,6 +19,8 @@
 #include <LayoutBuilder.h>
 #include <ListItem.h>
 #include <ListView.h>
+#include <MediaRecorder.h>
+#include <MediaRoster.h>
 #include <MenuField.h>
 #include <MenuItem.h>
 #include <Message.h>
@@ -42,6 +44,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -138,6 +143,7 @@ struct BeKeyMapRaw {
 
 struct BeAppHandle;
 struct BeAudioHandle;
+struct BeAudioInHandle;
 
 }  // extern "C"
 
@@ -2037,6 +2043,324 @@ private:
     uint16_t channels_ = 2;
 };
 
+// On-demand RenkuOS Media Kit microphone capture backed by BMediaRecorder.
+// Captures from BMediaRoster::GetAudioInput() and converts/resamples into
+// little-endian S16 PCM in a bounded ring buffer for VirtIO-Snd Stream 1.
+class RslAudioRecorder {
+public:
+    static constexpr size_t kRingSize = 192 * 1024;  // ~1.0s at 48 kHz stereo S16LE
+
+    RslAudioRecorder() : ring_(kRingSize, 0) {}
+
+    ~RslAudioRecorder() {
+        Stop();
+    }
+
+    bool Start(uint32_t sample_rate, uint16_t channels) {
+        std::lock_guard<std::mutex> rlock(recorder_mu_);
+        StopLocked();
+
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            rpos_ = 0;
+            wpos_ = 0;
+            count_ = 0;
+            target_rate_ = std::clamp<uint32_t>(sample_rate, 8000u, 192000u);
+            target_channels_ = (channels == 1) ? 1 : 2;
+            resample_pos_ = 0.0;
+            prev_l_ = 0.0f;
+            prev_r_ = 0.0f;
+            stopped_ = false;
+        }
+
+        status_t err = B_OK;
+        BMediaRoster* roster = BMediaRoster::Roster(&err);
+        if (roster == nullptr || err != B_OK) {
+            std::fprintf(stderr, "rsl-gui: BMediaRoster::Roster failed for mic (%d)\n",
+                         static_cast<int>(err));
+            return false;
+        }
+
+        media_node input_node;
+        err = roster->GetAudioInput(&input_node);
+        if (err != B_OK) {
+            std::fprintf(stderr, "rsl-gui: BMediaRoster::GetAudioInput failed (%d)\n",
+                         static_cast<int>(err));
+            return false;
+        }
+
+        auto* rec = new BMediaRecorder("RSL Microphone", B_MEDIA_RAW_AUDIO);
+        if (rec->InitCheck() != B_OK) {
+            std::fprintf(stderr, "rsl-gui: BMediaRecorder::InitCheck failed (%d)\n",
+                         static_cast<int>(rec->InitCheck()));
+            delete rec;
+            roster->ReleaseNode(input_node);
+            return false;
+        }
+
+        media_format accepted;
+        accepted.type = B_MEDIA_RAW_AUDIO;
+        accepted.u.raw_audio = media_raw_audio_format::wildcard;
+        rec->SetAcceptedFormat(accepted);
+
+        media_output audio_output;
+        int32 out_count = 0;
+        err = roster->GetFreeOutputsFor(input_node, &audio_output, 1, &out_count,
+                                        B_MEDIA_RAW_AUDIO);
+        if (err != B_OK || out_count < 1) {
+            std::fprintf(stderr,
+                         "rsl-gui: GetFreeOutputsFor audio input failed (%d, count=%d)\n",
+                         static_cast<int>(err), static_cast<int>(out_count));
+            delete rec;
+            roster->ReleaseNode(input_node);
+            return false;
+        }
+
+        media_format record_format;
+        record_format.type = B_MEDIA_RAW_AUDIO;
+        record_format.u.raw_audio = audio_output.format.u.raw_audio;
+
+        err = rec->SetHooks(&RslAudioRecorder::RecordCallback, nullptr, this);
+        if (err != B_OK) {
+            std::fprintf(stderr, "rsl-gui: BMediaRecorder::SetHooks failed (%d)\n",
+                         static_cast<int>(err));
+            delete rec;
+            roster->ReleaseNode(input_node);
+            return false;
+        }
+
+        err = rec->Connect(input_node, &audio_output, &record_format);
+        if (err != B_OK) {
+            std::fprintf(stderr, "rsl-gui: BMediaRecorder::Connect failed (%d)\n",
+                         static_cast<int>(err));
+            rec->SetHooks(nullptr, nullptr, nullptr);
+            delete rec;
+            roster->ReleaseNode(input_node);
+            return false;
+        }
+
+        err = rec->Start();
+        if (err != B_OK) {
+            std::fprintf(stderr, "rsl-gui: BMediaRecorder::Start failed (%d)\n",
+                         static_cast<int>(err));
+            rec->Disconnect();
+            rec->SetHooks(nullptr, nullptr, nullptr);
+            delete rec;
+            roster->ReleaseNode(input_node);
+            return false;
+        }
+
+        recorder_ = rec;
+        input_node_ = input_node;
+        has_input_node_ = true;
+        return true;
+    }
+
+    size_t Read(uint8_t* out, size_t max_len, uint32_t timeout_ms) {
+        if (out == nullptr || max_len == 0) return 0;
+        std::unique_lock<std::mutex> lock(mu_);
+        size_t frame_bytes = static_cast<size_t>(target_channels_) * 2;
+        if (count_ < frame_bytes && !stopped_ && timeout_ms > 0) {
+            cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms), [this, frame_bytes]() {
+                return stopped_ || count_ >= frame_bytes;
+            });
+        }
+        size_t avail = std::min(max_len, count_);
+        avail -= (avail % frame_bytes);
+        if (avail == 0) return 0;
+
+        size_t first = std::min(avail, kRingSize - rpos_);
+        std::memcpy(out, ring_.data() + rpos_, first);
+        if (avail > first) {
+            std::memcpy(out + first, ring_.data(), avail - first);
+        }
+        rpos_ = (rpos_ + avail) % kRingSize;
+        count_ -= avail;
+        return avail;
+    }
+
+    void Stop() {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            stopped_ = true;
+        }
+        cv_.notify_all();
+        std::lock_guard<std::mutex> rlock(recorder_mu_);
+        StopLocked();
+    }
+
+private:
+    // Caller must hold `recorder_mu_` and MUST NOT hold `mu_`.
+    void StopLocked() {
+        if (recorder_ != nullptr) {
+            recorder_->Stop(true);
+            if (recorder_->IsConnected()) {
+                recorder_->Disconnect();
+            }
+            recorder_->SetHooks(nullptr, nullptr, nullptr);
+            delete recorder_;
+            recorder_ = nullptr;
+        }
+        if (has_input_node_) {
+            if (BMediaRoster* roster = BMediaRoster::CurrentRoster()) {
+                roster->ReleaseNode(input_node_);
+            }
+            has_input_node_ = false;
+        }
+    }
+
+    static float ReadSampleF32(const uint8_t* p, uint32_t fmt) {
+        switch (fmt) {
+            case media_raw_audio_format::B_AUDIO_FLOAT: {
+                float v = 0.0f;
+                std::memcpy(&v, p, sizeof(v));
+                return std::clamp(v, -1.0f, 1.0f);
+            }
+            case media_raw_audio_format::B_AUDIO_SHORT: {
+                int16_t v = 0;
+                std::memcpy(&v, p, sizeof(v));
+                return static_cast<float>(v) / 32768.0f;
+            }
+            case media_raw_audio_format::B_AUDIO_INT: {
+                int32_t v = 0;
+                std::memcpy(&v, p, sizeof(v));
+                return static_cast<float>(v) / 2147483648.0f;
+            }
+            case media_raw_audio_format::B_AUDIO_UCHAR:
+                return (static_cast<float>(p[0]) - 128.0f) / 128.0f;
+            case media_raw_audio_format::B_AUDIO_CHAR:
+                return static_cast<float>(static_cast<int8_t>(p[0])) / 128.0f;
+            default:
+                return 0.0f;
+        }
+    }
+
+    static inline int16_t FloatToS16(float v) {
+        float clamped = std::clamp(v, -1.0f, 1.0f);
+        return static_cast<int16_t>(std::lround(clamped * 32767.0f));
+    }
+
+    static void RecordCallback(void* cookie, bigtime_t, void* data, size_t size,
+                               const media_format& format) {
+        auto* self = static_cast<RslAudioRecorder*>(cookie);
+        if (self == nullptr || data == nullptr || size == 0) return;
+        if (format.type != B_MEDIA_RAW_AUDIO) return;
+
+        const media_raw_audio_format& rf = format.u.raw_audio;
+        const uint32_t src_ch = rf.channel_count > 0 ? rf.channel_count : 1;
+        const size_t sample_bytes = rf.format & media_raw_audio_format::B_AUDIO_SIZE_MASK;
+        if (sample_bytes == 0 || sample_bytes > 4) return;
+        const size_t frame_bytes = sample_bytes * src_ch;
+        const size_t num_frames = size / frame_bytes;
+        if (num_frames == 0) return;
+
+        const auto* raw = static_cast<const uint8_t*>(data);
+        const double src_rate = rf.frame_rate > 1000.0f ? static_cast<double>(rf.frame_rate) : 48000.0;
+
+        // Decode source frames into stereo float pairs (L, R).
+        std::vector<float> src_lr;
+        src_lr.resize(num_frames * 2);
+        for (size_t i = 0; i < num_frames; ++i) {
+            const uint8_t* fp = raw + i * frame_bytes;
+            float l = ReadSampleF32(fp, rf.format);
+            float r = (src_ch >= 2) ? ReadSampleF32(fp + sample_bytes, rf.format) : l;
+            src_lr[i * 2] = l;
+            src_lr[i * 2 + 1] = r;
+        }
+
+        std::lock_guard<std::mutex> lock(self->mu_);
+        if (self->stopped_) return;
+
+        const uint16_t dst_ch = self->target_channels_;
+        const double dst_rate = static_cast<double>(self->target_rate_);
+        const size_t out_frame_bytes = static_cast<size_t>(dst_ch) * 2;
+
+        auto push_frame = [&](float l, float r) {
+            uint8_t buf[4];
+            if (dst_ch == 1) {
+                int16_t s = FloatToS16((l + r) * 0.5f);
+                buf[0] = static_cast<uint8_t>(s & 0xff);
+                buf[1] = static_cast<uint8_t>((s >> 8) & 0xff);
+            } else {
+                int16_t sl = FloatToS16(l);
+                int16_t sr = FloatToS16(r);
+                buf[0] = static_cast<uint8_t>(sl & 0xff);
+                buf[1] = static_cast<uint8_t>((sl >> 8) & 0xff);
+                buf[2] = static_cast<uint8_t>(sr & 0xff);
+                buf[3] = static_cast<uint8_t>((sr >> 8) & 0xff);
+            }
+            // Drop oldest frame on overflow so capture latency stays bounded.
+            if (self->count_ + out_frame_bytes > kRingSize) {
+                size_t drop = (self->count_ + out_frame_bytes) - kRingSize;
+                self->rpos_ = (self->rpos_ + drop) % kRingSize;
+                self->count_ -= drop;
+            }
+            for (size_t b = 0; b < out_frame_bytes; ++b) {
+                self->ring_[self->wpos_] = buf[b];
+                self->wpos_ = (self->wpos_ + 1) % kRingSize;
+            }
+            self->count_ += out_frame_bytes;
+        };
+
+        if (std::fabs(src_rate - dst_rate) < 1.0) {
+            for (size_t i = 0; i < num_frames; ++i) {
+                push_frame(src_lr[i * 2], src_lr[i * 2 + 1]);
+            }
+        } else {
+            const double step = src_rate / dst_rate;
+            double pos = self->resample_pos_;
+            while (pos < static_cast<double>(num_frames)) {
+                float l0, r0, l1, r1;
+                double frac;
+                if (pos < 0.0) {
+                    l0 = self->prev_l_;
+                    r0 = self->prev_r_;
+                    l1 = src_lr[0];
+                    r1 = src_lr[1];
+                    frac = pos + 1.0;
+                } else {
+                    size_t idx = static_cast<size_t>(pos);
+                    frac = pos - static_cast<double>(idx);
+                    l0 = src_lr[idx * 2];
+                    r0 = src_lr[idx * 2 + 1];
+                    if (idx + 1 < num_frames) {
+                        l1 = src_lr[(idx + 1) * 2];
+                        r1 = src_lr[(idx + 1) * 2 + 1];
+                    } else {
+                        l1 = l0;
+                        r1 = r0;
+                    }
+                }
+                float f = static_cast<float>(frac);
+                push_frame(l0 + (l1 - l0) * f, r0 + (r1 - r0) * f);
+                pos += step;
+            }
+            self->resample_pos_ = pos - static_cast<double>(num_frames);
+        }
+        self->prev_l_ = src_lr[(num_frames - 1) * 2];
+        self->prev_r_ = src_lr[(num_frames - 1) * 2 + 1];
+        self->cv_.notify_one();
+    }
+
+    std::mutex recorder_mu_;
+    BMediaRecorder* recorder_ = nullptr;
+    media_node input_node_{};
+    bool has_input_node_ = false;
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::vector<uint8_t> ring_;
+    size_t rpos_ = 0;
+    size_t wpos_ = 0;
+    size_t count_ = 0;
+    uint32_t target_rate_ = 48000;
+    uint16_t target_channels_ = 2;
+    double resample_pos_ = 0.0;
+    float prev_l_ = 0.0f;
+    float prev_r_ = 0.0f;
+    bool stopped_ = true;
+};
+
 }  // namespace
 
 extern "C" {
@@ -2215,6 +2539,31 @@ void be_audio_flush(BeAudioHandle* audio) {
 
 void be_audio_destroy(BeAudioHandle* audio) {
     delete reinterpret_cast<RslAudioPlayer*>(audio);
+}
+
+BeAudioInHandle* be_audio_in_create() {
+    return reinterpret_cast<BeAudioInHandle*>(new RslAudioRecorder());
+}
+
+bool be_audio_in_start(BeAudioInHandle* audio_in, uint32_t sample_rate, uint16_t channels) {
+    if (audio_in == nullptr) return false;
+    return reinterpret_cast<RslAudioRecorder*>(audio_in)->Start(sample_rate, channels);
+}
+
+size_t be_audio_in_read(BeAudioInHandle* audio_in, uint8_t* out, size_t max_len,
+                        uint32_t timeout_ms) {
+    if (audio_in == nullptr) return 0;
+    return reinterpret_cast<RslAudioRecorder*>(audio_in)->Read(out, max_len, timeout_ms);
+}
+
+void be_audio_in_stop(BeAudioInHandle* audio_in) {
+    if (audio_in != nullptr) {
+        reinterpret_cast<RslAudioRecorder*>(audio_in)->Stop();
+    }
+}
+
+void be_audio_in_destroy(BeAudioInHandle* audio_in) {
+    delete reinterpret_cast<RslAudioRecorder*>(audio_in);
 }
 
 }  // extern "C"

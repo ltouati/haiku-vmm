@@ -321,6 +321,13 @@ fn run_platform(cli: CliArgs) {
     let control = cli.daemon_sock.map(|sock| {
         VmControlService::start(sock, Arc::clone(&backend) as Arc<dyn VmStatusSink>)
     });
+    let mut audio_capture_bridge = cli.audio_unix.as_ref().and_then(|sock| {
+        let mut in_os = sock.clone().into_os_string();
+        in_os.push(".in");
+        let in_sock = PathBuf::from(in_os);
+        let source = rsl_gui::backend::renku::RenkuAudioSource::new();
+        rsl_gui::audio::AudioCaptureBridge::start(in_sock, source).ok()
+    });
     let mut audio_bridge = cli.audio_unix.and_then(|sock| {
         let sink = rsl_gui::backend::renku::RenkuAudioSink::new();
         rsl_gui::audio::AudioBridge::start(sock, sink).ok()
@@ -338,6 +345,9 @@ fn run_platform(cli: CliArgs) {
     done.store(true, Ordering::Release);
     if let Some(ref mut ab) = audio_bridge {
         ab.stop();
+    }
+    if let Some(ref mut acb) = audio_capture_bridge {
+        acb.stop();
     }
     if let Some(ref ctrl) = control {
         ctrl.stop();

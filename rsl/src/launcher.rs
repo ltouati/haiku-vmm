@@ -166,6 +166,9 @@ impl PersistentGui {
         }
         let _ = std::fs::remove_file(&self.gui_socket);
         let _ = std::fs::remove_file(&self.audio_socket);
+        let mut audio_in = self.audio_socket.clone().into_os_string();
+        audio_in.push(".in");
+        let _ = std::fs::remove_file(PathBuf::from(audio_in));
         let _ = std::fs::remove_file(&self.shm_info);
     }
 }

@@ -3,7 +3,7 @@
 //! (`rsl-audio-play` / ALSA `default` / PulseAudio pipe-sink) and forwarding stereo 16-bit PCM
 //! to RenkuOS's Media Kit (`BSoundPlayer`).
 
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -115,6 +115,101 @@ impl Drop for AudioBridge {
     }
 }
 
+/// Platform audio capture source (`RenkuAudioSource` on RenkuOS via `BMediaRecorder`, mock in tests).
+pub trait AudioSource: Send + Sync + 'static {
+    fn start(&self, sample_rate: u32, channels: u16) -> bool;
+    fn read_pcm(&self, out: &mut [u8], timeout_ms: u32) -> usize;
+    fn stop(&self);
+}
+
+/// Background Unix listener on `<audio_socket>.in` streaming raw 48 kHz stereo S16LE PCM
+/// from the RenkuOS microphone (`BMediaRecorder`) to `VirtioSndDevice` Stream 1 (`VIRTIO_SND_D_INPUT`).
+/// Starts hardware capture lazily on client connect and stops it immediately on disconnect.
+pub struct AudioCaptureBridge {
+    socket_path: PathBuf,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl AudioCaptureBridge {
+    pub fn start(socket_path: PathBuf, source: Arc<dyn AudioSource>) -> io::Result<Self> {
+        let listener = rsl_proto::bind_private_unix_listener(&socket_path)?;
+        listener.set_nonblocking(true)?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let handle = thread::Builder::new()
+            .name("rsl-gui-audio-in".into())
+            .spawn(move || {
+                while !stop_c.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            Self::handle_client(stream, source.as_ref(), &stop_c);
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            socket_path,
+            stop,
+            thread: Some(handle),
+        })
+    }
+
+    fn handle_client(mut stream: UnixStream, source: &dyn AudioSource, stop: &AtomicBool) {
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+        if !source.start(48_000, 2) {
+            return;
+        }
+
+        let mut buf = [0u8; 3840]; // 20 ms at 48 kHz stereo S16LE
+        let mut idle_ticks = 0u32;
+        while !stop.load(Ordering::Acquire) {
+            let n = source.read_pcm(&mut buf, 50);
+            if n > 0 {
+                idle_ticks = 0;
+                if stream.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+            } else {
+                idle_ticks = idle_ticks.saturating_add(1);
+                // Periodically probe whether the peer closed the capture socket while silent.
+                if idle_ticks >= 4 {
+                    idle_ticks = 0;
+                    let _ = stream.set_nonblocking(true);
+                    let mut probe = [0u8; 1];
+                    let closed = matches!(std::io::Read::read(&mut stream, &mut probe), Ok(0));
+                    let _ = stream.set_nonblocking(false);
+                    if closed {
+                        break;
+                    }
+                }
+            }
+        }
+        source.stop();
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+impl Drop for AudioCaptureBridge {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,5 +291,77 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(sink.flushed.load(Ordering::Acquire));
         drop(client);
+    }
+
+    struct MockAudioSource {
+        started: AtomicBool,
+        stopped: AtomicBool,
+        payload: Mutex<Vec<u8>>,
+    }
+
+    impl MockAudioSource {
+        fn new(data: Vec<u8>) -> Arc<Self> {
+            Arc::new(Self {
+                started: AtomicBool::new(false),
+                stopped: AtomicBool::new(false),
+                payload: Mutex::new(data),
+            })
+        }
+    }
+
+    impl AudioSource for MockAudioSource {
+        fn start(&self, _sample_rate: u32, _channels: u16) -> bool {
+            self.started.store(true, Ordering::Release);
+            true
+        }
+
+        fn read_pcm(&self, out: &mut [u8], _timeout_ms: u32) -> usize {
+            let mut guard = self.payload.lock().unwrap();
+            if guard.is_empty() {
+                drop(guard);
+                thread::sleep(Duration::from_millis(10));
+                return 0;
+            }
+            let n = out.len().min(guard.len());
+            out[..n].copy_from_slice(&guard[..n]);
+            guard.drain(..n);
+            n
+        }
+
+        fn stop(&self) {
+            self.stopped.store(true, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn test_audio_capture_bridge_streams_pcm_and_stops_on_disconnect() {
+        use std::io::Read;
+
+        let sock =
+            std::env::temp_dir().join(format!("rsl-audio-in-test-{}.sock.in", std::process::id()));
+        let expected = vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let src = MockAudioSource::new(expected.clone());
+        let mut bridge = AudioCaptureBridge::start(sock.clone(), src.clone()).unwrap();
+
+        assert!(!src.started.load(Ordering::Acquire));
+
+        let mut client = UnixStream::connect(&sock).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut got = vec![0u8; expected.len()];
+        client.read_exact(&mut got).unwrap();
+        assert_eq!(got, expected);
+        assert!(src.started.load(Ordering::Acquire));
+
+        drop(client);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !src.stopped.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(src.stopped.load(Ordering::Acquire));
+
+        bridge.stop();
+        assert!(!sock.exists());
     }
 }
