@@ -306,18 +306,12 @@ jobs:
 
           cat /tmp/release-notes.md
 
-          if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git tag -a "${TAG}" -m "Release ${TAG}" "${GITHUB_SHA}"
-            git push origin "refs/tags/${TAG}"
-          fi
-
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release edit "${TAG}" --title "RSL ${TAG}" --notes-file /tmp/release-notes.md
             gh release upload "${TAG}" "dist/${HPKG_NAME}" "dist/${HPKG_NAME}.sha256" --clobber
           else
             gh release create "${TAG}" "dist/${HPKG_NAME}" "dist/${HPKG_NAME}.sha256" \
+              --target "${GITHUB_SHA}" \
               --title "RSL ${TAG}" \
               --notes-file /tmp/release-notes.md
           fi
