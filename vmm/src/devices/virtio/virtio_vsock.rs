@@ -53,7 +53,10 @@ pub const VIRTIO_VSOCK_SHUTDOWN_SEND: u32 = 2;
 const VSOCK_HDR_LEN: usize = 44;
 const VSOCK_QUEUE_SIZE: u16 = 512;
 const HOST_BUF_ALLOC: u32 = 1_048_576;
-const MAX_RX_PAYLOAD: usize = 4096;
+// Linux 6.11+ / 7.x virtio_vsock posts single 4096-byte linear RX skb descriptors
+// (header + payload <= 4096). Keep MAX_RX_PAYLOAD <= 4096 - VSOCK_HDR_LEN (4052)
+// so no host->guest packet ever overflows a single RX descriptor.
+const MAX_RX_PAYLOAD: usize = 4096 - VSOCK_HDR_LEN;
 const MAX_TX_PACKET_BYTES: usize = VSOCK_HDR_LEN + 65536;
 const MAX_PENDING_TX_PKTS: usize = 1024;
 const MAX_PENDING_RX_DATA_PKTS: usize = 256;
@@ -385,30 +388,50 @@ impl<B: HypervisorBackend> VirtioVsockDevice<B> {
                 break;
             };
 
-            let pkt = state.rx_pending.pop_front().expect("checked non-empty");
+            let mut pkt = state.rx_pending.pop_front().expect("checked non-empty");
             let head_index = chain.head_index();
+
+            let mut descs = Vec::with_capacity(4);
+            let mut writable_cap = 0usize;
+            for desc in chain {
+                if descs.len() >= 256 {
+                    break;
+                }
+                if (desc.flags() & VRING_DESC_F_WRITE as u16) != 0 {
+                    writable_cap = writable_cap.saturating_add(desc.len() as usize);
+                    descs.push((desc.addr(), desc.len() as usize));
+                }
+            }
+
+            // If the guest posted a smaller RX descriptor chain than this data packet,
+            // split the payload cleanly and re-queue the remainder instead of truncating.
+            if !pkt.payload.is_empty() && writable_cap >= VSOCK_HDR_LEN {
+                let max_pay = writable_cap - VSOCK_HDR_LEN;
+                if pkt.payload.len() > max_pay && max_pay > 0 {
+                    let remainder = pkt.payload.split_off(max_pay);
+                    let mut tail_hdr = pkt.hdr;
+                    tail_hdr.len = remainder.len() as u32;
+                    pkt.hdr.len = max_pay as u32;
+                    state.rx_pending.push_front(VsockPacket {
+                        hdr: tail_hdr,
+                        payload: remainder,
+                    });
+                }
+            }
+
             let hdr_bytes = pkt.hdr.to_bytes();
             let total_needed = VSOCK_HDR_LEN + pkt.payload.len();
             let mut offset = 0usize;
 
-            let mut desc_visits = 0usize;
-            for desc in chain {
-                desc_visits += 1;
-                if desc_visits > 256 {
-                    break;
-                }
-                if (desc.flags() & VRING_DESC_F_WRITE as u16) == 0 {
-                    continue;
-                }
+            for (desc_addr, desc_len) in descs {
                 if offset >= total_needed {
                     break;
                 }
-                let desc_len = desc.len() as usize;
                 let mut desc_pos = 0usize;
 
                 if offset < VSOCK_HDR_LEN && desc_pos < desc_len {
                     let chunk = (VSOCK_HDR_LEN - offset).min(desc_len - desc_pos);
-                    if let Some(addr) = desc.addr().checked_add(desc_pos as u64) {
+                    if let Some(addr) = desc_addr.checked_add(desc_pos as u64) {
                         let _ = mem.write_slice(&hdr_bytes[offset..offset + chunk], addr);
                     }
                     offset += chunk;
@@ -418,7 +441,7 @@ impl<B: HypervisorBackend> VirtioVsockDevice<B> {
                 if offset >= VSOCK_HDR_LEN && offset < total_needed && desc_pos < desc_len {
                     let pay_off = offset - VSOCK_HDR_LEN;
                     let chunk = (pkt.payload.len() - pay_off).min(desc_len - desc_pos);
-                    if let Some(addr) = desc.addr().checked_add(desc_pos as u64) {
+                    if let Some(addr) = desc_addr.checked_add(desc_pos as u64) {
                         let _ = mem.write_slice(&pkt.payload[pay_off..pay_off + chunk], addr);
                     }
                     offset += chunk;
