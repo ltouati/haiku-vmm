@@ -4,7 +4,7 @@
 //! `rsl_proto::gui` (VirtIO-Vsock port 20000 or Unix socket for tests).
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -2285,11 +2285,23 @@ struct WaylandClient {
     drm_render_fd: Option<Arc<OwnedFd>>,
     drm_render_dev_t: Option<u64>,
     dmabuf_params: HashMap<u32, DmabufParamsState>,
+    is_xwayland_client: bool,
+    cursor_surfaces: HashSet<u32>,
+}
+
+fn is_pid_xwayland(pid: Option<i32>) -> bool {
+    let Some(p) = pid else {
+        return false;
+    };
+    fs::read_to_string(format!("/proc/{p}/comm"))
+        .map(|s| s.trim() == "Xwayland")
+        .unwrap_or(false)
 }
 
 impl WaylandClient {
     fn new(stream: UnixStream, bridge: Arc<SharedHostBridge>) -> io::Result<Self> {
         let peer_pid = unix_peer_pid(stream.as_raw_fd());
+        let is_xwayland_client = is_pid_xwayland(peer_pid);
         let mut objects = HashMap::new();
         objects.insert(1, ObjKind::Display);
         let host_events = Arc::new(ClientEventQueue::new()?);
@@ -2344,6 +2356,8 @@ impl WaylandClient {
             drm_render_fd,
             drm_render_dev_t,
             dmabuf_params: HashMap::new(),
+            is_xwayland_client,
+            cursor_surfaces: HashSet::new(),
         })
     }
 
@@ -2906,7 +2920,13 @@ impl WaylandClient {
                 if self.focused_kb_surface == Some(obj_id) {
                     self.focused_kb_surface = None;
                 }
-                self.surfaces.remove(&obj_id);
+                self.cursor_surfaces.remove(&obj_id);
+                if let Some(surf) = self.surfaces.remove(&obj_id)
+                    && let Some(xs_id) = surf.xdg_surface_id
+                    && xs_id >= WL_SERVER_ID_START
+                {
+                    self.destroy_synthetic_xwayland_window(xs_id);
+                }
                 if let Some(sub_id) = self.surface_to_subsurface.remove(&obj_id)
                     && let Some(sub) = self.subsurfaces.remove(&sub_id)
                     && let Some(ch) = self.surface_children.get_mut(&sub.parent_id)
@@ -3301,6 +3321,14 @@ impl WaylandClient {
             (ObjKind::Seat, 3) => {
                 self.objects.remove(&obj_id);
                 self.send_delete_id(obj_id)?;
+            }
+            (ObjKind::Pointer, 0) => {
+                // set_cursor(serial: uint, surface: object, hotspot_x: int, hotspot_y: int)
+                let _serial = r.u32()?;
+                let cursor_surf = r.u32()?;
+                if cursor_surf != 0 {
+                    self.cursor_surfaces.insert(cursor_surf);
+                }
             }
             (ObjKind::Pointer, 1) => {
                 self.pointers.retain(|&id| id != obj_id);
@@ -4407,6 +4435,24 @@ impl WaylandClient {
         )
     }
 
+    fn destroy_synthetic_xwayland_window(&mut self, xs_id: u32) {
+        self.objects.remove(&xs_id);
+        if let Some(xs) = self.xdg_surfaces.remove(&xs_id)
+            && let Some(tl_id) = xs.toplevel_id
+        {
+            self.objects.remove(&tl_id);
+            if let Some(tl) = self.toplevels.remove(&tl_id) {
+                self.window_to_toplevel.remove(&tl.window_id);
+                self.bridge.unregister_window(tl.window_id);
+                if tl.created_on_host {
+                    let _ = self.bridge.send(GuiGuestMsg::WindowDestroy {
+                        window_id: tl.window_id,
+                    });
+                }
+            }
+        }
+    }
+
     fn handle_surface_commit(&mut self, surf_id: u32) -> io::Result<()> {
         let (pending_buf, damage_rects, frame_cbs, xdg_surface_id) = {
             let Some(surf) = self.surfaces.get_mut(&surf_id) else {
@@ -4466,6 +4512,64 @@ impl WaylandClient {
             .get(&surf_id)
             .and_then(|s| s.last_frame.as_ref())
             .map(|f| (f.width, f.height));
+
+        // Promote rootless Xwayland surfaces (wl_surface with no xdg_surface/subsurface/cursor role)
+        // into synthetic host windows so legacy X11 apps (e.g. glxgears, xterm) render natively.
+        if xdg_surface_id.is_none()
+            && self.is_xwayland_client
+            && !self.surface_to_subsurface.contains_key(&surf_id)
+            && !self.cursor_surfaces.contains(&surf_id)
+            && new_dims.is_some()
+        {
+            let xs_id = self.alloc_server_obj_id();
+            self.objects.insert(xs_id, ObjKind::XdgSurface);
+            let tl_id = self.alloc_server_obj_id();
+            self.objects.insert(tl_id, ObjKind::XdgToplevel);
+            let window_id = self.bridge.alloc_window_id();
+            self.bridge
+                .register_window(window_id, Arc::clone(&self.host_events));
+            self.xdg_surfaces.insert(
+                xs_id,
+                XdgSurfaceState {
+                    surface_id: surf_id,
+                    toplevel_id: Some(tl_id),
+                    popup_id: None,
+                    initial_configure_sent: true,
+                    window_geometry: None,
+                },
+            );
+            self.toplevels.insert(
+                tl_id,
+                XdgToplevelState {
+                    xdg_surface_id: xs_id,
+                    surface_id: surf_id,
+                    window_id,
+                    created_on_host: false,
+                    last_sent_size: (0, 0),
+                    last_crop: (0, 0),
+                    pending_frame_cbs: Vec::new(),
+                    pending_acks: 0,
+                    awaiting_ack: None,
+                    close_requested_count: 0,
+                    title: "X11 Application".to_string(),
+                    app_id: "xwayland".to_string(),
+                    icon_sent: false,
+                },
+            );
+            self.window_to_toplevel.insert(window_id, tl_id);
+            if let Some(surf) = self.surfaces.get_mut(&surf_id) {
+                surf.xdg_surface_id = Some(xs_id);
+            }
+        } else if let Some(xs_id) = xdg_surface_id
+            && xs_id >= WL_SERVER_ID_START
+            && new_dims.is_none()
+        {
+            // Xwayland unmapped the window by committing a NULL buffer.
+            if let Some(surf) = self.surfaces.get_mut(&surf_id) {
+                surf.xdg_surface_id = None;
+            }
+            self.destroy_synthetic_xwayland_window(xs_id);
+        }
 
         // Send initial xdg_toplevel.configure + wl_surface.enter(output) on first commit.
         if let Some(xs_id) = xdg_surface_id {
@@ -4707,17 +4811,19 @@ impl WaylandClient {
                 let xs_id = tl.xdg_surface_id;
                 let surf_id = tl.surface_id;
 
-                let mut states = Vec::new();
-                if active {
-                    states.extend_from_slice(&XDG_TOPLEVEL_STATE_ACTIVATED.to_le_bytes());
+                if tl_id < WL_SERVER_ID_START {
+                    let mut states = Vec::new();
+                    if active {
+                        states.extend_from_slice(&XDG_TOPLEVEL_STATE_ACTIVATED.to_le_bytes());
+                    }
+                    let serial = self.next_serial();
+                    let mut tc = WlMsgWriter::new(tl_id, 0);
+                    tc.i32(width as i32).i32(height as i32).array(&states);
+                    self.send_wl(tc.finish())?;
+                    let mut xc = WlMsgWriter::new(xs_id, 0);
+                    xc.u32(serial);
+                    self.send_wl(xc.finish())?;
                 }
-                let serial = self.next_serial();
-                let mut tc = WlMsgWriter::new(tl_id, 0);
-                tc.i32(width as i32).i32(height as i32).array(&states);
-                self.send_wl(tc.finish())?;
-                let mut xc = WlMsgWriter::new(xs_id, 0);
-                xc.u32(serial);
-                self.send_wl(xc.finish())?;
 
                 // Sync wl_keyboard focus with RenkuOS window activation.
                 if active && self.focused_kb_surface != Some(surf_id) {
@@ -4750,6 +4856,18 @@ impl WaylandClient {
             }
             GuiHostMsg::WindowClose { window_id } => {
                 if let Some(&tl_id) = self.window_to_toplevel.get(&window_id) {
+                    if tl_id >= WL_SERVER_ID_START {
+                        // Synthetic Xwayland window: tear down the host window without killing Xwayland.
+                        if let Some(tl) = self.toplevels.get(&tl_id) {
+                            let xs_id = tl.xdg_surface_id;
+                            let surf_id = tl.surface_id;
+                            if let Some(surf) = self.surfaces.get_mut(&surf_id) {
+                                surf.xdg_surface_id = None;
+                            }
+                            self.destroy_synthetic_xwayland_window(xs_id);
+                        }
+                        return Ok(());
+                    }
                     let count = if let Some(tl) = self.toplevels.get_mut(&tl_id) {
                         tl.close_requested_count = tl.close_requested_count.saturating_add(1);
                         tl.close_requested_count
