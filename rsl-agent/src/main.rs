@@ -534,24 +534,49 @@ fn main() -> std::io::Result<()> {
             // Remove stale X0 lock/socket left on the persistent root disk from a previous boot.
             let _ = std::fs::remove_file("/tmp/.X0-lock");
             let _ = std::fs::remove_file("/tmp/.X11-unix/X0");
+            let wm_pair = std::os::unix::net::UnixStream::pair().ok();
             let mut xw_cmd = Command::new("/usr/bin/Xwayland");
+            xw_cmd.args([":0", "-rootless", "-noreset", "-nolisten", "tcp"]);
+            let wm_child_fd = wm_pair.as_ref().map(|(_, child_s)| {
+                use std::os::fd::AsRawFd;
+                let fd = child_s.as_raw_fd();
+                xw_cmd.arg("-wm").arg(fd.to_string());
+                fd
+            });
             xw_cmd
-                .args([":0", "-rootless", "-noreset", "-nolisten", "tcp"])
                 .env("XDG_RUNTIME_DIR", &xdg_runtime_dir)
                 .env("WAYLAND_DISPLAY", DEFAULT_WAYLAND_DISPLAY)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
-            if let Some(ref u) = default_user {
+            let creds = default_user.as_ref().and_then(|u| {
                 xw_cmd.env("HOME", &u.home).env("USER", &u.name);
-                if let Some(creds) = PreExecCreds::from_user(u) {
-                    // SAFETY: `PreExecCreds::apply` uses only async-signal-safe syscalls.
-                    unsafe {
-                        xw_cmd.pre_exec(move || creds.apply());
-                    }
+                PreExecCreds::from_user(u)
+            });
+            if creds.is_some() || wm_child_fd.is_some() {
+                // SAFETY: only async-signal-safe syscalls (`fcntl`, `setgid`, `setuid`).
+                unsafe {
+                    xw_cmd.pre_exec(move || {
+                        if let Some(fd) = wm_child_fd {
+                            let flags = libc::fcntl(fd, libc::F_GETFD);
+                            if flags >= 0 {
+                                libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+                            }
+                        }
+                        if let Some(c) = creds {
+                            c.apply()?;
+                        }
+                        Ok(())
+                    });
                 }
             }
-            xw_cmd.spawn().ok()
+            let child = xw_cmd.spawn().ok();
+            if child.is_some()
+                && let Some((parent_s, _child_s)) = wm_pair
+            {
+                spawn_xwayland_composite_redirector(parent_s);
+            }
+            child
         } else {
             None
         };
@@ -717,6 +742,91 @@ fn maybe_self_update_from_host() {
 
 #[cfg(not(target_os = "linux"))]
 fn maybe_self_update_from_host() {}
+
+/// Minimal X11 Composite client that sends `CompositeRedirectSubwindows(root, Manual)` on
+/// `/tmp/.X11-unix/X0` and holds the connection open so `Xwayland -rootless` emits a separate
+/// `wl_surface` (with `zwp_linux_dmabuf_v1` VirGL buffers) for every X11 top-level window.
+#[cfg(target_os = "linux")]
+fn spawn_xwayland_composite_redirector(mut stream: std::os::unix::net::UnixStream) {
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        use std::time::Duration;
+
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+        // X11 setup request (LSB-first 'l', protocol 11.0, no auth)
+        let setup = [b'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        if stream.write_all(&setup).is_err() {
+            return;
+        }
+        let mut hdr = [0u8; 8];
+        if stream.read_exact(&mut hdr).is_err() || hdr[0] != 1 {
+            return;
+        }
+        let add_words = u16::from_le_bytes([hdr[6], hdr[7]]) as usize;
+        if add_words > 65536 {
+            return;
+        }
+        let mut body = vec![0u8; add_words * 4];
+        if stream.read_exact(&mut body).is_err() || body.len() < 32 {
+            return;
+        }
+        let vendor_len = u16::from_le_bytes([body[16], body[17]]) as usize;
+        let num_formats = body[21] as usize;
+        let off = 32 + ((vendor_len + 3) & !3) + num_formats * 8;
+        if off + 4 > body.len() {
+            return;
+        }
+        let root_win = u32::from_le_bytes([body[off], body[off + 1], body[off + 2], body[off + 3]]);
+
+        // QueryExtension("Composite") — opcode 98, len 5 words (20 bytes)
+        let mut qext = [0u8; 20];
+        qext[0] = 98;
+        qext[2..4].copy_from_slice(&5u16.to_le_bytes());
+        qext[4..6].copy_from_slice(&9u16.to_le_bytes());
+        qext[8..17].copy_from_slice(b"Composite");
+        if stream.write_all(&qext).is_err() {
+            return;
+        }
+        let mut rep = [0u8; 32];
+        if stream.read_exact(&mut rep).is_err() || rep[0] != 1 || rep[8] == 0 {
+            return;
+        }
+        let comp_major = rep[9];
+
+        // CompositeQueryVersion(0, 4) — minor 0, len 3 words (12 bytes)
+        let mut qver = [0u8; 12];
+        qver[0] = comp_major;
+        qver[1] = 0;
+        qver[2..4].copy_from_slice(&3u16.to_le_bytes());
+        qver[4..8].copy_from_slice(&0u32.to_le_bytes());
+        qver[8..12].copy_from_slice(&4u32.to_le_bytes());
+        if stream.write_all(&qver).is_err() || stream.read_exact(&mut rep).is_err() {
+            return;
+        }
+
+        // CompositeRedirectSubwindows(root_win, Manual=1) — minor 2, len 3 words (12 bytes)
+        let mut redir = [0u8; 12];
+        redir[0] = comp_major;
+        redir[1] = 2;
+        redir[2..4].copy_from_slice(&3u16.to_le_bytes());
+        redir[4..8].copy_from_slice(&root_win.to_le_bytes());
+        redir[8] = 1; // Manual
+        if stream.write_all(&redir).is_err() {
+            return;
+        }
+
+        // Keep connection open (draining any events) until Xwayland exits (EOF).
+        let _ = stream.set_read_timeout(None);
+        let mut sink = [0u8; 256];
+        while let Ok(n) = stream.read(&mut sink) {
+            if n == 0 {
+                break;
+            }
+        }
+    });
+}
 
 #[cfg(test)]
 mod tests {
