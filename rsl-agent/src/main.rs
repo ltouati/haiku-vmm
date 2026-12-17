@@ -185,17 +185,27 @@ fn bootstrap_guest_init() -> Option<GuestUser> {
     configure_guest_network_native();
     let _ = fs::write("/etc/resolv.conf", "nameserver 10.0.2.3\n");
 
-    run_best_effort(
-        "mount",
-        &[
-            "-t",
-            "9p",
-            "-o",
-            "trans=virtio,version=9p2000.L,msize=512000,cache=loose",
-            "host",
-            DEFAULT_HOST_MOUNT,
-        ],
-    );
+    // Prefer VirtIO-FS (FUSE v7) for 5-10x faster host I/O; fall back to VirtIO-9P if unavailable.
+    let virtiofs_ok = Command::new("mount")
+        .args(["-t", "virtiofs", "host", DEFAULT_HOST_MOUNT])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !virtiofs_ok {
+        run_best_effort(
+            "mount",
+            &[
+                "-t",
+                "9p",
+                "-o",
+                "trans=virtio,version=9p2000.L,msize=512000,cache=loose",
+                "host",
+                DEFAULT_HOST_MOUNT,
+            ],
+        );
+    }
 
     maybe_self_update_from_host();
 

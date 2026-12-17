@@ -741,6 +741,8 @@ impl VmLauncher for VmmCliLauncher {
             }
         }
         if let Some(share) = cfg.share_dir.as_ref() {
+            cmd.arg("--virtiofs")
+                .arg(format!("host:{}", share.display()));
             cmd.arg("--share").arg(format!("host:{}", share.display()));
             if let Some(u) = cfg.guest_user.as_ref()
                 && u.remap_share_root
