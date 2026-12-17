@@ -540,7 +540,26 @@ public:
 
     void Draw(BRect updateRect) override {
         if (bitmap_ != nullptr) {
-            DrawBitmap(bitmap_, updateRect, updateRect);
+            BRect bmp_bounds = bitmap_->Bounds();
+            BRect draw_rect = updateRect & bmp_bounds;
+            if (draw_rect.IsValid()) {
+                DrawBitmap(bitmap_, draw_rect, draw_rect);
+            }
+            // Fill any exposed right/bottom strips when the host window is resized faster
+            // than the Linux client commits a matching buffer (prevents trailing window borders).
+            SetHighColor(32, 32, 36);
+            if (updateRect.right > bmp_bounds.right) {
+                BRect right_strip(std::max(updateRect.left, bmp_bounds.right + 1.0f),
+                                  updateRect.top, updateRect.right, updateRect.bottom);
+                if (right_strip.IsValid()) FillRect(right_strip);
+            }
+            if (updateRect.bottom > bmp_bounds.bottom) {
+                BRect bottom_strip(updateRect.left,
+                                   std::max(updateRect.top, bmp_bounds.bottom + 1.0f),
+                                   std::min(updateRect.right, bmp_bounds.right),
+                                   updateRect.bottom);
+                if (bottom_strip.IsValid()) FillRect(bottom_strip);
+            }
         } else {
             SetHighColor(32, 32, 36);
             FillRect(updateRect);
