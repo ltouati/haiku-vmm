@@ -25,6 +25,11 @@ pub struct Machine<B: HypervisorBackend> {
 
 impl<B: HypervisorBackend> Drop for Machine<B> {
     fn drop(&mut self) {
+        // Break the IoManager <-> PciHost Arc cycle and drop/join all VirtIO worker
+        // threads BEFORE destroying the NVMM machine or unmapping `mapped_guest_mem`.
+        if let Ok(mut mgr) = self.device_mgr.write() {
+            *mgr = IoManager::new();
+        }
         unsafe { self.backend.machine_destroy(self.raw.get_mut()) };
     }
 }
