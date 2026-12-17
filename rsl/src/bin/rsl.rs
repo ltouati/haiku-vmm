@@ -1362,8 +1362,20 @@ fn cmd_install_app(sock: &Path, app: &str, deskbar_dir: &Path, menu: &str) -> Ex
             format!(
                 "set -e; export DEBIAN_FRONTEND=noninteractive; \
                  echo 'Updating package lists...'; {apt} update; \
-                 echo 'Installing Firefox...'; \
-                 {apt} install -y firefox || {apt} install -y firefox-esr"
+                 echo 'Installing prerequisites...'; {apt} install -y curl gpg ca-certificates; \
+                 if grep -qi ubuntu /etc/os-release 2>/dev/null; then \
+                   echo 'Configuring official Mozilla APT repository (bypassing Ubuntu snap stub)...'; \
+                   install -d -m 0755 /etc/apt/keyrings; \
+                   curl -fsSL https://packages.mozilla.org/apt/repo-signing-key.gpg -o /etc/apt/keyrings/packages.mozilla.org.asc; \
+                   printf 'Types: deb\\nURIs: https://packages.mozilla.org/apt\\nSuites: mozilla\\nComponents: main\\nSigned-By: /etc/apt/keyrings/packages.mozilla.org.asc\\n' > /etc/apt/sources.list.d/mozilla.sources; \
+                   printf 'Package: *\\nPin: origin packages.mozilla.org\\nPin-Priority: 1000\\n' > /etc/apt/preferences.d/mozilla; \
+                   {apt} update; \
+                   echo 'Installing Firefox (.deb)...'; \
+                   {apt} install -y --allow-downgrades firefox; \
+                 else \
+                   echo 'Installing Firefox...'; \
+                   {apt} install -y firefox-esr || {apt} install -y firefox; \
+                 fi"
             ),
         ),
         "dev-tools" => (
@@ -1414,9 +1426,11 @@ fn cmd_install_app(sock: &Path, app: &str, deskbar_dir: &Path, menu: &str) -> Ex
     match client_exec_to_writer(sock, req, &[], &mut tee) {
         Ok((0, _, _)) => {
             if needs_gui {
-                append_provision_log("[3/3] Syncing Deskbar shortcuts (Applications -> Linux Apps)...");
-                if let Ok(files) = fetch_guest_desktop_files(sock) {
-                    let _ = sync_desktop_entries(
+                append_provision_log(&format!(
+                    "[3/3] Syncing Deskbar shortcuts (Applications -> {menu})..."
+                ));
+                if let Ok(files) = fetch_guest_desktop_files(sock)
+                    && let Ok((created, _)) = sync_desktop_entries(
                         deskbar_dir,
                         menu,
                         &resolve_self_bin(),
@@ -1424,7 +1438,11 @@ fn cmd_install_app(sock: &Path, app: &str, deskbar_dir: &Path, menu: &str) -> Ex
                         Path::new(DEFAULT_DAEMON_AUTOSTART_SCRIPT),
                         &files,
                         false,
-                    );
+                    )
+                {
+                    append_provision_log(&format!(
+                        "Deskbar sync: {created} shortcut(s) ready in Applications -> {menu}"
+                    ));
                 }
             }
             let done = format!("Installed '{app}' successfully.");

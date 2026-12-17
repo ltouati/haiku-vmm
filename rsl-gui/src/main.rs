@@ -395,7 +395,7 @@ fn run_platform(cli: CliArgs) {
                                     "Installed dev-tools in Linux VM.".into()
                                 }
                                 "install_app" => {
-                                    format!("Installed {arg_name} — check Deskbar → Applications → Linux Apps.")
+                                    format!("Installed {arg_name} — check Deskbar → Applications → Linux.")
                                 }
                                 "add_distro" => {
                                     format!("Added '{arg_name}' distribution — select it in the dropdown.")
