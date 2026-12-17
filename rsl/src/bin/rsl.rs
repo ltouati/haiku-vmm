@@ -485,6 +485,11 @@ fn cmd_install_distro(args: &Args, kind: &str) -> ExitCode {
         }
     };
     let disk_path = managed_disk_path(&cfg_dir, &name);
+    let log_path = cfg_dir.join("provision.log");
+    append_provision_log(&format!(
+        "=== rsl --install {kind} (as '{name}', {} GiB thin QCOW2) ===",
+        args.disk_size_gb
+    ));
     let prov = ProvisionConfig {
         vmm_cli: discover_sibling_or_system("vmm-cli"),
         kernel,
@@ -498,7 +503,7 @@ fn cmd_install_distro(args: &Args, kind: &str) -> ExitCode {
         wl_demo: None,
         import_raw: None,
         cache_dir: PathBuf::from(DEFAULT_CACHE_DIR),
-        log_file: None,
+        log_file: Some(log_path),
     };
     println!(
         "Installing '{}' ({}) into {} ({} GiB thin QCOW2)...",
@@ -508,9 +513,11 @@ fn cmd_install_distro(args: &Args, kind: &str) -> ExitCode {
         args.disk_size_gb
     );
     if let Err(e) = ensure_disk_provisioned(&prov) {
+        append_provision_log(&format!("rsl --install failed: {e}"));
         eprintln!("rsl --install failed: {e}");
         return ExitCode::from(1);
     }
+    append_provision_log(&format!("Distribution '{name}' ({kind}) installed successfully."));
     let mut entry = DistroEntry::new_managed(&cfg_dir, &name, &distro.as_str());
     entry.disk_path = disk_path;
     entry.disk_size_gb = args.disk_size_gb;
@@ -1223,6 +1230,54 @@ fn ensure_distro_stopped_for_snapshot(sock: &Path, distro: &str) -> anyhow::Resu
     anyhow::bail!("timed out waiting for '{distro}' VM to stop cleanly");
 }
 
+fn append_provision_log(line: &str) {
+    use std::io::Write;
+    let cfg_dir = default_config_dir();
+    let _ = fs::create_dir_all(&cfg_dir);
+    let log_path = cfg_dir.join("provision.log");
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+        let _ = writeln!(f, "{line}");
+        let _ = f.flush();
+    }
+}
+
+struct ProvisionTeeWriter {
+    file: Option<fs::File>,
+}
+
+impl ProvisionTeeWriter {
+    fn open() -> Self {
+        let cfg_dir = default_config_dir();
+        let _ = fs::create_dir_all(&cfg_dir);
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(cfg_dir.join("provision.log"))
+            .ok();
+        Self { file }
+    }
+}
+
+impl std::io::Write for ProvisionTeeWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = std::io::stdout().write_all(buf);
+        let _ = std::io::stdout().flush();
+        if let Some(ref mut f) = self.file {
+            let _ = f.write_all(buf);
+            let _ = f.flush();
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let _ = std::io::stdout().flush();
+        if let Some(ref mut f) = self.file {
+            let _ = f.flush();
+        }
+        Ok(())
+    }
+}
+
 fn cmd_compact_disk(sock: &Path, distro_arg: Option<&str>) -> ExitCode {
     let cfg_dir = default_config_dir();
     let disk_path = resolve_snapshot_target(&cfg_dir, distro_arg)
@@ -1232,6 +1287,7 @@ fn cmd_compact_disk(sock: &Path, distro_arg: Option<&str>) -> ExitCode {
         .as_ref()
         .and_then(|p| fs::metadata(p).ok())
         .map(|m| m.len() / (1024 * 1024));
+    append_provision_log("=== rsl --compact (fstrim -v /) ===");
     let req = ExecRequest {
         argv: vec!["/bin/sh".into(), "-c".into(), "fstrim -v /".into()],
         env: vec![("RSL_RUN_USER".into(), "root".into())],
@@ -1243,55 +1299,81 @@ fn cmd_compact_disk(sock: &Path, distro_arg: Option<&str>) -> ExitCode {
             let trimmed = String::from_utf8_lossy(&stdout);
             if !trimmed.trim().is_empty() {
                 print!("{trimmed}");
+                append_provision_log(trimmed.trim());
             }
             let after_mib = disk_path
                 .as_ref()
                 .and_then(|p| fs::metadata(p).ok())
                 .map(|m| m.len() / (1024 * 1024));
             if let (Some(b), Some(a)) = (before_mib, after_mib) {
-                println!("Disk image: {b} MiB -> {a} MiB");
+                let summary = format!("Disk image: {b} MiB -> {a} MiB");
+                println!("{summary}");
+                append_provision_log(&summary);
             }
             ExitCode::SUCCESS
         }
         Ok((code, _, stderr)) => {
-            eprintln!(
+            let msg = format!(
                 "rsl --compact failed (exit {code}): {}",
                 String::from_utf8_lossy(&stderr).trim()
             );
+            eprintln!("{msg}");
+            append_provision_log(&msg);
             ExitCode::from(1)
         }
         Err(e) => {
-            eprintln!("rsl --compact failed: {e}");
+            let msg = format!("rsl --compact failed: {e}");
+            eprintln!("{msg}");
+            append_provision_log(&msg);
             ExitCode::from(1)
         }
     }
 }
 
 fn cmd_install_app(sock: &Path, app: &str, deskbar_dir: &Path, menu: &str) -> ExitCode {
-    let (needs_gui, script): (bool, &str) = match app {
+    let apt = "apt-get -o DPkg::Lock::Timeout=60";
+    let (needs_gui, script): (bool, String) = match app {
         "chrome" => (
             true,
-            "set -e; export DEBIAN_FRONTEND=noninteractive; apt-get update -qq; \
-             apt-get install -y -qq curl gnupg ca-certificates; \
-             curl -fsSL https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -o /tmp/chrome.deb; \
-             apt-get install -y -qq /tmp/chrome.deb; rm -f /tmp/chrome.deb",
+            format!(
+                "set -e; export DEBIAN_FRONTEND=noninteractive; \
+                 echo 'Updating package lists...'; {apt} update; \
+                 echo 'Installing prerequisites...'; {apt} install -y curl gnupg ca-certificates; \
+                 echo 'Downloading Google Chrome...'; \
+                 curl -fsSL https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -o /tmp/chrome.deb; \
+                 echo 'Installing Google Chrome package...'; \
+                 {apt} install -y /tmp/chrome.deb; rm -f /tmp/chrome.deb"
+            ),
         ),
         "vscode" => (
             true,
-            "set -e; export DEBIAN_FRONTEND=noninteractive; apt-get update -qq; \
-             apt-get install -y -qq curl gpg ca-certificates; \
-             curl -fsSL 'https://code.visualstudio.com/sha/download?build=stable&os=linux-deb-x64' -o /tmp/vscode.deb; \
-             apt-get install -y -qq /tmp/vscode.deb; rm -f /tmp/vscode.deb",
+            format!(
+                "set -e; export DEBIAN_FRONTEND=noninteractive; \
+                 echo 'Updating package lists...'; {apt} update; \
+                 echo 'Installing prerequisites...'; {apt} install -y curl gpg ca-certificates; \
+                 echo 'Downloading Visual Studio Code...'; \
+                 curl -fsSL 'https://code.visualstudio.com/sha/download?build=stable&os=linux-deb-x64' -o /tmp/vscode.deb; \
+                 echo 'Installing Visual Studio Code package...'; \
+                 {apt} install -y /tmp/vscode.deb; rm -f /tmp/vscode.deb"
+            ),
         ),
         "firefox" => (
             true,
-            "set -e; export DEBIAN_FRONTEND=noninteractive; apt-get update -qq; \
-             apt-get install -y -qq firefox || apt-get install -y -qq firefox-esr",
+            format!(
+                "set -e; export DEBIAN_FRONTEND=noninteractive; \
+                 echo 'Updating package lists...'; {apt} update; \
+                 echo 'Installing Firefox...'; \
+                 {apt} install -y firefox || {apt} install -y firefox-esr"
+            ),
         ),
         "dev-tools" => (
             false,
-            "set -e; export DEBIAN_FRONTEND=noninteractive; apt-get update -qq; \
-             apt-get install -y -qq build-essential git curl wget ripgrep fd-find jq tmux htop python3 python3-pip",
+            format!(
+                "set -e; export DEBIAN_FRONTEND=noninteractive; \
+                 echo 'Updating package lists...'; {apt} update; \
+                 echo 'Installing dev-tools packages...'; \
+                 {apt} install -y build-essential git curl wget ripgrep fd-find jq tmux htop python3 python3-pip"
+            ),
         ),
         other => {
             eprintln!(
@@ -1301,65 +1383,70 @@ fn cmd_install_app(sock: &Path, app: &str, deskbar_dir: &Path, menu: &str) -> Ex
         }
     };
 
-    let log_path = default_config_dir().join("provision.log");
-    let log_append = |line: &str| {
-        use std::io::Write;
-        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&log_path) {
-            let _ = writeln!(f, "{line}");
-        }
-    };
-    log_append(&format!("=== rsl --install-app {app} ==="));
+    append_provision_log(&format!("=== rsl --install-app {app} ==="));
 
     if needs_gui
         && let Ok(status) = client_vm_control(sock, VmControlAction::Status)
     {
         let mut cfg = status.config;
         if !cfg.enable_gui || !cfg.enable_audio {
+            append_provision_log("[1/3] Enabling GUI window bridge & audio and restarting VM...");
             cfg.enable_gui = true;
             cfg.enable_audio = true;
             let _ = client_vm_set_config(sock, cfg, true);
         }
     }
 
-    println!("Installing '{app}' inside Linux VM...");
+    let step_msg = format!("[2/3] Installing '{app}' inside Linux VM (streaming apt output)...");
+    println!("{step_msg}");
+    append_provision_log(&step_msg);
+
+    // Redirect stderr into stdout so `client_exec_to_writer` streams every progress & error line
+    // into `provision.log` in real time instead of buffering until exit.
+    let wrapped = format!("( {script} ) 2>&1");
     let req = ExecRequest {
-        argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+        argv: vec!["/bin/sh".into(), "-c".into(), wrapped],
         env: vec![("RSL_RUN_USER".into(), "root".into())],
         cwd: "/".into(),
         pty: None,
     };
-    match client_exec_buffered(sock, req, &[]) {
+    let mut tee = ProvisionTeeWriter::open();
+    match client_exec_to_writer(sock, req, &[], &mut tee) {
         Ok((0, _, _)) => {
-            println!("Installed '{app}' successfully.");
-            log_append(&format!("Installed '{app}' successfully."));
-            if needs_gui
-                && let Ok(files) = fetch_guest_desktop_files(sock)
-            {
-                let _ = sync_desktop_entries(
-                    deskbar_dir,
-                    menu,
-                    &resolve_self_bin(),
-                    sock,
-                    Path::new(DEFAULT_DAEMON_AUTOSTART_SCRIPT),
-                    &files,
-                    false,
-                );
+            if needs_gui {
+                append_provision_log("[3/3] Syncing Deskbar shortcuts (Applications -> Linux Apps)...");
+                if let Ok(files) = fetch_guest_desktop_files(sock) {
+                    let _ = sync_desktop_entries(
+                        deskbar_dir,
+                        menu,
+                        &resolve_self_bin(),
+                        sock,
+                        Path::new(DEFAULT_DAEMON_AUTOSTART_SCRIPT),
+                        &files,
+                        false,
+                    );
+                }
             }
+            let done = format!("Installed '{app}' successfully.");
+            println!("{done}");
+            append_provision_log(&done);
             ExitCode::SUCCESS
         }
         Ok((code, _, stderr)) => {
-            let msg = format!(
-                "rsl --install-app {app} failed (exit {code}): {}",
-                String::from_utf8_lossy(&stderr).trim()
-            );
+            let err_tail = String::from_utf8_lossy(&stderr);
+            let msg = if err_tail.trim().is_empty() {
+                format!("rsl --install-app {app} failed (exit {code}) — see Logs tab")
+            } else {
+                format!("rsl --install-app {app} failed (exit {code}): {}", err_tail.trim())
+            };
             eprintln!("{msg}");
-            log_append(&msg);
+            append_provision_log(&msg);
             ExitCode::from(1)
         }
         Err(e) => {
             let msg = format!("rsl --install-app {app} failed: {e}");
             eprintln!("{msg}");
-            log_append(&msg);
+            append_provision_log(&msg);
             ExitCode::from(1)
         }
     }
@@ -1407,20 +1494,25 @@ fn cmd_create_snapshot(sock: &Path, distro_arg: Option<&str>, snap_name: &str) -
         eprintln!("rsl --snapshot failed: {e}");
         return ExitCode::from(1);
     }
+    append_provision_log(&format!("=== rsl --snapshot {snap_name} ({distro}) ==="));
     match create_snapshot(&cfg_dir, &distro, &disk_path, snap_name, false) {
         Ok(info) => {
             let mib = (info.size_bytes as f64) / (1024.0 * 1024.0);
-            println!(
+            let msg = format!(
                 "Saved snapshot '{}' for '{}' ({:.1} MiB) -> {}",
                 info.name,
                 distro,
                 mib,
                 info.path.display()
             );
+            println!("{msg}");
+            append_provision_log(&msg);
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("rsl --snapshot failed: {e}");
+            let msg = format!("rsl --snapshot failed: {e}");
+            eprintln!("{msg}");
+            append_provision_log(&msg);
             ExitCode::from(1)
         }
     }
@@ -1439,20 +1531,25 @@ fn cmd_restore_snapshot(sock: &Path, distro_arg: Option<&str>, snap_name: &str) 
         eprintln!("rsl --restore failed: {e}");
         return ExitCode::from(1);
     }
+    append_provision_log(&format!("=== rsl --restore {snap_name} ({distro}) ==="));
     match restore_snapshot(&cfg_dir, &distro, &disk_path, snap_name) {
         Ok(bytes) => {
             let mib = (bytes as f64) / (1024.0 * 1024.0);
-            println!(
+            let msg = format!(
                 "Restored snapshot '{}' for '{}' ({:.1} MiB) -> {}",
                 snap_name,
                 distro,
                 mib,
                 disk_path.display()
             );
+            println!("{msg}");
+            append_provision_log(&msg);
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("rsl --restore failed: {e}");
+            let msg = format!("rsl --restore failed: {e}");
+            eprintln!("{msg}");
+            append_provision_log(&msg);
             ExitCode::from(1)
         }
     }
@@ -1469,11 +1566,15 @@ fn cmd_delete_snapshot(distro_arg: Option<&str>, snap_name: &str) -> ExitCode {
     };
     match delete_snapshot(&cfg_dir, &distro, snap_name) {
         Ok(()) => {
-            println!("Deleted snapshot '{snap_name}' for '{distro}'");
+            let msg = format!("Deleted snapshot '{snap_name}' for '{distro}'");
+            println!("{msg}");
+            append_provision_log(&msg);
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("rsl --delete-snapshot failed: {e}");
+            let msg = format!("rsl --delete-snapshot failed: {e}");
+            eprintln!("{msg}");
+            append_provision_log(&msg);
             ExitCode::from(1)
         }
     }

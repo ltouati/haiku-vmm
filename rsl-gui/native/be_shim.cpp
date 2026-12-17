@@ -27,6 +27,7 @@
 #include <Message.h>
 #include <Messenger.h>
 #include <Mime.h>
+#include <Notification.h>
 #include <OS.h>
 #include <PopUpMenu.h>
 #include <Roster.h>
@@ -199,6 +200,7 @@ constexpr uint32_t kMsgPopCompactDisk = 'PCmp';
 constexpr uint32_t kMsgPopOpenTerm = 'PTrm';
 constexpr uint32_t kMsgPopLogsRefresh = 'PLRf';
 constexpr uint32_t kMsgPopInstallApp = 'PIns';
+constexpr uint32_t kMsgPopActivity = 'PAct';
 
 struct WindowIconData {
     int32_t width = 0;
@@ -773,13 +775,15 @@ private:
 class ConfigPopupWindow : public BWindow {
 public:
     ConfigPopupWindow(ShimApp* app, BeCallbacks cb, const OwnedVmStatus& initial,
-                      BPoint anchorPt)
+                      BPoint anchorPt, bool initial_cli_busy,
+                      const std::string& initial_activity)
         : BWindow(BRect(100, 100, 520, 480), "RSL Linux VM",
                   B_TITLED_WINDOW_LOOK, B_NORMAL_WINDOW_FEEL,
                   B_NOT_RESIZABLE | B_NOT_ZOOMABLE | B_AUTO_UPDATE_SIZE_LIMITS
                       | B_ASYNCHRONOUS_CONTROLS | B_CLOSE_ON_ESCAPE),
           app_(app),
-          cb_(cb) {
+          cb_(cb),
+          cli_busy_(initial_cli_busy) {
         // Query host RAM and CPU limits for safe slider bounds.
         system_info sys{};
         max_mem_mib_ = 8192;
@@ -936,7 +940,7 @@ public:
         snaps_tab->SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
         disk_usage_view_ = new BStringView("disk_usage", "Disk image: —");
         disk_usage_view_->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, B_SIZE_UNSET));
-        auto* compact_btn = new BButton("compact_disk", "Compact disk", new BMessage(kMsgPopCompactDisk));
+        compact_btn_ = new BButton("compact_disk", "Compact disk", new BMessage(kMsgPopCompactDisk));
         snap_name_ctrl_ = new BTextControl("snap_name", "New snapshot:", "", nullptr);
         snap_create_btn_ = new BButton("snap_create", "Create", new BMessage(kMsgPopSnapCreate));
         snap_list_ = new BListView("snap_list", B_SINGLE_SELECTION_LIST);
@@ -950,7 +954,7 @@ public:
             .SetInsets(pad)
             .AddGroup(B_HORIZONTAL, pad * 0.5f)
                 .Add(disk_usage_view_, 1.0f)
-                .Add(compact_btn)
+                .Add(compact_btn_)
             .End()
             .AddGroup(B_HORIZONTAL, pad * 0.5f)
                 .Add(snap_name_ctrl_, 1.0f)
@@ -982,11 +986,17 @@ public:
                 .Add(logs_refresh_btn)
             .End();
 
-        auto* tab_view = new BTabView("rsl_tabs", B_WIDTH_FROM_LABEL);
-        tab_view->AddTab(config_tab);
-        tab_view->AddTab(routes_tab);
-        tab_view->AddTab(snaps_tab);
-        tab_view->AddTab(logs_tab);
+        tab_view_ = new BTabView("rsl_tabs", B_WIDTH_FROM_LABEL);
+        tab_view_->AddTab(config_tab);
+        tab_view_->AddTab(routes_tab);
+        tab_view_->AddTab(snaps_tab);
+        tab_view_->AddTab(logs_tab);
+
+        // Persistent global activity banner visible across all tabs (never overwritten by
+        // periodic CPU/RAM telemetry updates).
+        activity_view_ = new BStringView("activity", initial_activity.c_str());
+        activity_view_->SetFont(be_bold_font);
+        activity_view_->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, B_SIZE_UNSET));
 
         auto* open_term_btn = new BButton("open_term", "Open Terminal", new BMessage(kMsgPopOpenTerm));
         auto* apps_menu = new BPopUpMenu("Install App", false, false);
@@ -996,7 +1006,7 @@ public:
             apps_menu->AddItem(new BMenuItem(app, m));
         }
         apps_menu->SetTargetForItems(this);
-        auto* apps_field = new BMenuField("install_app", nullptr, apps_menu);
+        apps_field_ = new BMenuField("install_app", nullptr, apps_menu);
 
         BLayoutBuilder::Group<>(this, B_VERTICAL, pad)
             .SetInsets(B_USE_WINDOW_INSETS)
@@ -1008,16 +1018,18 @@ public:
                 .End()
                 .AddGlue()
             .End()
-            .Add(tab_view, 1.0f)
+            .Add(activity_view_)
+            .Add(tab_view_, 1.0f)
             .AddGroup(B_HORIZONTAL, pad * 0.7f)
                 .Add(open_term_btn)
-                .Add(apps_field)
+                .Add(apps_field_)
                 .AddGlue()
                 .Add(close_btn_)
             .End();
 
         routes_list_->SetTarget(this);
         ApplyStatus(initial, true);
+        SyncCliControlsEnabled();
         PositionNearAnchor(anchorPt);
     }
 
@@ -1036,11 +1048,12 @@ public:
         status_view_->SetText(status_txt.String());
 
         bool busy = !st.busy_msg.empty();
-        RebuildDistroMenu(st.active_distro, st.available_distros, busy);
+        RebuildDistroMenu(st.active_distro, st.available_distros, busy || cli_busy_);
         RebuildRoutesList(st.routes_spec);
         RefreshSnapshotsList(st.active_distro);
         RefreshDiskUsage(st.disk_path);
         RefreshLogsView();
+        SyncCliControlsEnabled();
         start_btn_->SetEnabled(!busy && st.state == kVmStateStopped);
         pause_btn_->SetLabel(st.state == kVmStatePaused ? "Resume" : "Pause");
         pause_btn_->SetEnabled(!busy && st.state != kVmStateStopped);
@@ -1143,44 +1156,83 @@ public:
                 const char* kind = nullptr;
                 if (msg->FindString("kind", &kind) == B_OK && kind != nullptr && kind[0] != '\0'
                     && cb_.on_rsl_cli_action != nullptr) {
-                    notice_view_->SetText("Adding distribution in background...");
+                    if (cli_busy_) {
+                        ApplyActivity(true, "Another task is already running — see Logs tab.", 3);
+                        return;
+                    }
+                    BString note;
+                    note.SetToFormat("Adding %s distribution... (see Logs tab)", kind);
+                    ApplyActivity(true, note.String(), 3);
                     cb_.on_rsl_cli_action(cb_.user_data, "add_distro", kind);
                 }
                 return;
             }
             case kMsgPopSnapCreate: {
                 if (snap_name_ctrl_ != nullptr && cb_.on_rsl_cli_action != nullptr) {
-                    const char* name = snap_name_ctrl_->Text();
-                    if (name != nullptr && name[0] != '\0') {
-                        notice_view_->SetText("Creating snapshot...");
-                        cb_.on_rsl_cli_action(cb_.user_data, "snap_create", name);
-                        snap_name_ctrl_->SetText("");
+                    if (cli_busy_) {
+                        ApplyActivity(true, "Another task is already running — please wait.", -1);
+                        return;
                     }
+                    const char* raw_name = snap_name_ctrl_->Text();
+                    std::string name = raw_name != nullptr ? raw_name : "";
+                    while (!name.empty() && (name.front() == ' ' || name.front() == '\t')) {
+                        name.erase(name.begin());
+                    }
+                    while (!name.empty() && (name.back() == ' ' || name.back() == '\t')) {
+                        name.pop_back();
+                    }
+                    if (name.empty()) {
+                        ApplyActivity(false, "Enter a snapshot name first (e.g. clean-install).", -1);
+                        return;
+                    }
+                    if (!IsValidCliToken(name)) {
+                        ApplyActivity(false, "Invalid snapshot name — use letters, digits, '-', '_' or '.'.", -1);
+                        return;
+                    }
+                    BString note;
+                    note.SetToFormat("Creating snapshot '%s'...", name.c_str());
+                    ApplyActivity(true, note.String(), -1);
+                    cb_.on_rsl_cli_action(cb_.user_data, "snap_create", name.c_str());
+                    snap_name_ctrl_->SetText("");
                 }
                 return;
             }
             case kMsgPopSnapRestore: {
                 if (snap_list_ != nullptr && cb_.on_rsl_cli_action != nullptr) {
+                    if (cli_busy_) {
+                        ApplyActivity(true, "Another task is already running — please wait.", -1);
+                        return;
+                    }
                     int32 sel = snap_list_->CurrentSelection();
                     if (sel >= 0 && static_cast<size_t>(sel) < snap_names_.size()
                         && !snap_names_[static_cast<size_t>(sel)].empty()) {
-                        notice_view_->SetText("Restoring snapshot...");
-                        cb_.on_rsl_cli_action(
-                            cb_.user_data, "snap_restore",
-                            snap_names_[static_cast<size_t>(sel)].c_str());
+                        const std::string& sname = snap_names_[static_cast<size_t>(sel)];
+                        BString note;
+                        note.SetToFormat("Restoring snapshot '%s'...", sname.c_str());
+                        ApplyActivity(true, note.String(), -1);
+                        cb_.on_rsl_cli_action(cb_.user_data, "snap_restore", sname.c_str());
+                    } else {
+                        ApplyActivity(false, "Select a snapshot from the list first.", -1);
                     }
                 }
                 return;
             }
             case kMsgPopSnapDelete: {
                 if (snap_list_ != nullptr && cb_.on_rsl_cli_action != nullptr) {
+                    if (cli_busy_) {
+                        ApplyActivity(true, "Another task is already running — please wait.", -1);
+                        return;
+                    }
                     int32 sel = snap_list_->CurrentSelection();
                     if (sel >= 0 && static_cast<size_t>(sel) < snap_names_.size()
                         && !snap_names_[static_cast<size_t>(sel)].empty()) {
-                        notice_view_->SetText("Deleting snapshot...");
-                        cb_.on_rsl_cli_action(
-                            cb_.user_data, "snap_delete",
-                            snap_names_[static_cast<size_t>(sel)].c_str());
+                        const std::string& sname = snap_names_[static_cast<size_t>(sel)];
+                        BString note;
+                        note.SetToFormat("Deleting snapshot '%s'...", sname.c_str());
+                        ApplyActivity(true, note.String(), -1);
+                        cb_.on_rsl_cli_action(cb_.user_data, "snap_delete", sname.c_str());
+                    } else {
+                        ApplyActivity(false, "Select a snapshot from the list first.", -1);
                     }
                 }
                 return;
@@ -1189,17 +1241,27 @@ public:
                 last_snap_distro_.clear();
                 RefreshSnapshotsList(current_.active_distro);
                 RefreshDiskUsage(current_.disk_path);
+                if (!cli_busy_) {
+                    ApplyActivity(false, "Snapshots & disk usage refreshed.", -1);
+                }
                 return;
             }
             case kMsgPopCompactDisk: {
                 if (cb_.on_rsl_cli_action != nullptr) {
-                    notice_view_->SetText("Compacting VM disk (fstrim)...");
+                    if (cli_busy_) {
+                        ApplyActivity(true, "Another task is already running — please wait.", -1);
+                        return;
+                    }
+                    ApplyActivity(true, "Compacting VM disk (fstrim)...", -1);
                     cb_.on_rsl_cli_action(cb_.user_data, "compact", "root");
                 }
                 return;
             }
             case kMsgPopOpenTerm: {
                 if (cb_.on_rsl_cli_action != nullptr) {
+                    if (!cli_busy_) {
+                        ApplyActivity(false, "Opening RSL Terminal...", -1);
+                    }
                     cb_.on_rsl_cli_action(cb_.user_data, "open_terminal", "rsl");
                 }
                 return;
@@ -1213,11 +1275,28 @@ public:
                 const char* app = nullptr;
                 if (msg->FindString("app", &app) == B_OK && app != nullptr && app[0] != '\0'
                     && cb_.on_rsl_cli_action != nullptr) {
+                    if (cli_busy_) {
+                        ApplyActivity(true, "Another task is already running — see Logs tab.", 3);
+                        return;
+                    }
                     BString note;
-                    note.SetToFormat("Installing %s in background (see Logs tab)...", app);
-                    notice_view_->SetText(note.String());
+                    note.SetToFormat("Installing %s... (live output in Logs tab)", app);
+                    ApplyActivity(true, note.String(), 3);
                     cb_.on_rsl_cli_action(cb_.user_data, "install_app", app);
                 }
+                return;
+            }
+            case kMsgPopActivity: {
+                bool busy = false;
+                msg->FindBool("busy", &busy);
+                const char* txt = nullptr;
+                std::string text;
+                if (msg->FindString("text", &txt) == B_OK && txt != nullptr) {
+                    text = txt;
+                }
+                int32 switch_tab = -1;
+                msg->FindInt32("switch_tab", &switch_tab);
+                ApplyActivity(busy, text, switch_tab);
                 return;
             }
             case kMsgPopRouteClicked: {
@@ -1226,6 +1305,11 @@ public:
                     if (sel >= 0 && static_cast<size_t>(sel) < route_urls_.size()) {
                         const std::string& url = route_urls_[static_cast<size_t>(sel)];
                         if (!url.empty() && cb_.on_open_url != nullptr) {
+                            if (!cli_busy_) {
+                                BString note;
+                                note.SetToFormat("Opening %s in browser...", url.c_str());
+                                ApplyActivity(false, note.String(), -1);
+                            }
                             cb_.on_open_url(cb_.user_data, url.c_str());
                         }
                     }
@@ -1534,22 +1618,81 @@ private:
         }
     }
 
+    static bool IsValidCliToken(const std::string& s) {
+        if (s.empty() || s.size() > 64 || s[0] == '.' || s.find("..") != std::string::npos) {
+            return false;
+        }
+        for (unsigned char c : s) {
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+                  || c == '-' || c == '_' || c == '.')) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void SyncCliControlsEnabled() {
+        bool vm_busy = !current_.busy_msg.empty();
+        bool locked = vm_busy || cli_busy_;
+        if (apps_field_ != nullptr) apps_field_->SetEnabled(!cli_busy_);
+        if (compact_btn_ != nullptr) compact_btn_->SetEnabled(!locked);
+        if (snap_create_btn_ != nullptr) snap_create_btn_->SetEnabled(!locked);
+        if (snap_restore_btn_ != nullptr) snap_restore_btn_->SetEnabled(!locked);
+        if (snap_delete_btn_ != nullptr) snap_delete_btn_->SetEnabled(!locked);
+        if (distro_field_ != nullptr) {
+            distro_field_->SetEnabled(!locked && !current_.available_distros.empty());
+        }
+    }
+
+    void ApplyActivity(bool busy, const std::string& text, int32_t switch_tab) {
+        cli_busy_ = busy;
+        if (activity_view_ != nullptr) {
+            activity_view_->SetText(text.c_str());
+        }
+        SyncCliControlsEnabled();
+        if (switch_tab >= 0 && tab_view_ != nullptr && switch_tab < tab_view_->CountTabs()) {
+            tab_view_->Select(switch_tab);
+        }
+        last_snap_distro_.clear();
+        RefreshSnapshotsList(current_.active_distro);
+        RefreshDiskUsage(current_.disk_path);
+        RefreshLogsView();
+    }
+
     void RefreshLogsView() {
         if (logs_view_ == nullptr) return;
         std::string text;
         if (FILE* f = fopen("/boot/home/config/settings/rsl/provision.log", "rb")) {
-            char buf[8192];
-            size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+            constexpr long kMaxTailBytes = 16384;
+            bool truncated = false;
+            if (fseek(f, 0, SEEK_END) == 0) {
+                long sz = ftell(f);
+                if (sz > kMaxTailBytes) {
+                    fseek(f, -kMaxTailBytes, SEEK_END);
+                    truncated = true;
+                } else {
+                    fseek(f, 0, SEEK_SET);
+                }
+            }
+            char buf[kMaxTailBytes + 1];
+            size_t n = fread(buf, 1, kMaxTailBytes, f);
             buf[n] = '\0';
             text.assign(buf, n);
             fclose(f);
+            if (truncated) {
+                size_t nl = text.find('\n');
+                if (nl != std::string::npos && nl + 1 < text.size()) {
+                    text.erase(0, nl + 1);
+                }
+            }
         }
         if (text.empty()) {
-            text = "No provisioning logs yet — start the VM or toggle a feature to see live output.";
+            text = "No provisioning logs yet — start the VM, toggle a feature, or install an app to see live output.";
         }
         if (text != last_logs_text_) {
             last_logs_text_ = text;
             logs_view_->SetText(text.c_str());
+            logs_view_->ScrollToOffset(logs_view_->TextLength());
         }
     }
 
@@ -1591,6 +1734,11 @@ private:
 
     RslIconView* icon_view_ = nullptr;
     BStringView* status_view_ = nullptr;
+    BStringView* activity_view_ = nullptr;
+    BTabView* tab_view_ = nullptr;
+    BButton* compact_btn_ = nullptr;
+    BMenuField* apps_field_ = nullptr;
+    bool cli_busy_ = false;
     BPopUpMenu* distro_menu_ = nullptr;
     BMenuField* distro_field_ = nullptr;
     std::string last_active_distro_;
@@ -1837,7 +1985,16 @@ public:
             return;
         }
 
-        auto* popup = new ConfigPopupWindow(this, cb_, snap, BPoint(screen_x, screen_y));
+        bool init_cli_busy = false;
+        std::string init_activity;
+        {
+            std::lock_guard<std::mutex> lock(popup_mu_);
+            init_cli_busy = last_activity_busy_;
+            init_activity = last_activity_msg_;
+        }
+
+        auto* popup = new ConfigPopupWindow(this, cb_, snap, BPoint(screen_x, screen_y),
+                                            init_cli_busy, init_activity);
         {
             std::lock_guard<std::mutex> lock(popup_mu_);
             config_popup_ = popup;
@@ -1845,6 +2002,28 @@ public:
             has_popup_messenger_ = true;
         }
         popup->Show();
+    }
+
+    void SetPopupActivity(bool busy, const char* text, int32_t switch_tab) {
+        std::string msg_str = (text != nullptr) ? text : "";
+        BMessenger popup_msgr;
+        bool send_popup = false;
+        {
+            std::lock_guard<std::mutex> lock(popup_mu_);
+            last_activity_busy_ = busy;
+            last_activity_msg_ = msg_str;
+            if (has_popup_messenger_ && popup_messenger_.IsValid()) {
+                popup_msgr = popup_messenger_;
+                send_popup = true;
+            }
+        }
+        if (send_popup) {
+            BMessage act(kMsgPopActivity);
+            act.AddBool("busy", busy);
+            act.AddString("text", msg_str.c_str());
+            act.AddInt32("switch_tab", switch_tab);
+            popup_msgr.SendMessage(&act);
+        }
     }
 
     void ForgetConfigPopup(ConfigPopupWindow* expected) {
@@ -2175,6 +2354,8 @@ private:
     ConfigPopupWindow* config_popup_ = nullptr;
     BMessenger popup_messenger_;
     bool has_popup_messenger_ = false;
+    bool last_activity_busy_ = false;
+    std::string last_activity_msg_;
     std::mutex tray_mu_;
     BMessenger tray_messenger_;
     bool has_tray_messenger_ = false;
@@ -3038,6 +3219,20 @@ void be_config_popup_toggle(BeAppHandle* app, float screen_x, float screen_y,
     if (app != nullptr && status != nullptr) {
         reinterpret_cast<ShimApp*>(app)->ToggleConfigPopup(screen_x, screen_y, status);
     }
+}
+
+void be_popup_set_activity(BeAppHandle* app, uint8_t busy, const char* text, int32_t switch_tab) {
+    if (app != nullptr) {
+        reinterpret_cast<ShimApp*>(app)->SetPopupActivity(busy != 0, text, switch_tab);
+    }
+}
+
+void be_notify(const char* title, const char* content, uint8_t is_error) {
+    BNotification notif(is_error != 0 ? B_ERROR_NOTIFICATION : B_INFORMATION_NOTIFICATION);
+    notif.SetGroup("RSL");
+    notif.SetTitle(title != nullptr ? title : "RSL");
+    notif.SetContent(content != nullptr ? content : "");
+    notif.Send();
 }
 
 void be_win_create(BeAppHandle* app, uint32_t wid, uint32_t w, uint32_t h, const char* title) {

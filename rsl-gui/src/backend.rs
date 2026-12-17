@@ -257,6 +257,13 @@ pub mod renku {
             screen_y: f32,
             status: *const BeVmStatus,
         );
+        fn be_popup_set_activity(
+            app: *mut BeAppHandle,
+            busy: u8,
+            text: *const c_char,
+            switch_tab: i32,
+        );
+        fn be_notify(title: *const c_char, content: *const c_char, is_error: u8);
         fn be_win_create(app: *mut BeAppHandle, wid: u32, w: u32, h: u32, title: *const c_char);
         fn be_win_set_title(app: *mut BeAppHandle, wid: u32, title: *const c_char);
         fn be_win_set_icon(
@@ -667,6 +674,22 @@ pub mod renku {
                     be_config_popup_toggle(app, screen_x, screen_y, raw);
                 });
             });
+        }
+
+        pub fn set_popup_activity(&self, busy: bool, text: &str, switch_tab: Option<i32>) {
+            let c_text = CString::new(text.replace('\0', " ")).unwrap_or_default();
+            let tab = switch_tab.unwrap_or(-1);
+            self.with_app(|app| unsafe {
+                be_popup_set_activity(app, u8::from(busy), c_text.as_ptr(), tab);
+            });
+        }
+
+        pub fn send_notification(&self, title: &str, content: &str, is_error: bool) {
+            let c_title = CString::new(title.replace('\0', " ")).unwrap_or_default();
+            let c_content = CString::new(content.replace('\0', " ")).unwrap_or_default();
+            unsafe {
+                be_notify(c_title.as_ptr(), c_content.as_ptr(), u8::from(is_error));
+            }
         }
     }
 

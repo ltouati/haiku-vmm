@@ -164,6 +164,7 @@ fn run_platform(cli: CliArgs) {
         control: Option<Arc<VmControlService>>,
         tray_addon: Option<PathBuf>,
         install_deskbar: bool,
+        cli_action_busy: Arc<AtomicBool>,
     }
 
     impl GuiEventHandler for AppEventHandler {
@@ -277,43 +278,94 @@ fn run_platform(cli: CliArgs) {
                     });
                 return;
             }
-            if action == "compact" {
-                let _ = std::thread::Builder::new()
-                    .name("rsl-gui-compact".into())
-                    .spawn(|| {
-                        let rsl_bin = if std::path::Path::new("/boot/system/bin/rsl").exists() {
-                            "/boot/system/bin/rsl"
-                        } else {
-                            "rsl"
-                        };
-                        let _ = std::process::Command::new(rsl_bin)
-                            .arg("--compact")
-                            .stdin(std::process::Stdio::null())
-                            .stdout(std::process::Stdio::null())
-                            .stderr(std::process::Stdio::null())
-                            .status();
-                    });
-                return;
+
+            let is_compact = action == "compact";
+            if !is_compact {
+                let valid_token = !arg.is_empty()
+                    && arg.len() <= 64
+                    && arg
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                    && !arg.starts_with('.')
+                    && !arg.contains("..");
+                if !valid_token {
+                    self.backend.set_popup_activity(
+                        false,
+                        "Invalid name — use letters, digits, '-', '_' or '.'.",
+                        None,
+                    );
+                    return;
+                }
             }
-            let valid_token = !arg.is_empty()
-                && arg.len() <= 64
-                && arg
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-                && !arg.starts_with('.')
-                && !arg.contains("..");
-            if !valid_token {
-                return;
-            }
-            let flag = match action.as_str() {
-                "add_distro" => "--install",
-                "snap_create" => "--snapshot",
-                "snap_restore" => "--restore",
-                "snap_delete" => "--delete-snapshot",
-                "install_app" => "--install-app",
+
+            let (args_vec, start_msg, switch_tab, notif_title): (
+                Vec<String>,
+                String,
+                Option<i32>,
+                String,
+            ) = match action.as_str() {
+                "compact" => (
+                    vec!["--compact".into()],
+                    "Compacting VM disk (fstrim)...".into(),
+                    None,
+                    "RSL Disk Compaction".into(),
+                ),
+                "add_distro" => (
+                    vec!["--install".into(), arg.clone()],
+                    format!("Adding '{arg}' distribution... (live output in Logs tab)"),
+                    Some(3),
+                    format!("RSL Distribution ({arg})"),
+                ),
+                "snap_create" => (
+                    vec!["--snapshot".into(), arg.clone()],
+                    format!("Creating snapshot '{arg}'..."),
+                    None,
+                    "RSL Snapshot".into(),
+                ),
+                "snap_restore" => (
+                    vec!["--restore".into(), arg.clone()],
+                    format!("Restoring snapshot '{arg}'..."),
+                    None,
+                    "RSL Snapshot".into(),
+                ),
+                "snap_delete" => (
+                    vec!["--delete-snapshot".into(), arg.clone()],
+                    format!("Deleting snapshot '{arg}'..."),
+                    None,
+                    "RSL Snapshot".into(),
+                ),
+                "install_app" => (
+                    vec!["--install-app".into(), arg.clone()],
+                    format!("Installing '{arg}'... (live output in Logs tab)"),
+                    Some(3),
+                    format!("RSL App Install ({arg})"),
+                ),
                 _ => return,
             };
-            let _ = std::thread::Builder::new()
+
+            if self
+                .cli_action_busy
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                self.backend.set_popup_activity(
+                    true,
+                    "Another task is already running — see Logs tab.",
+                    Some(3),
+                );
+                return;
+            }
+
+            self.backend
+                .set_popup_activity(true, &start_msg, switch_tab);
+
+            let busy_flag = Arc::clone(&self.cli_action_busy);
+            let backend = Arc::clone(&self.backend);
+            let control = self.control.clone();
+            let action_name = action;
+            let arg_name = arg;
+
+            let spawn_res = std::thread::Builder::new()
                 .name("rsl-gui-cli-act".into())
                 .spawn(move || {
                     let rsl_bin = if std::path::Path::new("/boot/system/bin/rsl").exists() {
@@ -321,13 +373,71 @@ fn run_platform(cli: CliArgs) {
                     } else {
                         "rsl"
                     };
-                    let _ = std::process::Command::new(rsl_bin)
-                        .args([flag, &arg])
+
+                    // For `add_distro` (`rsl --install`), append live output to `provision.log`
+                    // so the Logs tab streams download/unpack progress in real time.
+                    let output = std::process::Command::new(rsl_bin)
+                        .args(&args_vec)
                         .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .status();
+                        .output();
+
+                    let (ok, summary) = match output {
+                        Ok(out) if out.status.success() => {
+                            let stdout_str = String::from_utf8_lossy(&out.stdout);
+                            let last_line = stdout_str
+                                .lines()
+                                .rev()
+                                .find(|l| !l.trim().is_empty())
+                                .map(str::trim)
+                                .unwrap_or("");
+                            let msg = match action_name.as_str() {
+                                "install_app" if arg_name == "dev-tools" => {
+                                    "Installed dev-tools in Linux VM.".into()
+                                }
+                                "install_app" => {
+                                    format!("Installed {arg_name} — check Deskbar → Applications → Linux Apps.")
+                                }
+                                "add_distro" => {
+                                    format!("Added '{arg_name}' distribution — select it in the dropdown.")
+                                }
+                                "compact" if !last_line.is_empty() => {
+                                    format!("Compact complete: {last_line}")
+                                }
+                                "compact" => "VM disk compacted.".into(),
+                                "snap_create" => format!("Created snapshot '{arg_name}'."),
+                                "snap_restore" => format!("Restored snapshot '{arg_name}'."),
+                                "snap_delete" => format!("Deleted snapshot '{arg_name}'."),
+                                _ => "Task completed.".into(),
+                            };
+                            (true, msg)
+                        }
+                        Ok(out) => {
+                            let stderr_str = String::from_utf8_lossy(&out.stderr);
+                            let err_line = stderr_str
+                                .lines()
+                                .rev()
+                                .find(|l| !l.trim().is_empty())
+                                .map(str::trim)
+                                .unwrap_or("command failed (see Logs tab)");
+                            let short_err: String = err_line.chars().take(120).collect();
+                            (false, format!("Failed: {short_err}"))
+                        }
+                        Err(e) => (false, format!("Failed to launch rsl: {e}")),
+                    };
+
+                    busy_flag.store(false, Ordering::Release);
+                    backend.set_popup_activity(false, &summary, None);
+                    backend.send_notification(&notif_title, &summary, !ok);
+                    if let Some(ref ctrl) = control {
+                        ctrl.request_refresh();
+                    }
                 });
+
+            if spawn_res.is_err() {
+                self.cli_action_busy.store(false, Ordering::Release);
+                self.backend
+                    .set_popup_activity(false, "Failed to start background task thread.", None);
+            }
         }
 
         fn on_file_drop(&self, wid: u32, x: f32, y: f32, paths: String) {
@@ -447,6 +557,7 @@ fn run_platform(cli: CliArgs) {
         control: control.clone(),
         tray_addon,
         install_deskbar: cli.deskbar,
+        cli_action_busy: Arc::new(AtomicBool::new(false)),
     });
     backend.run_event_loop(handler);
     done.store(true, Ordering::Release);
