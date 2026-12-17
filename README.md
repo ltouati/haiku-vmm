@@ -2,11 +2,14 @@
 
 A fast, modern **Rust NVMM Virtual Machine Monitor** (`vmm` / `vmm-cli`) and **WSL2/WSLg-style Linux subsystem** (`rsl` — *Renku Subsystem for Linux*) built for **RenkuOS** (`x86_64`).
 
-Run full multi-core Linux CLI toolchains, development servers, and **native Wayland GUI applications (including Google Chrome)** side-by-side with native RenkuOS apps — with ~1-second cold boots, thin-provisioned QCOW2 disks, zero-copy IVSHMEM framebuffers, bidirectional clipboard & keyboard layout sync, and a native RenkuOS Deskbar tray controller.
+Run full multi-core Linux CLI toolchains, Docker & Podman containers, 3D OpenGL/WebGL apps, and **native Wayland & X11 GUI applications (including Google Chrome)** side-by-side with native RenkuOS apps — with ~1-second cold boots, thin-provisioned QCOW2 disks, zero-copy IVSHMEM framebuffers, VirtIO-GPU 3D (VirGL), full-duplex audio & microphone, FaceTime HD / V4L2 webcam passthrough, SSH agent forwarding, bidirectional clipboard & drag-and-drop, and a native RenkuOS Deskbar controller.
 
 ---
 
 ## Screenshots (Bare-Metal RenkuOS on Intel VMX)
+
+### RSL Linux VM Configuration Panel (Modular Features, Live CPU/RAM Telemetry, Routes & Snapshots)
+![RSL Linux VM Configuration Panel showing Configuration, Routes, and Snapshots tabs, all modular device toggles, and live CPU/RAM telemetry](docs/images/rsl-config-panel.png)
 
 ### Linux Google Chrome Running Natively in a RenkuOS `BWindow` + Deskbar VM Control Popup
 ![Google Chrome running via RSL Wayland-to-BWindow bridge alongside the RSL Linux VM Deskbar popup](docs/images/rsl-chrome-desktop.png)
@@ -28,38 +31,49 @@ Run full multi-core Linux CLI toolchains, development servers, and **native Wayl
   - `VirtIO-Blk` (async MSI-X + `VIRTIO_BLK_F_DISCARD`) with pure-Rust **thin-provisioned QCOW2 v2/v3** disks (`64 KiB` clusters + online `fstrim` tail compaction).
   - `VirtIO-9P` (`9P2000.L` symlink-jailed host `/boot` sharing with host UID/GID remapping) and `VirtIO-FS` (FUSE v7).
   - `VirtIO-Net` 1.0 (`smoltcp` user-mode NAT with TX checksum offload + dynamic `--net-ctl` port forwarding, or RenkuOS TAP bridging).
-  - `VirtIO-Vsock` (`CID=3`, zero-network guest↔host transport for shell, GUI, interop, and `*.rsl.local` TCP tunneling) and `VirtIO-Balloon` (Free Page Reporting + live `--balloon-ctl`).
-  - `VirtIO-Snd` 1.0 (PCI Slot 12, MSI-X, 4-queue PCM playback bridged natively to RenkuOS Media Kit `BSoundPlayer` — zero-config ALSA `dmix` audio for Chrome and Linux apps with no PulseAudio required).
+  - `VirtIO-Vsock` (`CID=3`, zero-network guest↔host transport for shell, GUI, audio, webcam, SSH agent, interop, and `*.rsl.local` TCP tunneling) and `VirtIO-Balloon` (Free Page Reporting + live `--balloon-ctl` + automatic idle page-cache reclamation).
+  - `VirtIO-Snd` 1.0 (PCI Slot 12, MSI-X, full-duplex 4-queue PCM playback & capture bridged natively to RenkuOS Media Kit `BSoundPlayer` and `BMediaRecorder` — zero-config ALSA `dmix`/`dsnoop` + PulseAudio for Chrome, Meet, and Linux apps).
+  - `VirtIO-GPU` 1.0 + **3D VirGL** (PCI Slot 13, MSI-X, `virglrenderer` with caller-owned EGL winsys + OSMesa OpenGL 4.5 fallback, `VIRGL` + `VIRGL2` capsets, OpenGL 4.3 / OpenGL ES 3.2 in guest).
   - Native `--cloud-init` auto-generated ISO9660 CIDATA seed disk (`/dev/vdb`).
 - **32 MiB IVSHMEM PCI BAR** (`1AF4:1110`, Slot 11) for zero-copy GUI framebuffer transfers.
 - **Lock-free VM-exit & VirtIO telemetry** (`--stats-out`) and a 3-tier benchmark/stress suite (`vmm-bench`).
 
 ### Renku Subsystem for Linux (`rsl`, `rsld`, `rsl-agent`, `rsl-gui`)
-- **Zero-friction WSL2 UX**: Lazy VM boot (~1s with the slim Linux 6.6.14 kernel), multiplexed interactive PTY & piped commands, non-root Linux user matching the host UID/GID, automatic `/boot` ↔ `/mnt/boot` CWD translation, and idle ACPI S5 auto-shutdown.
-- **Networking, Docker & OrbStack-style `*.rsl.local` Routing**:
-  - **Out-of-the-box Docker Engine support**: `rsl-agent` mounts unified `cgroup2` (`/sys/fs/cgroup`) and enables IPv4 forwarding at boot, paired with a monolithic Linux 6.6.14 kernel with built-in `overlayfs`, `veth`, `bridge`, `bridge_netfilter`, `nf_tables` + `iptables` NAT/MASQUERADE, `CGROUP_BPF`, and `USER_NS`.
-  - **Automatic `*.rsl.local` hostnames (no `-p` flag, zero port collisions)**: `rsl-agent` watches all VM listening TCP ports (including `< 1024` such as port 80/443) and all running Docker containers (via `/var/run/docker.sock` and `/proc/<pid>/net/tcp{,6}`). `rsld` assigns each target a dedicated loopback alias IP on RenkuOS (`127.17.0.1` for the VM, `127.17.x.y` per container via `SIOCAIFADDR` + `SIOCADDRT`), manages a fenced `# BEGIN RSL CONTAINERS` section in `/boot/system/settings/network/hosts` (mirrored into Linux `/etc/hosts`), and tunnels TCP traffic over `VirtIO-Vsock` (`:20003`) directly to the VM or container bridge IP:
-    - VM services (e.g. `nginx` installed directly in Ubuntu on port 80): `http://ubuntu.rsl.local` / `http://rsl.local`
-    - Docker containers (with or without `-p`): `http://<container>.rsl.local` (plus hyphenated alias for `_` names, Compose `<service>.<project>.rsl.local`, and custom `rsl.domain` labels)
+- **Zero-friction WSL2 UX**: Lazy VM boot (~1s with the slim Linux 6.6.14 kernel), multiplexed interactive PTY & piped commands, non-root Linux user matching the host UID/GID, automatic `/boot` ↔ `/mnt/boot` CWD translation, **automatic `/sbin/rsl-agent` self-update** on boot from the installed `.hpkg`, and idle ACPI S5 auto-shutdown.
+- **Modular VM Features & On-Demand Auto-Provisioning**:
+  - Toggle `gui`, `audio`, `webcam`, `3d`, `docker`, `net`, `balloon`, and `share` per distribution from the **Deskbar Configuration Panel** or CLI (`rsl --features`, `rsl --enable <csv>`, `rsl --disable <csv>`).
+  - Lean by default for CLI/Docker-only VMs; enabling a feature automatically provisions required Linux packages (`apt`/`apk`/`dnf`) in the background and gates host-side devices/sockets for strict privacy isolation.
+- **Networking, Docker, Podman & OrbStack-style `*.rsl.local` HTTPS Routing**:
+  - **Out-of-the-box Docker & Podman support**: `rsl-agent` mounts unified `cgroup2` (`/sys/fs/cgroup`) and enables IPv4 forwarding at boot, paired with a monolithic Linux 6.6.14 kernel with built-in `overlayfs`, `veth`, `bridge`, `bridge_netfilter`, `nf_tables` + `iptables` NAT/MASQUERADE, `CGROUP_BPF`, and `USER_NS`.
+  - **Automatic `*.rsl.local` hostnames + zero-config HTTPS (no `-p` flag, zero port collisions)**: `rsl-agent` watches all VM listening TCP ports (including `< 1024` such as port 80/443) and all running Docker and rootless/rootful Podman containers. `rsld` assigns each target a dedicated loopback alias IP on RenkuOS (`127.17.0.1` for the VM, `127.17.x.y` per container), manages `/boot/system/settings/network/hosts` (mirrored into Linux `/etc/hosts`), serves automatic wildcard TLS (`https://*.rsl.local`) via a local CA, and surfaces clickable links in the Deskbar **Routes** tab:
+    - VM services (e.g. `nginx` installed directly in Ubuntu on port 80): `http(s)://ubuntu.rsl.local` / `http(s)://rsl.local`
+    - Docker & Podman containers (with or without `-p`): `http(s)://<container>.rsl.local` (plus hyphenated alias for `_` names, Compose `<service>.<project>.rsl.local`, and custom `rsl.domain` labels)
     - Multiple containers can bind port 80 simultaneously alongside VM-installed `nginx` with zero conflicts.
   - **Automatic `localhost` port forwarding**: VM services listening on `0.0.0.0` / `::` (ports `>= 1024`) are also automatically forwarded onto RenkuOS `127.0.0.1:<port>` while keeping host privileged ports on `127.0.0.1` protected.
-- **First-boot auto-provisioning**: Automatically fetches the latest Ubuntu, Debian, or Alpine base rootfs, formats a sparse 64 GiB QCOW2 disk, installs `/sbin/rsl-agent`, and resizes online.
-- **WSLg-style Wayland GUI Bridge (`rsl-gui` + `rsl-agent`)**:
-  - Pure-Rust in-guest Wayland compositor (`wl_shm`, `xdg-shell`, `xdg_positioner` popups/context menus, subsurfaces) paired with a native RenkuOS `libbe.so` desktop bridge.
+- **First-boot auto-provisioning**: Automatically fetches the latest Ubuntu, Debian, Fedora, or Alpine base rootfs, formats a sparse 64 GiB QCOW2 disk, installs `/sbin/rsl-agent`, and resizes online.
+- **WSLg-style Wayland, X11 & 3D GUI Bridge (`rsl-gui` + `rsl-agent`)**:
+  - Pure-Rust in-guest Wayland compositor (`wl_shm`, `zwp_linux_dmabuf_v1` v4 for VirGL 3D, `wp_fractional_scale_manager_v1` for HiDPI, `xdg-shell`, `xdg_positioner` popups/context menus, subsurfaces) paired with a native RenkuOS `libbe.so` desktop bridge.
+  - **Rootless Xwayland window mapping**: Authenticated `-wm <fd>` X11 Composite redirector maps legacy X11 apps (`glxgears`, `xterm`, Java/Tk, older games) directly into native RenkuOS windows with VirGL 3D acceleration.
+  - **3D OpenGL / WebGL acceleration**: Mesa `virgl` Gallium driver (`OpenGL 4.3` / `OpenGL ES 3.2`) wired end-to-end across GBM, Wayland (`zwp_linux_dmabuf_v1`), and Xwayland Glamor/DRI3.
   - Zero-copy IVSHMEM framebuffer + `FrameAck` pacing (**240+ FPS @ 720p**, **210+ FPS @ 900p** on bare-metal Intel VMX).
-  - **Bidirectional clipboard sharing** (`BClipboard` ↔ `wl_data_device`) and **live keyboard layout sync** (`get_key_map()` → XKB, including AZERTY/dead keys).
-- **Guest ↔ Host Shell & Media Interop (over `VirtIO-Vsock`)**:
+  - **Bidirectional clipboard sharing** (`BClipboard` ↔ `wl_data_device`), **RenkuOS Tracker file drag-and-drop** (`B_SIMPLE_DATA` → `text/uri-list`), and **live keyboard layout sync** (`get_key_map()` → XKB, including AZERTY/dead keys).
+- **Audio, Microphone, Webcam & Developer Interop (over `VirtIO-Vsock`)**:
+  - **Full-duplex audio & microphone**: `VirtIO-Snd` + RenkuOS Media Kit (`BSoundPlayer` / `BMediaRecorder`) with full-duplex ALSA `asym` (`dmix` + `dsnoop`) and PulseAudio source/sink for Chrome, video calls, and Linux apps.
+  - **On-demand webcam passthrough**: Captures host cameras (e.g. FaceTime HD) via RenkuOS `BMediaRecorder` over vsock (`:20003`) into guest `/dev/video0` (`v4l2loopback`, `exclusive_caps=1`, camera LED stays off when idle).
+  - **SSH agent forwarding**: Bridges host `SSH_AUTH_SOCK` over vsock (`:20004`) into `/run/rsl-ssh-agent.sock` (`0600`) and auto-exports `SSH_AUTH_SOCK` in Linux sessions so `git` and `ssh` work without copying private keys into the VM.
   - `renku-open` / `xdg-open` opens URLs and `/mnt/boot/...` files natively in RenkuOS `/bin/open`.
   - `renku-run` executes RenkuOS host binaries from inside Linux shells with automatic `/mnt/boot` → `/boot` path translation.
   - `rsl-clip` / `wl-copy` / `wl-paste` provides headless CLI clipboard access to RenkuOS `BClipboard`.
-  - `rsl-audio-play` + native `VirtIO-Snd` (`/dev/snd/pcmC0D0p`, ALSA `plug->dmix` `/etc/asound.conf`) streams stereo 48 kHz S16LE PCM audio to RenkuOS's Media Kit (`BSoundPlayer`).
-- **Multi-Distro Management & Zero-Config Startup**:
-  - `rsl --list`, `rsl -d <distro>`, `rsl --set-default`, `rsl --install <ubuntu|alpine|debian>`, `rsl --import`, `rsl --export`, `rsl --unregister`, plus a live **Distribution** selector dropdown in the Deskbar popup.
-  - Zero-flag `rsld` auto-discovery, lazy `rsld` auto-spawn from `rsl`, RenkuOS `launch_daemon` user service ([packaging/rsl.launch](packaging/rsl.launch)), package recipe ([packaging/rsl-0.1.0.recipe](packaging/rsl-0.1.0.recipe)), and `.hpkg` builder ([packaging/build_hpkg.py](packaging/build_hpkg.py)).
+- **Multi-Distro Management, Snapshots & Turnkey `.hpkg` Releases**:
+  - `rsl --list`, `rsl -d <distro>`, `rsl --set-default`, `rsl --install <ubuntu|alpine|debian|fedora>`, `rsl --import`, `rsl --export`, `rsl --unregister`, plus instant QCOW2 snapshots (`--snapshot`, `--snapshots`, `--restore`, `--delete-snapshot`).
+  - Zero-flag `rsld` auto-discovery, lazy `rsld` auto-spawn from `rsl`, RenkuOS `launch_daemon` user service ([packaging/rsl.launch](packaging/rsl.launch)), package recipe ([packaging/rsl-0.1.0.recipe](packaging/rsl-0.1.0.recipe)), and automated CI semantic-versioned GitHub Release `.hpkg` builds (bundling binaries, custom Linux 6.6.14 V4L2+VirGL kernel, and `libvirglrenderer`/`libepoxy`).
 - **Native RenkuOS Desktop Integration**:
   - Custom **HVIF vector icon (`BEOS:ICON`)** embedded in `rsl-gui` and `rsl-tray`.
   - **Dynamic Deskbar taskbar presence with real Linux app icons**: `rsl-gui` stays hidden from the taskbar when idle (`B_BACKGROUND_APP`), dynamically surfaces running Linux apps (e.g. `Google Chrome`) with their decoded 32-bit RGBA PNG application icons, and forwards Deskbar `"Close all"` cleanly to Linux windows without terminating the tray daemon.
-  - **Deskbar tray replicant (`rsl-tray`)** with live status indicator (**Green** Running, **Amber** Paused, **Gray** Stopped), right-click quick actions menu, and left-click **VM Configuration & Control Popup** (Memory & CPU Core sliders, Idle timeout, Networking/Balloon/Host-Share/GUI toggles, `Start`, `Pause`/`Resume`, `Restart`, `Stop`, `Save`, and `Apply & Restart`).
+  - **Deskbar tray replicant (`rsl-tray`)** with live status indicator (**Green** Running, **Amber** Paused, **Gray** Stopped), right-click quick actions menu, and left-click **VM Configuration Panel** featuring:
+    - **Configuration** tab: Distribution selector + **Add distribution** submenu, `Start` / `Pause` / `Restart` / `Stop`, Memory & CPU Core sliders, Idle auto-shutdown, all 8 modular device toggles, and live **CPU% / RAM / reclaimed balloon** telemetry.
+    - **Routes** tab: Clickable `http(s)://*.rsl.local` endpoints opening directly in your default RenkuOS browser.
+    - **Snapshots** tab: List, create, restore, and delete QCOW2 VM snapshots.
   - Automatic Deskbar application shortcuts synced from Linux `.desktop` entries, with native RenkuOS cold-boot notifications and missing-app error alerts.
 
 ---
@@ -88,9 +102,9 @@ flowchart LR
     TRAY <-->|"BMessage IPC"| GUI
     GUI <-->|"VM Control / Config"| RSLD
     RSLD --> VMM
-    RSLD <-->|"127.17.0.x -> Vsock :20003 TCP Tunnel"| AGENT
-    VMM <-->|"VirtIO-Vsock (CID=3)"| AGENT
-    GUI <-->|"Vsock :20000 + 32 MiB IVSHMEM + :20002 Audio"| AGENT
+    RSLD <-->|"127.17.0.x -> Vsock :20003 TCP / :20004 SSH Agent"| AGENT
+    VMM <-->|"VirtIO-Vsock (CID=3) + VirtIO-GPU 3D (VirGL)"| AGENT
+    GUI <-->|"Vsock :20000 + 32 MiB IVSHMEM + :20002 Audio + :20003 Webcam"| AGENT
     VMM <-->|"VirtIO-9P / VirtIO-FS"| SHARE
     VMM <-->|"Async VirtIO-Blk (QCOW2)"| DISK
     VMM --- BFS
@@ -161,6 +175,15 @@ rsl --pause
 rsl --resume
 rsl --restart
 rsl --shutdown
+
+# Configure modular VM features (gui, audio, webcam, 3d, docker, net, balloon, share)
+rsl --features
+rsl --enable 3d,webcam,audio
+rsl --disable gui,audio,webcam,3d
+
+# Launch a 3D OpenGL app (native Wayland or rootless Xwayland via VirGL)
+rsl -- es2gears_wayland
+rsl -- glxgears
 
 # Instant QCOW2 disk snapshots & rollback
 rsl --snapshot before-upgrade
@@ -261,14 +284,15 @@ python3 scripts/test_qcow2_provision_qemu.py
 ## Roadmap
 
 - [x] NVMM AMD SVM & Intel VMX hypervisor, multi-vCPU SMP (`--cpus 1..=15`), PCI MSI-X
-- [x] Modern VirtIO 1.0 (`blk`, `9p`, `fs`, `net`, `vsock`, `balloon`, `snd`, `cidata`) & thin QCOW2 with online `fstrim`
-- [x] `rsld` / `rsl` daemon, non-root host-matched user, auto `localhost` port forwarding, Docker Engine (`cgroup2` + `nf_tables`/`bridge`/`veth`), OrbStack-style `*.rsl.local` VM & container routing, and first-boot Ubuntu/Debian/Alpine provisioning
-- [x] Rust `rsl-gui` Wayland-to-`BWindow` bridge, 32 MiB IVSHMEM zero-copy (240+ FPS), bidirectional clipboard, live RenkuOS keymap sync, Google Chrome support
-- [x] HVIF vector icon, dynamic Deskbar taskbar entries with native Linux app PNG icons, Deskbar tray replicant (`rsl-tray`), and live VM Configuration & Control Popup
-- [x] `renku-open` / `xdg-open` URL & file opener, `renku-run` host command bridge, `rsl-clip` CLI clipboard, and RenkuOS Media Kit (`BSoundPlayer`) audio bridge
-- [x] Multi-distro registry (`rsl --list`, `rsl -d <distro>`, `--install`, `--import`, `--export`, `--unregister`) & Deskbar popup distro selector
-- [x] Zero-config lazy `rsld` auto-spawn, RenkuOS `launch_daemon` user job, `.recipe`, and `.hpkg` package builder
-- [ ] Phase 7 (Stretch): `VirtIO-GPU` + VirGL / Venus hardware GPU acceleration
+- [x] Modern VirtIO 1.0 (`blk`, `9p`, `fs`, `net`, `vsock`, `balloon`, `snd`, `gpu` 3D VirGL, `cidata`) & thin QCOW2 with online `fstrim`
+- [x] `rsld` / `rsl` daemon, non-root host-matched user, auto `localhost` port forwarding, Docker & Podman (`cgroup2` + `nf_tables`/`bridge`/`veth`), OrbStack-style `*.rsl.local` HTTP/HTTPS VM & container routing, SSH agent forwarding, live CPU/RAM telemetry + automatic idle ballooning, and first-boot Ubuntu/Debian/Fedora/Alpine provisioning
+- [x] Rust `rsl-gui` Wayland & rootless Xwayland `BWindow` bridge, `zwp_linux_dmabuf_v1` (VirGL 3D), `wp_fractional_scale_v1` (HiDPI), 32 MiB IVSHMEM zero-copy (240+ FPS), bidirectional clipboard, Tracker drag-and-drop, live RenkuOS keymap sync, Google Chrome & 3D OpenGL/WebGL support
+- [x] Full-duplex audio & microphone (`VirtIO-Snd` + Media Kit `BSoundPlayer`/`BMediaRecorder`) and on-demand FaceTime HD / V4L2 webcam passthrough (`v4l2loopback`)
+- [x] HVIF vector icon, dynamic Deskbar taskbar entries with native Linux app PNG icons, Deskbar tray replicant (`rsl-tray`), and tabbed VM Configuration Panel (`Configuration`, `Routes`, `Snapshots`, modular feature toggles, `Add distribution`)
+- [x] `renku-open` / `xdg-open` URL & file opener, `renku-run` host command bridge, `rsl-clip` CLI clipboard, and automatic `/sbin/rsl-agent` boot self-update
+- [x] Multi-distro registry (`rsl --list`, `rsl -d <distro>`, `--install`, `--import`, `--export`, `--unregister`) & instant QCOW2 snapshots
+- [x] Zero-config lazy `rsld` auto-spawn, RenkuOS `launch_daemon` user job, `.recipe`, and turnkey auto-versioned CI `.hpkg` GitHub Releases
+- [ ] Future: Hardware-accelerated host EGL/Vulkan backend for `virglrenderer` as RenkuOS adds native GPU 3D drivers
 
 ---
 
