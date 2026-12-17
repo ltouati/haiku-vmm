@@ -140,6 +140,7 @@ struct PersistentGui {
     child: Child,
     gui_socket: PathBuf,
     audio_socket: PathBuf,
+    video_socket: PathBuf,
     shm_info: PathBuf,
 }
 
@@ -169,6 +170,7 @@ impl PersistentGui {
         let mut audio_in = self.audio_socket.clone().into_os_string();
         audio_in.push(".in");
         let _ = std::fs::remove_file(PathBuf::from(audio_in));
+        let _ = std::fs::remove_file(&self.video_socket);
         let _ = std::fs::remove_file(&self.shm_info);
     }
 }
@@ -247,12 +249,16 @@ impl VmmCliLauncher {
         let mut gcmd = Command::new(gui_bin);
         let audio_sock =
             interop_vsock_socket_path(vsock_path, rsl_proto::interop::DEFAULT_AUDIO_PORT);
+        let video_sock =
+            interop_vsock_socket_path(vsock_path, rsl_proto::interop::DEFAULT_VIDEO_PORT);
         gcmd.arg("--unix")
             .arg(&gui_sock)
             .arg("--shm-area-file")
             .arg(&shm_info)
             .arg("--audio-unix")
-            .arg(&audio_sock);
+            .arg(&audio_sock)
+            .arg("--video-unix")
+            .arg(&video_sock);
         if let Some(ds) = daemon_sock.as_ref() {
             gcmd.arg("--daemon-sock").arg(ds).arg("--deskbar");
         }
@@ -279,6 +285,7 @@ impl VmmCliLauncher {
             child: gchild,
             gui_socket: gui_sock,
             audio_socket: audio_sock,
+            video_socket: video_sock,
             shm_info: shm_info.clone(),
         });
         Ok(Some(shm_info))

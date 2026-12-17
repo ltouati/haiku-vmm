@@ -498,6 +498,22 @@ fn main() -> std::io::Result<()> {
             None
         };
 
+    // If built-in v4l2loopback (/dev/video0) is present, start the on-demand webcam bridge
+    // streaming frames from RenkuOS Media Kit (BMediaRecorder) over AF_VSOCK port 20003.
+    #[cfg(target_os = "linux")]
+    let mut _video_bridge: Option<rsl_agent::video::VideoBridge> =
+        if (init_mode || enable_gui) && Path::new("/dev/video0").exists() {
+            match rsl_agent::video::VideoBridge::start(PathBuf::from("/dev/video0")) {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    eprintln!("rsl-agent video bridge disabled: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
     #[cfg(target_os = "linux")]
     let mut xwayland_child: Option<Child> =
         if _wayland_bridge.is_some() && Path::new("/usr/bin/Xwayland").exists() {

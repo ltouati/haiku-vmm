@@ -27,7 +27,7 @@ const VMADDR_CID_HOST: u32 = 2;
 
 /// Connect to the RenkuOS host over `AF_VSOCK` (`VMADDR_CID_HOST`, `port`).
 #[cfg(target_os = "linux")]
-fn connect_host_vsock(port: u32) -> io::Result<std::fs::File> {
+pub fn connect_host_vsock(port: u32) -> io::Result<std::fs::File> {
     use std::os::unix::io::FromRawFd;
 
     let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
@@ -54,7 +54,7 @@ fn connect_host_vsock(port: u32) -> io::Result<std::fs::File> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn connect_host_vsock(_port: u32) -> io::Result<std::fs::File> {
+pub fn connect_host_vsock(_port: u32) -> io::Result<std::fs::File> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "AF_VSOCK client requires Linux guest",

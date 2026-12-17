@@ -144,6 +144,7 @@ struct BeKeyMapRaw {
 struct BeAppHandle;
 struct BeAudioHandle;
 struct BeAudioInHandle;
+struct BeVideoInHandle;
 
 }  // extern "C"
 
@@ -2361,6 +2362,311 @@ private:
     bool stopped_ = true;
 };
 
+// On-demand RenkuOS Media Kit webcam capture backed by BMediaRecorder.
+// Captures from BMediaRoster::GetVideoInput() (FaceTime HD, USB UVC, etc.),
+// converts frames to packed YUYV (4:2:2), and holds the newest frame in a
+// single-slot mailbox so capture latency never grows unbounded.
+class RslVideoRecorder {
+public:
+    RslVideoRecorder() = default;
+
+    ~RslVideoRecorder() {
+        Stop();
+    }
+
+    bool Start(uint32_t* out_width, uint32_t* out_height, uint32_t* out_fps) {
+        std::lock_guard<std::mutex> rlock(recorder_mu_);
+        StopLocked();
+
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            latest_frame_.clear();
+            width_ = 0;
+            height_ = 0;
+            fps_ = 30;
+            frame_seq_ = 0;
+            read_seq_ = 0;
+            stopped_ = false;
+        }
+
+        status_t err = B_OK;
+        BMediaRoster* roster = BMediaRoster::Roster(&err);
+        if (roster == nullptr || err != B_OK) {
+            std::fprintf(stderr, "rsl-gui: BMediaRoster::Roster failed for webcam (%d)\n",
+                         static_cast<int>(err));
+            return false;
+        }
+
+        media_node input_node;
+        err = roster->GetVideoInput(&input_node);
+        if (err != B_OK) {
+            std::fprintf(stderr, "rsl-gui: BMediaRoster::GetVideoInput failed (%d)\n",
+                         static_cast<int>(err));
+            return false;
+        }
+
+        auto* rec = new BMediaRecorder("RSL Webcam", B_MEDIA_RAW_VIDEO);
+        if (rec->InitCheck() != B_OK) {
+            std::fprintf(stderr, "rsl-gui: BMediaRecorder::InitCheck failed for webcam (%d)\n",
+                         static_cast<int>(rec->InitCheck()));
+            delete rec;
+            roster->ReleaseNode(input_node);
+            return false;
+        }
+
+        media_format accepted;
+        accepted.type = B_MEDIA_RAW_VIDEO;
+        accepted.u.raw_video = media_raw_video_format::wildcard;
+        rec->SetAcceptedFormat(accepted);
+
+        media_output video_output;
+        int32 out_count = 0;
+        err = roster->GetFreeOutputsFor(input_node, &video_output, 1, &out_count,
+                                        B_MEDIA_RAW_VIDEO);
+        if (err != B_OK || out_count < 1) {
+            std::fprintf(stderr,
+                         "rsl-gui: GetFreeOutputsFor video input failed (%d, count=%d)\n",
+                         static_cast<int>(err), static_cast<int>(out_count));
+            delete rec;
+            roster->ReleaseNode(input_node);
+            return false;
+        }
+
+        media_format record_format;
+        record_format.type = B_MEDIA_RAW_VIDEO;
+        record_format.u.raw_video = video_output.format.u.raw_video;
+
+        err = rec->SetHooks(&RslVideoRecorder::RecordCallback, nullptr, this);
+        if (err != B_OK) {
+            std::fprintf(stderr, "rsl-gui: BMediaRecorder::SetHooks failed for webcam (%d)\n",
+                         static_cast<int>(err));
+            delete rec;
+            roster->ReleaseNode(input_node);
+            return false;
+        }
+
+        err = rec->Connect(input_node, &video_output, &record_format);
+        if (err != B_OK) {
+            std::fprintf(stderr, "rsl-gui: BMediaRecorder::Connect failed for webcam (%d)\n",
+                         static_cast<int>(err));
+            rec->SetHooks(nullptr, nullptr, nullptr);
+            delete rec;
+            roster->ReleaseNode(input_node);
+            return false;
+        }
+
+        err = rec->Start();
+        if (err != B_OK) {
+            std::fprintf(stderr, "rsl-gui: BMediaRecorder::Start failed for webcam (%d)\n",
+                         static_cast<int>(err));
+            rec->Disconnect();
+            rec->SetHooks(nullptr, nullptr, nullptr);
+            delete rec;
+            roster->ReleaseNode(input_node);
+            return false;
+        }
+
+        const media_raw_video_format& negotiated = rec->Format().u.raw_video;
+        uint32_t w = negotiated.display.line_width & ~1u;
+        uint32_t h = negotiated.display.line_count;
+        uint32_t fps = negotiated.field_rate >= 1.0f
+                           ? static_cast<uint32_t>(std::lround(negotiated.field_rate))
+                           : 30u;
+        fps = std::clamp<uint32_t>(fps, 1u, 120u);
+
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            width_ = w;
+            height_ = h;
+            fps_ = fps;
+        }
+        if (out_width != nullptr) *out_width = w;
+        if (out_height != nullptr) *out_height = h;
+        if (out_fps != nullptr) *out_fps = fps;
+
+        recorder_ = rec;
+        input_node_ = input_node;
+        has_input_node_ = true;
+        return true;
+    }
+
+    size_t Read(uint8_t* out, size_t max_len, uint32_t timeout_ms, uint32_t* out_width,
+                uint32_t* out_height) {
+        if (out == nullptr || max_len == 0) return 0;
+        std::unique_lock<std::mutex> lock(mu_);
+        if (frame_seq_ == read_seq_ && !stopped_ && timeout_ms > 0) {
+            cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms), [this]() {
+                return stopped_ || frame_seq_ != read_seq_;
+            });
+        }
+        if (frame_seq_ == read_seq_ || latest_frame_.empty()) {
+            return 0;
+        }
+        size_t n = latest_frame_.size();
+        if (n > max_len) {
+            read_seq_ = frame_seq_;
+            return 0;
+        }
+        std::memcpy(out, latest_frame_.data(), n);
+        if (out_width != nullptr) *out_width = width_;
+        if (out_height != nullptr) *out_height = height_;
+        read_seq_ = frame_seq_;
+        return n;
+    }
+
+    void Stop() {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            stopped_ = true;
+        }
+        cv_.notify_all();
+        std::lock_guard<std::mutex> rlock(recorder_mu_);
+        StopLocked();
+    }
+
+private:
+    // Caller must hold `recorder_mu_` and MUST NOT hold `mu_`.
+    void StopLocked() {
+        if (recorder_ != nullptr) {
+            recorder_->Stop(true);
+            if (recorder_->IsConnected()) {
+                recorder_->Disconnect();
+            }
+            recorder_->SetHooks(nullptr, nullptr, nullptr);
+            delete recorder_;
+            recorder_ = nullptr;
+        }
+        if (has_input_node_) {
+            if (BMediaRoster* roster = BMediaRoster::CurrentRoster()) {
+                roster->ReleaseNode(input_node_);
+            }
+            has_input_node_ = false;
+        }
+    }
+
+    static inline uint8_t ClampU8(int v) {
+        return static_cast<uint8_t>(std::clamp(v, 0, 255));
+    }
+
+    static inline void RgbPairToYuyv(int r0, int g0, int b0, int r1, int g1, int b1,
+                                     uint8_t* dst) {
+        int y0 = ((66 * r0 + 129 * g0 + 25 * b0 + 128) >> 8) + 16;
+        int y1 = ((66 * r1 + 129 * g1 + 25 * b1 + 128) >> 8) + 16;
+        int rm = (r0 + r1) >> 1;
+        int gm = (g0 + g1) >> 1;
+        int bm = (b0 + b1) >> 1;
+        int u = ((-38 * rm - 74 * gm + 112 * bm + 128) >> 8) + 128;
+        int v = ((112 * rm - 94 * gm - 18 * bm + 128) >> 8) + 128;
+        dst[0] = ClampU8(y0);
+        dst[1] = ClampU8(u);
+        dst[2] = ClampU8(y1);
+        dst[3] = ClampU8(v);
+    }
+
+    static void RecordCallback(void* cookie, bigtime_t, void* data, size_t size,
+                               const media_format& format) {
+        auto* self = static_cast<RslVideoRecorder*>(cookie);
+        if (self == nullptr || data == nullptr || size == 0) return;
+        if (format.type != B_MEDIA_RAW_VIDEO) return;
+
+        const media_raw_video_format& vf = format.u.raw_video;
+        uint32_t w = vf.display.line_width & ~1u;
+        uint32_t h = vf.display.line_count;
+        if (w == 0 || h == 0 || w > 3840 || h > 2160) return;
+
+        const auto* src = static_cast<const uint8_t*>(data);
+        const color_space cs = vf.display.format;
+        const size_t yuyv_row = static_cast<size_t>(w) * 2;
+        const size_t yuyv_total = yuyv_row * h;
+
+        std::vector<uint8_t> yuyv(yuyv_total, 0);
+
+        if (cs == B_YCbCr422) {
+            size_t stride = vf.display.bytes_per_row >= yuyv_row ? vf.display.bytes_per_row : yuyv_row;
+            if (stride * h > size) return;
+            for (uint32_t y = 0; y < h; ++y) {
+                std::memcpy(yuyv.data() + y * yuyv_row, src + y * stride, yuyv_row);
+            }
+        } else if (cs == B_RGB32 || cs == B_RGBA32) {
+            size_t min_row = static_cast<size_t>(w) * 4;
+            size_t stride = vf.display.bytes_per_row >= min_row ? vf.display.bytes_per_row : min_row;
+            if (stride * h > size) return;
+            for (uint32_t y = 0; y < h; ++y) {
+                const uint8_t* srow = src + y * stride;
+                uint8_t* drow = yuyv.data() + y * yuyv_row;
+                for (uint32_t x = 0; x < w; x += 2) {
+                    const uint8_t* p0 = srow + x * 4;
+                    const uint8_t* p1 = p0 + 4;
+                    // Haiku/RenkuOS B_RGB32 is BGRA in memory on little-endian x86_64.
+                    RgbPairToYuyv(p0[2], p0[1], p0[0], p1[2], p1[1], p1[0], drow + x * 2);
+                }
+            }
+        } else if (cs == B_RGB24 || cs == B_RGB24_BIG) {
+            size_t min_row = static_cast<size_t>(w) * 3;
+            size_t stride = vf.display.bytes_per_row >= min_row ? vf.display.bytes_per_row : min_row;
+            if (stride * h > size) return;
+            const bool big = (cs == B_RGB24_BIG);
+            for (uint32_t y = 0; y < h; ++y) {
+                const uint8_t* srow = src + y * stride;
+                uint8_t* drow = yuyv.data() + y * yuyv_row;
+                for (uint32_t x = 0; x < w; x += 2) {
+                    const uint8_t* p0 = srow + x * 3;
+                    const uint8_t* p1 = p0 + 3;
+                    if (big) {
+                        RgbPairToYuyv(p0[0], p0[1], p0[2], p1[0], p1[1], p1[2], drow + x * 2);
+                    } else {
+                        RgbPairToYuyv(p0[2], p0[1], p0[0], p1[2], p1[1], p1[0], drow + x * 2);
+                    }
+                }
+            }
+        } else if (cs == B_RGB16) {
+            size_t min_row = static_cast<size_t>(w) * 2;
+            size_t stride = vf.display.bytes_per_row >= min_row ? vf.display.bytes_per_row : min_row;
+            if (stride * h > size) return;
+            for (uint32_t y = 0; y < h; ++y) {
+                const uint8_t* srow = src + y * stride;
+                uint8_t* drow = yuyv.data() + y * yuyv_row;
+                for (uint32_t x = 0; x < w; x += 2) {
+                    uint16_t v0 = static_cast<uint16_t>(srow[x * 2] | (srow[x * 2 + 1] << 8));
+                    uint16_t v1 = static_cast<uint16_t>(srow[x * 2 + 2] | (srow[x * 2 + 3] << 8));
+                    int r0 = ((v0 >> 11) & 0x1f) * 255 / 31;
+                    int g0 = ((v0 >> 5) & 0x3f) * 255 / 63;
+                    int b0 = (v0 & 0x1f) * 255 / 31;
+                    int r1 = ((v1 >> 11) & 0x1f) * 255 / 31;
+                    int g1 = ((v1 >> 5) & 0x3f) * 255 / 63;
+                    int b1 = (v1 & 0x1f) * 255 / 31;
+                    RgbPairToYuyv(r0, g0, b0, r1, g1, b1, drow + x * 2);
+                }
+            }
+        } else {
+            return;
+        }
+
+        std::lock_guard<std::mutex> lock(self->mu_);
+        if (self->stopped_) return;
+        self->width_ = w;
+        self->height_ = h;
+        self->latest_frame_ = std::move(yuyv);
+        self->frame_seq_++;
+        self->cv_.notify_one();
+    }
+
+    std::mutex recorder_mu_;
+    BMediaRecorder* recorder_ = nullptr;
+    media_node input_node_{};
+    bool has_input_node_ = false;
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::vector<uint8_t> latest_frame_;
+    uint32_t width_ = 0;
+    uint32_t height_ = 0;
+    uint32_t fps_ = 30;
+    uint64_t frame_seq_ = 0;
+    uint64_t read_seq_ = 0;
+    bool stopped_ = true;
+};
+
 }  // namespace
 
 extern "C" {
@@ -2564,6 +2870,33 @@ void be_audio_in_stop(BeAudioInHandle* audio_in) {
 
 void be_audio_in_destroy(BeAudioInHandle* audio_in) {
     delete reinterpret_cast<RslAudioRecorder*>(audio_in);
+}
+
+BeVideoInHandle* be_video_in_create() {
+    return reinterpret_cast<BeVideoInHandle*>(new RslVideoRecorder());
+}
+
+bool be_video_in_start(BeVideoInHandle* video_in, uint32_t* out_width, uint32_t* out_height,
+                       uint32_t* out_fps) {
+    if (video_in == nullptr) return false;
+    return reinterpret_cast<RslVideoRecorder*>(video_in)->Start(out_width, out_height, out_fps);
+}
+
+size_t be_video_in_read(BeVideoInHandle* video_in, uint8_t* out, size_t max_len,
+                        uint32_t timeout_ms, uint32_t* out_width, uint32_t* out_height) {
+    if (video_in == nullptr) return 0;
+    return reinterpret_cast<RslVideoRecorder*>(video_in)->Read(out, max_len, timeout_ms,
+                                                               out_width, out_height);
+}
+
+void be_video_in_stop(BeVideoInHandle* video_in) {
+    if (video_in != nullptr) {
+        reinterpret_cast<RslVideoRecorder*>(video_in)->Stop();
+    }
+}
+
+void be_video_in_destroy(BeVideoInHandle* video_in) {
+    delete reinterpret_cast<RslVideoRecorder*>(video_in);
 }
 
 }  // extern "C"

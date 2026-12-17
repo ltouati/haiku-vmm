@@ -7,3 +7,4 @@ pub mod control;
 pub mod keymap;
 pub mod session;
 pub mod shm;
+pub mod video;

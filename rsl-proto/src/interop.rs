@@ -9,6 +9,7 @@ use crate::{DEFAULT_HOST_MOUNT, linux_to_renku_path};
 
 pub const DEFAULT_INTEROP_PORT: u32 = 20_001;
 pub const DEFAULT_AUDIO_PORT: u32 = 20_002;
+pub const DEFAULT_VIDEO_PORT: u32 = 20_003;
 
 pub const MAX_INTEROP_FRAME_LEN: usize = 2 * 1024 * 1024;
 pub const MAX_INTEROP_ARGS: usize = 128;
@@ -20,6 +21,15 @@ pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
 pub const AUDIO_CHANNELS: u16 = 2;
 pub const AUDIO_BITS_PER_SAMPLE: u16 = 16;
 pub const MAX_AUDIO_CHUNK_LEN: usize = 65_536;
+
+pub const VIDEO_MAGIC: [u8; 4] = *b"RSLV";
+pub const VIDEO_FOURCC_YUYV: u32 = u32::from_le_bytes(*b"YUYV");
+pub const VIDEO_DEFAULT_WIDTH: u32 = 640;
+pub const VIDEO_DEFAULT_HEIGHT: u32 = 480;
+pub const VIDEO_DEFAULT_FPS: u32 = 30;
+pub const MAX_VIDEO_WIDTH: u32 = 3840;
+pub const MAX_VIDEO_HEIGHT: u32 = 2160;
+pub const MAX_VIDEO_FRAME_LEN: usize = (MAX_VIDEO_WIDTH as usize) * (MAX_VIDEO_HEIGHT as usize) * 2;
 
 const REQ_OPEN: u8 = 0x01;
 const REQ_RUN: u8 = 0x02;
@@ -463,6 +473,106 @@ pub fn read_audio_chunk<R: Read>(r: &mut R, out: &mut Vec<u8>) -> io::Result<Opt
     Ok(Some(len))
 }
 
+/// Video stream header sent once at the start of a `VirtIO-Vsock` port `20003` connection
+/// (host webcam -> Linux guest V4L2 loopback).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoStreamHeader {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub fourcc: u32,
+}
+
+impl Default for VideoStreamHeader {
+    fn default() -> Self {
+        Self {
+            width: VIDEO_DEFAULT_WIDTH,
+            height: VIDEO_DEFAULT_HEIGHT,
+            fps: VIDEO_DEFAULT_FPS,
+            fourcc: VIDEO_FOURCC_YUYV,
+        }
+    }
+}
+
+/// Write a `VideoStreamHeader` (`RSLV` + width/height/fps/fourcc LE).
+pub fn write_video_header<W: Write>(w: &mut W, h: &VideoStreamHeader) -> io::Result<()> {
+    let mut buf = [0u8; 20];
+    buf[0..4].copy_from_slice(&VIDEO_MAGIC);
+    buf[4..8].copy_from_slice(&h.width.to_le_bytes());
+    buf[8..12].copy_from_slice(&h.height.to_le_bytes());
+    buf[12..16].copy_from_slice(&h.fps.to_le_bytes());
+    buf[16..20].copy_from_slice(&h.fourcc.to_le_bytes());
+    w.write_all(&buf)?;
+    w.flush()
+}
+
+/// Read and validate a `VideoStreamHeader`.
+pub fn read_video_header<R: Read>(r: &mut R) -> io::Result<VideoStreamHeader> {
+    let mut buf = [0u8; 20];
+    r.read_exact(&mut buf)?;
+    if buf[0..4] != VIDEO_MAGIC {
+        return Err(invalid_data("invalid video stream magic"));
+    }
+    let width = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+    let height = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+    let fps = u32::from_le_bytes(buf[12..16].try_into().unwrap());
+    let fourcc = u32::from_le_bytes(buf[16..20].try_into().unwrap());
+    if width == 0
+        || height == 0
+        || width > MAX_VIDEO_WIDTH
+        || height > MAX_VIDEO_HEIGHT
+        || !width.is_multiple_of(2)
+        || fps == 0
+        || fps > 120
+        || fourcc != VIDEO_FOURCC_YUYV
+    {
+        return Err(invalid_data(format!(
+            "unsupported video format: {width}x{height}@{fps} fourcc=0x{fourcc:08x}"
+        )));
+    }
+    Ok(VideoStreamHeader {
+        width,
+        height,
+        fps,
+        fourcc,
+    })
+}
+
+/// Write a raw video frame (`len == 0` signals clean end-of-stream).
+pub fn write_video_frame<W: Write>(w: &mut W, frame: &[u8]) -> io::Result<()> {
+    if frame.len() > MAX_VIDEO_FRAME_LEN {
+        return Err(invalid_data("video frame exceeds MAX_VIDEO_FRAME_LEN"));
+    }
+    let len = frame.len() as u32;
+    w.write_all(&len.to_le_bytes())?;
+    if !frame.is_empty() {
+        w.write_all(frame)?;
+    }
+    Ok(())
+}
+
+/// Read the next video frame (`Ok(None)` on EOF or 0-length end marker).
+pub fn read_video_frame<R: Read>(r: &mut R, out: &mut Vec<u8>) -> io::Result<Option<usize>> {
+    let mut len_buf = [0u8; 4];
+    match r.read_exact(&mut len_buf) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len == 0 {
+        return Ok(None);
+    }
+    if len > MAX_VIDEO_FRAME_LEN {
+        return Err(invalid_data(format!(
+            "video frame length {len} exceeds MAX_VIDEO_FRAME_LEN"
+        )));
+    }
+    out.resize(len, 0);
+    r.read_exact(out)?;
+    Ok(Some(len))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -566,5 +676,44 @@ mod tests {
         let mut bad = Vec::new();
         bad.extend_from_slice(&((MAX_AUDIO_CHUNK_LEN as u32) + 1).to_le_bytes());
         assert!(read_audio_chunk(&mut Cursor::new(bad), &mut buf).is_err());
+    }
+
+    #[test]
+    fn test_video_header_and_frame_roundtrip_and_bounds() {
+        let mut wire = Vec::new();
+        let hdr = VideoStreamHeader {
+            width: 1280,
+            height: 720,
+            fps: 30,
+            fourcc: VIDEO_FOURCC_YUYV,
+        };
+        write_video_header(&mut wire, &hdr).unwrap();
+        write_video_frame(&mut wire, &[0x80, 0x10, 0x80, 0x20]).unwrap();
+        write_video_frame(&mut wire, &[]).unwrap();
+
+        let mut cur = Cursor::new(wire);
+        assert_eq!(read_video_header(&mut cur).unwrap(), hdr);
+        let mut buf = Vec::new();
+        assert_eq!(read_video_frame(&mut cur, &mut buf).unwrap(), Some(4));
+        assert_eq!(buf, vec![0x80, 0x10, 0x80, 0x20]);
+        assert_eq!(read_video_frame(&mut cur, &mut buf).unwrap(), None);
+
+        // Odd width and oversized frame rejected
+        let mut bad_hdr = Vec::new();
+        write_video_header(
+            &mut bad_hdr,
+            &VideoStreamHeader {
+                width: 641,
+                height: 480,
+                fps: 30,
+                fourcc: VIDEO_FOURCC_YUYV,
+            },
+        )
+        .unwrap();
+        assert!(read_video_header(&mut Cursor::new(bad_hdr)).is_err());
+
+        let mut bad_len = Vec::new();
+        bad_len.extend_from_slice(&((MAX_VIDEO_FRAME_LEN as u32) + 1).to_le_bytes());
+        assert!(read_video_frame(&mut Cursor::new(bad_len), &mut buf).is_err());
     }
 }

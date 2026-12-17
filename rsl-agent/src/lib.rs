@@ -8,6 +8,8 @@ pub mod ports;
 pub mod pty;
 pub mod user;
 #[cfg(target_os = "linux")]
+pub mod video;
+#[cfg(target_os = "linux")]
 pub mod wayland;
 
 use std::collections::HashMap;

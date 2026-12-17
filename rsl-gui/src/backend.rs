@@ -186,6 +186,11 @@ pub mod renku {
         _private: [u8; 0],
     }
 
+    #[repr(C)]
+    pub struct BeVideoInHandle {
+        _private: [u8; 0],
+    }
+
     unsafe extern "C" {
         fn be_audio_create() -> *mut BeAudioHandle;
         fn be_audio_configure(audio: *mut BeAudioHandle, sample_rate: u32, channels: u16);
@@ -206,6 +211,23 @@ pub mod renku {
         ) -> usize;
         fn be_audio_in_stop(audio_in: *mut BeAudioInHandle);
         fn be_audio_in_destroy(audio_in: *mut BeAudioInHandle);
+        fn be_video_in_create() -> *mut BeVideoInHandle;
+        fn be_video_in_start(
+            video_in: *mut BeVideoInHandle,
+            out_width: *mut u32,
+            out_height: *mut u32,
+            out_fps: *mut u32,
+        ) -> bool;
+        fn be_video_in_read(
+            video_in: *mut BeVideoInHandle,
+            out: *mut u8,
+            max_len: usize,
+            timeout_ms: u32,
+            out_width: *mut u32,
+            out_height: *mut u32,
+        ) -> usize;
+        fn be_video_in_stop(video_in: *mut BeVideoInHandle);
+        fn be_video_in_destroy(video_in: *mut BeVideoInHandle);
         fn be_app_create(cb: BeCallbacks) -> *mut BeAppHandle;
         fn be_app_run(app: *mut BeAppHandle);
         fn be_app_quit(app: *mut BeAppHandle);
@@ -768,6 +790,71 @@ pub mod renku {
         fn stop(&self) {
             if !self.handle.is_null() {
                 unsafe { be_audio_in_stop(self.handle) };
+            }
+        }
+    }
+
+    /// Native RenkuOS Media Kit (`BMediaRecorder`) webcam source backing `VideoCaptureBridge`.
+    pub struct RenkuVideoSource {
+        handle: *mut BeVideoInHandle,
+    }
+
+    // SAFETY: `RslVideoRecorder` synchronizes all frame-mailbox & lifecycle ops internally.
+    unsafe impl Send for RenkuVideoSource {}
+    unsafe impl Sync for RenkuVideoSource {}
+
+    impl RenkuVideoSource {
+        #[must_use]
+        pub fn new() -> Arc<Self> {
+            Arc::new(Self {
+                handle: unsafe { be_video_in_create() },
+            })
+        }
+    }
+
+    impl Drop for RenkuVideoSource {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                unsafe { be_video_in_destroy(self.handle) };
+                self.handle = std::ptr::null_mut();
+            }
+        }
+    }
+
+    impl crate::video::VideoSource for RenkuVideoSource {
+        fn start(&self) -> Option<(u32, u32, u32)> {
+            if self.handle.is_null() {
+                return None;
+            }
+            let mut w = 0u32;
+            let mut h = 0u32;
+            let mut fps = 30u32;
+            let ok = unsafe { be_video_in_start(self.handle, &mut w, &mut h, &mut fps) };
+            if ok { Some((w, h, fps)) } else { None }
+        }
+
+        fn read_frame(&self, out: &mut [u8], timeout_ms: u32) -> (usize, u32, u32) {
+            if self.handle.is_null() || out.is_empty() {
+                return (0, 0, 0);
+            }
+            let mut w = 0u32;
+            let mut h = 0u32;
+            let n = unsafe {
+                be_video_in_read(
+                    self.handle,
+                    out.as_mut_ptr(),
+                    out.len(),
+                    timeout_ms,
+                    &mut w,
+                    &mut h,
+                )
+            };
+            (n, w, h)
+        }
+
+        fn stop(&self) {
+            if !self.handle.is_null() {
+                unsafe { be_video_in_stop(self.handle) };
             }
         }
     }

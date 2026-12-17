@@ -16,6 +16,7 @@ struct CliArgs {
     shm_area_file: Option<PathBuf>,
     daemon_sock: Option<PathBuf>,
     audio_unix: Option<PathBuf>,
+    video_unix: Option<PathBuf>,
     deskbar: bool,
     no_clipboard: bool,
     tray_addon: Option<PathBuf>,
@@ -30,6 +31,7 @@ fn parse_args() -> CliArgs {
     let mut shm_area_file: Option<PathBuf> = None;
     let mut daemon_sock: Option<PathBuf> = None;
     let mut audio_unix: Option<PathBuf> = None;
+    let mut video_unix: Option<PathBuf> = None;
     let mut deskbar = false;
     let mut no_clipboard = false;
     let mut tray_addon: Option<PathBuf> = None;
@@ -62,6 +64,11 @@ fn parse_args() -> CliArgs {
             "--audio-unix" => {
                 if let Some(p) = args.next() {
                     audio_unix = Some(PathBuf::from(p));
+                }
+            }
+            "--video-unix" => {
+                if let Some(p) = args.next() {
+                    video_unix = Some(PathBuf::from(p));
                 }
             }
             "--deskbar" => {
@@ -106,6 +113,7 @@ fn parse_args() -> CliArgs {
         shm_area_file,
         daemon_sock,
         audio_unix,
+        video_unix,
         deskbar,
         no_clipboard,
         tray_addon,
@@ -332,6 +340,10 @@ fn run_platform(cli: CliArgs) {
         let sink = rsl_gui::backend::renku::RenkuAudioSink::new();
         rsl_gui::audio::AudioBridge::start(sock, sink).ok()
     });
+    let mut video_capture_bridge = cli.video_unix.and_then(|sock| {
+        let source = rsl_gui::backend::renku::RenkuVideoSource::new();
+        rsl_gui::video::VideoCaptureBridge::start(sock, source).ok()
+    });
     let tray_addon = resolve_tray_addon(cli.tray_addon);
 
     let handler: Arc<dyn GuiEventHandler> = Arc::new(AppEventHandler {
@@ -348,6 +360,9 @@ fn run_platform(cli: CliArgs) {
     }
     if let Some(ref mut acb) = audio_capture_bridge {
         acb.stop();
+    }
+    if let Some(ref mut vcb) = video_capture_bridge {
+        vcb.stop();
     }
     if let Some(ref ctrl) = control {
         ctrl.stop();
