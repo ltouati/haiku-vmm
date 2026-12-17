@@ -95,6 +95,78 @@ const GLOBAL_OUTPUT: u32 = 5;
 const GLOBAL_SUBCOMPOSITOR: u32 = 6;
 const GLOBAL_DATA_DEVICE_MGR: u32 = 7;
 const GLOBAL_XDG_DECORATION_MGR: u32 = 8;
+const GLOBAL_LINUX_DMABUF: u32 = 9;
+
+// DRM FourCC formats & modifiers for zwp_linux_dmabuf_v1
+const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241; // 'AR24'
+const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258; // 'XR24'
+const DRM_FORMAT_ABGR8888: u32 = 0x3432_4241; // 'AB24'
+const DRM_FORMAT_XBGR8888: u32 = 0x3432_4258; // 'XB24'
+const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+const ZWP_LINUX_BUFFER_PARAMS_FLAGS_Y_INVERT: u32 = 1;
+const MAX_DMABUF_BUFFERS: usize = 256;
+const MAX_DMABUF_PARAMS: usize = 64;
+
+// Linux DRM / VirtIO-GPU ioctl numbers (x86_64 UAPI)
+const DRM_IOCTL_GEM_CLOSE: libc::c_ulong = 0x4008_6409;
+const DRM_IOCTL_PRIME_FD_TO_HANDLE: libc::c_ulong = 0xC00C_642E;
+const DRM_IOCTL_VIRTGPU_MAP: libc::c_ulong = 0xC010_6441;
+const DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST: libc::c_ulong = 0xC02C_6446;
+const DRM_IOCTL_VIRTGPU_WAIT: libc::c_ulong = 0xC008_6448;
+
+const DMABUF_SUPPORTED_FORMATS: &[u32] = &[
+    DRM_FORMAT_ARGB8888,
+    DRM_FORMAT_XRGB8888,
+    DRM_FORMAT_ABGR8888,
+    DRM_FORMAT_XBGR8888,
+];
+
+#[repr(C)]
+struct DrmGemClose {
+    handle: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+struct DrmPrimeHandle {
+    handle: u32,
+    flags: u32,
+    fd: i32,
+}
+
+#[repr(C)]
+struct DrmVirtgpuMap {
+    offset: u64,
+    handle: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+struct DrmVirtgpu3dBox {
+    x: u32,
+    y: u32,
+    z: u32,
+    w: u32,
+    h: u32,
+    d: u32,
+}
+
+#[repr(C)]
+struct DrmVirtgpu3dTransferFromHost {
+    bo_handle: u32,
+    bx: DrmVirtgpu3dBox,
+    level: u32,
+    offset: u32,
+    stride: u32,
+    layer_stride: u32,
+}
+
+#[repr(C)]
+struct DrmVirtgpu3dWait {
+    handle: u32,
+    flags: u32,
+}
 
 /// Minimal valid XKB v1 US QWERTY keymap matching standard Linux evdev keycodes (+8 XKB offset).
 const MINIMAL_XKB_KEYMAP: &str = r#"xkb_keymap {
@@ -1161,8 +1233,223 @@ impl Drop for ShmPool {
     }
 }
 
+struct DmabufBacking {
+    drm_fd: Option<Arc<OwnedFd>>,
+    _dmabuf_fd: OwnedFd,
+    bo_handle: u32,
+    is_virtgpu: bool,
+    ptr: *mut u8,
+    map_len: usize,
+    y_invert: bool,
+    swap_rb: bool,
+    opaque: bool,
+}
+
+impl DmabufBacking {
+    #[allow(clippy::too_many_arguments)]
+    fn import(
+        drm_fd: Option<Arc<OwnedFd>>,
+        dmabuf_fd: OwnedFd,
+        offset: usize,
+        stride: usize,
+        height: usize,
+        format: u32,
+        flags: u32,
+    ) -> io::Result<Self> {
+        let map_len = stride
+            .checked_mul(height)
+            .and_then(|n| n.checked_add(offset))
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "dmabuf size overflow"))?;
+        if map_len == 0 || map_len > MAX_CLIENT_SHM_BYTES {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "dmabuf size out of range",
+            ));
+        }
+
+        let mut bo_handle: u32 = 0;
+        let mut is_virtgpu = false;
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+
+        if let Some(ref dfd) = drm_fd {
+            let mut prime = DrmPrimeHandle {
+                handle: 0,
+                flags: 0,
+                fd: dmabuf_fd.as_raw_fd(),
+            };
+            let rc = unsafe {
+                libc::ioctl(
+                    dfd.as_raw_fd(),
+                    DRM_IOCTL_PRIME_FD_TO_HANDLE as _,
+                    &mut prime,
+                )
+            };
+            if rc == 0 && prime.handle != 0 {
+                bo_handle = prime.handle;
+                let mut vmap = DrmVirtgpuMap {
+                    offset: 0,
+                    handle: bo_handle,
+                    pad: 0,
+                };
+                let mrc = unsafe {
+                    libc::ioctl(dfd.as_raw_fd(), DRM_IOCTL_VIRTGPU_MAP as _, &mut vmap)
+                };
+                if mrc == 0 {
+                    let p = unsafe {
+                        libc::mmap(
+                            std::ptr::null_mut(),
+                            map_len,
+                            libc::PROT_READ,
+                            libc::MAP_SHARED,
+                            dfd.as_raw_fd(),
+                            vmap.offset as libc::off_t,
+                        )
+                    };
+                    if p != libc::MAP_FAILED {
+                        ptr = p.cast();
+                        is_virtgpu = true;
+                    }
+                }
+            }
+        }
+
+        if ptr.is_null() {
+            let p = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    map_len,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    dmabuf_fd.as_raw_fd(),
+                    0,
+                )
+            };
+            if p == libc::MAP_FAILED {
+                let err = io::Error::last_os_error();
+                if bo_handle != 0
+                    && let Some(ref dfd) = drm_fd
+                {
+                    let mut close = DrmGemClose {
+                        handle: bo_handle,
+                        pad: 0,
+                    };
+                    unsafe {
+                        libc::ioctl(dfd.as_raw_fd(), DRM_IOCTL_GEM_CLOSE as _, &mut close);
+                    }
+                }
+                return Err(err);
+            }
+            ptr = p.cast();
+        }
+
+        let swap_rb = matches!(format, DRM_FORMAT_ABGR8888 | DRM_FORMAT_XBGR8888);
+        let opaque = matches!(format, DRM_FORMAT_XRGB8888 | DRM_FORMAT_XBGR8888);
+        let y_invert = (flags & ZWP_LINUX_BUFFER_PARAMS_FLAGS_Y_INVERT) != 0;
+
+        Ok(Self {
+            drm_fd,
+            _dmabuf_fd: dmabuf_fd,
+            bo_handle,
+            is_virtgpu,
+            ptr,
+            map_len,
+            y_invert,
+            swap_rb,
+            opaque,
+        })
+    }
+
+    fn sync_from_host(&self, x: u32, y: u32, w: u32, h: u32) {
+        if !self.is_virtgpu || self.bo_handle == 0 {
+            return;
+        }
+        let Some(ref dfd) = self.drm_fd else {
+            return;
+        };
+        let mut xfer = DrmVirtgpu3dTransferFromHost {
+            bo_handle: self.bo_handle,
+            bx: DrmVirtgpu3dBox {
+                x,
+                y,
+                z: 0,
+                w,
+                h,
+                d: 1,
+            },
+            level: 0,
+            offset: 0,
+            stride: 0,
+            layer_stride: 0,
+        };
+        let rc = unsafe {
+            libc::ioctl(
+                dfd.as_raw_fd(),
+                DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST as _,
+                &mut xfer,
+            )
+        };
+        if rc == 0 {
+            let mut wait = DrmVirtgpu3dWait {
+                handle: self.bo_handle,
+                flags: 0,
+            };
+            unsafe {
+                libc::ioctl(dfd.as_raw_fd(), DRM_IOCTL_VIRTGPU_WAIT as _, &mut wait);
+            }
+        }
+    }
+
+    fn slice(&self) -> &[u8] {
+        if self.ptr.is_null() || self.map_len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.ptr, self.map_len) }
+        }
+    }
+}
+
+impl Drop for DmabufBacking {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.map_len > 0 {
+            unsafe {
+                libc::munmap(self.ptr.cast(), self.map_len);
+            }
+        }
+        if self.bo_handle != 0
+            && let Some(ref dfd) = self.drm_fd
+        {
+            let mut close = DrmGemClose {
+                handle: self.bo_handle,
+                pad: 0,
+            };
+            unsafe {
+                libc::ioctl(dfd.as_raw_fd(), DRM_IOCTL_GEM_CLOSE as _, &mut close);
+            }
+        }
+    }
+}
+
+struct DmabufPlaneParam {
+    fd: OwnedFd,
+    offset: u32,
+    stride: u32,
+    modifier: u64,
+}
+
+#[derive(Default)]
+struct DmabufParamsState {
+    plane0: Option<DmabufPlaneParam>,
+    invalid_plane: bool,
+    used: bool,
+}
+
+enum BufferBacking {
+    Shm(Rc<RefCell<ShmPool>>),
+    Dmabuf(DmabufBacking),
+}
+
 struct BufferInfo {
-    pool: Rc<RefCell<ShmPool>>,
+    backing: BufferBacking,
     offset: usize,
     width: u32,
     height: u32,
@@ -1446,6 +1733,9 @@ enum ObjKind {
     DataSource,
     DataDevice,
     DataOffer,
+    LinuxDmabuf,
+    LinuxBufferParams,
+    LinuxDmabufFeedback,
 }
 
 /// Wayland wire-format message encoder/decoder helpers.
@@ -1743,6 +2033,79 @@ fn create_keymap_memfd(keymap_text: &str) -> io::Result<(OwnedFd, u32)> {
     Ok((fd, total_len as u32))
 }
 
+/// Probe `/dev/dri/renderD128` (VirtIO-GPU 3D render node) and return `(fd, st_rdev)`.
+#[cfg(target_os = "linux")]
+fn probe_drm_render_node() -> Option<(Arc<OwnedFd>, u64)> {
+    let raw = unsafe {
+        libc::open(
+            c"/dev/dri/renderD128".as_ptr(),
+            libc::O_RDWR | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return None;
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+        return None;
+    }
+    #[allow(clippy::unnecessary_cast)]
+    Some((Arc::new(fd), st.st_rdev as u64))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn probe_drm_render_node() -> Option<(Arc<OwnedFd>, u64)> {
+    None
+}
+
+/// Build a sealed read-only memfd containing the `zwp_linux_dmabuf_feedback_v1` format table
+/// (each entry is 16 bytes: `{ u32 format, u32 pad, u64 modifier }`).
+fn create_dmabuf_format_table_memfd(entries: &[(u32, u64)]) -> io::Result<(OwnedFd, u32)> {
+    let mut raw_fd = unsafe {
+        libc::syscall(
+            libc::SYS_memfd_create,
+            c"rsl-dmabuf-fmt".as_ptr(),
+            libc::MFD_CLOEXEC | MFD_NOEXEC_SEAL,
+        ) as RawFd
+    };
+    if raw_fd < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
+        raw_fd = unsafe {
+            libc::syscall(
+                libc::SYS_memfd_create,
+                c"rsl-dmabuf-fmt".as_ptr(),
+                libc::MFD_CLOEXEC,
+            ) as RawFd
+        };
+    }
+    if raw_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let mut bytes = Vec::with_capacity(entries.len() * 16);
+    for &(fmt, modifier) in entries {
+        bytes.extend_from_slice(&fmt.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&modifier.to_le_bytes());
+    }
+    let mut written = 0;
+    while written < bytes.len() {
+        let n = unsafe {
+            libc::write(
+                fd.as_raw_fd(),
+                bytes[written..].as_ptr().cast(),
+                bytes.len() - written,
+            )
+        };
+        if n <= 0 {
+            return Err(io::Error::last_os_error());
+        }
+        written += n as usize;
+    }
+    let _ = unsafe { libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_SET) };
+    Ok((fd, bytes.len() as u32))
+}
+
 /// Query the peer PID of a Unix domain socket via `SO_PEERCRED` (Linux only).
 #[cfg(target_os = "linux")]
 fn unix_peer_pid(fd: RawFd) -> Option<i32> {
@@ -1919,6 +2282,9 @@ struct WaylandClient {
     focused_kb_surface: Option<u32>,
     focused_ptr_surface: Option<u32>,
     last_ptr_pos: (f32, f32),
+    drm_render_fd: Option<Arc<OwnedFd>>,
+    drm_render_dev_t: Option<u64>,
+    dmabuf_params: HashMap<u32, DmabufParamsState>,
 }
 
 impl WaylandClient {
@@ -1928,6 +2294,18 @@ impl WaylandClient {
         objects.insert(1, ObjKind::Display);
         let host_events = Arc::new(ClientEventQueue::new()?);
         bridge.register_client(&host_events);
+        let (drm_render_fd, drm_render_dev_t) = match probe_drm_render_node() {
+            Some((fd, dev_t)) => (Some(fd), Some(dev_t)),
+            None => {
+                // In unit tests without /dev/dri/renderD128, still expose a synthetic dev_t so
+                // zwp_linux_dmabuf_v1 protocol tests run deterministically in CI.
+                #[cfg(test)]
+                let fallback = (None, Some(0x0000_0000_0000_E280u64));
+                #[cfg(not(test))]
+                let fallback = (None, None);
+                fallback
+            }
+        };
         Ok(Self {
             stream,
             peer_pid,
@@ -1963,6 +2341,9 @@ impl WaylandClient {
             focused_kb_surface: None,
             focused_ptr_surface: None,
             last_ptr_pos: (0.0, 0.0),
+            drm_render_fd,
+            drm_render_dev_t,
+            dmabuf_params: HashMap::new(),
         })
     }
 
@@ -2243,13 +2624,20 @@ impl WaylandClient {
                     g.u32(name).string(iface).u32(ver);
                     self.send_wl(g.finish())?;
                 }
+                if self.drm_render_dev_t.is_some() {
+                    let mut g = WlMsgWriter::new(reg_id, 0);
+                    g.u32(GLOBAL_LINUX_DMABUF)
+                        .string("zwp_linux_dmabuf_v1")
+                        .u32(4);
+                    self.send_wl(g.finish())?;
+                }
             }
 
             // wl_registry.bind
             (ObjKind::Registry, 0) => {
                 let name = r.u32()?;
                 let _iface = r.string()?;
-                let _version = r.u32()?;
+                let version = r.u32()?;
                 let new_id = r.u32()?;
                 match name {
                     GLOBAL_COMPOSITOR => self.insert_obj(new_id, ObjKind::Compositor)?,
@@ -2300,6 +2688,26 @@ impl WaylandClient {
                     GLOBAL_DATA_DEVICE_MGR => self.insert_obj(new_id, ObjKind::DataDeviceMgr)?,
                     GLOBAL_XDG_DECORATION_MGR => {
                         self.insert_obj(new_id, ObjKind::XdgDecorationMgr)?;
+                    }
+                    GLOBAL_LINUX_DMABUF if self.drm_render_dev_t.is_some() => {
+                        self.insert_obj(new_id, ObjKind::LinuxDmabuf)?;
+                        if version < 4 {
+                            for &fmt in DMABUF_SUPPORTED_FORMATS {
+                                let mut f = WlMsgWriter::new(new_id, 0); // format
+                                f.u32(fmt);
+                                self.send_wl(f.finish())?;
+                                if version >= 3 {
+                                    for &modifier in &[DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID]
+                                    {
+                                        let mut m = WlMsgWriter::new(new_id, 1); // modifier
+                                        m.u32(fmt)
+                                            .u32((modifier >> 32) as u32)
+                                            .u32(modifier as u32);
+                                        self.send_wl(m.finish())?;
+                                    }
+                                }
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -2440,7 +2848,7 @@ impl WaylandClient {
                 self.buffers.insert(
                     buf_id,
                     BufferInfo {
-                        pool: pool_rc,
+                        backing: BufferBacking::Shm(pool_rc),
                         offset: offset as usize,
                         width: width as u32,
                         height: height as u32,
@@ -2485,7 +2893,9 @@ impl WaylandClient {
             (ObjKind::Buffer, 0) => {
                 self.buffers.remove(&obj_id);
                 self.objects.remove(&obj_id);
-                self.send_delete_id(obj_id)?;
+                if obj_id < WL_SERVER_ID_START {
+                    self.send_delete_id(obj_id)?;
+                }
             }
 
             // wl_surface
@@ -3099,8 +3509,251 @@ impl WaylandClient {
                 self.data_offer_order.retain(|&id| id != obj_id);
                 self.objects.remove(&obj_id);
             }
+
+            // zwp_linux_dmabuf_v1
+            (ObjKind::LinuxDmabuf, 0) => {
+                // destroy
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+            (ObjKind::LinuxDmabuf, 1) => {
+                // create_params(params_id: new_id)
+                let params_id = r.u32()?;
+                if self.dmabuf_params.len() >= MAX_DMABUF_PARAMS {
+                    return Err(io::Error::new(
+                        ErrorKind::OutOfMemory,
+                        "too many live zwp_linux_buffer_params_v1 objects",
+                    ));
+                }
+                self.insert_obj(params_id, ObjKind::LinuxBufferParams)?;
+                self.dmabuf_params
+                    .insert(params_id, DmabufParamsState::default());
+            }
+            (ObjKind::LinuxDmabuf, 2) => {
+                // get_default_feedback(id: new_id)
+                let fb_id = r.u32()?;
+                self.insert_obj(fb_id, ObjKind::LinuxDmabufFeedback)?;
+                self.send_dmabuf_feedback(fb_id)?;
+            }
+            (ObjKind::LinuxDmabuf, 3) => {
+                // get_surface_feedback(id: new_id, surface: object)
+                let fb_id = r.u32()?;
+                let _surface_id = r.u32()?;
+                self.insert_obj(fb_id, ObjKind::LinuxDmabufFeedback)?;
+                self.send_dmabuf_feedback(fb_id)?;
+            }
+
+            // zwp_linux_dmabuf_feedback_v1
+            (ObjKind::LinuxDmabufFeedback, 0) => {
+                // destroy
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+
+            // zwp_linux_buffer_params_v1
+            (ObjKind::LinuxBufferParams, 0) => {
+                // destroy
+                self.dmabuf_params.remove(&obj_id);
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+            (ObjKind::LinuxBufferParams, 1) => {
+                // add(fd: fd, plane_idx: uint, offset: uint, stride: uint, mod_hi: uint, mod_lo: uint)
+                let fd = fds.pop_front().ok_or_else(|| {
+                    io::Error::new(
+                        ErrorKind::InvalidInput,
+                        "zwp_linux_buffer_params_v1.add missing fd",
+                    )
+                })?;
+                let plane_idx = r.u32()?;
+                let offset = r.u32()?;
+                let stride = r.u32()?;
+                let mod_hi = r.u32()?;
+                let mod_lo = r.u32()?;
+                let modifier = (u64::from(mod_hi) << 32) | u64::from(mod_lo);
+                if let Some(params) = self.dmabuf_params.get_mut(&obj_id) {
+                    if plane_idx == 0 && params.plane0.is_none() {
+                        params.plane0 = Some(DmabufPlaneParam {
+                            fd,
+                            offset,
+                            stride,
+                            modifier,
+                        });
+                    } else {
+                        params.invalid_plane = true;
+                    }
+                }
+            }
+            (ObjKind::LinuxBufferParams, 2) => {
+                // create(width: int, height: int, format: uint, flags: uint)
+                let width = r.i32()?;
+                let height = r.i32()?;
+                let format = r.u32()?;
+                let flags = r.u32()?;
+                let buf_id = self.alloc_server_obj_id();
+                if self
+                    .create_dmabuf_buffer(obj_id, buf_id, width, height, format, flags)
+                    .is_ok()
+                {
+                    let mut ev = WlMsgWriter::new(obj_id, 0); // created(buffer: new_id)
+                    ev.u32(buf_id);
+                    self.send_wl(ev.finish())?;
+                } else {
+                    let ev = WlMsgWriter::new(obj_id, 1); // failed()
+                    self.send_wl(ev.finish())?;
+                }
+            }
+            (ObjKind::LinuxBufferParams, 3) => {
+                // create_immed(buffer_id: new_id, width: int, height: int, format: uint, flags: uint)
+                let buf_id = r.u32()?;
+                let width = r.i32()?;
+                let height = r.i32()?;
+                let format = r.u32()?;
+                let flags = r.u32()?;
+                self.create_dmabuf_buffer(obj_id, buf_id, width, height, format, flags)?;
+            }
             _ => {}
         }
+        Ok(())
+    }
+
+    fn send_dmabuf_feedback(&self, fb_id: u32) -> io::Result<()> {
+        let Some(dev_t) = self.drm_render_dev_t else {
+            return Ok(());
+        };
+        let mut entries = Vec::with_capacity(DMABUF_SUPPORTED_FORMATS.len() * 2);
+        for &fmt in DMABUF_SUPPORTED_FORMATS {
+            entries.push((fmt, DRM_FORMAT_MOD_LINEAR));
+            entries.push((fmt, DRM_FORMAT_MOD_INVALID));
+        }
+        let (table_fd, table_size) = create_dmabuf_format_table_memfd(&entries)?;
+
+        // 1. format_table(fd, size) — opcode 1
+        let mut ft = WlMsgWriter::new(fb_id, 1);
+        ft.u32(table_size);
+        self.send_wl_with_fd(ft.finish(), table_fd.as_raw_fd())?;
+
+        // 2. main_device(dev_t as 8 LE bytes) — opcode 2
+        let dev_bytes = dev_t.to_le_bytes();
+        let mut md = WlMsgWriter::new(fb_id, 2);
+        md.array(&dev_bytes);
+        self.send_wl(md.finish())?;
+
+        // 3. tranche_target_device(dev_t) — opcode 4
+        let mut td = WlMsgWriter::new(fb_id, 4);
+        td.array(&dev_bytes);
+        self.send_wl(td.finish())?;
+
+        // 4. tranche_formats(u16 indices) — opcode 5
+        let mut idx_bytes = Vec::with_capacity(entries.len() * 2);
+        for i in 0..entries.len() {
+            idx_bytes.extend_from_slice(&(i as u16).to_le_bytes());
+        }
+        let mut tf = WlMsgWriter::new(fb_id, 5);
+        tf.array(&idx_bytes);
+        self.send_wl(tf.finish())?;
+
+        // 5. tranche_flags(0) — opcode 6
+        let mut tfl = WlMsgWriter::new(fb_id, 6);
+        tfl.u32(0);
+        self.send_wl(tfl.finish())?;
+
+        // 6. tranche_done() — opcode 3
+        self.send_wl(WlMsgWriter::new(fb_id, 3).finish())?;
+
+        // 7. done() — opcode 0
+        self.send_wl(WlMsgWriter::new(fb_id, 0).finish())?;
+        Ok(())
+    }
+
+    fn create_dmabuf_buffer(
+        &mut self,
+        params_id: u32,
+        buf_id: u32,
+        width: i32,
+        height: i32,
+        format: u32,
+        flags: u32,
+    ) -> io::Result<()> {
+        let dmabuf_count = self
+            .buffers
+            .values()
+            .filter(|b| matches!(b.backing, BufferBacking::Dmabuf(_)))
+            .count();
+        if dmabuf_count >= MAX_DMABUF_BUFFERS {
+            return Err(io::Error::new(
+                ErrorKind::OutOfMemory,
+                "client exceeded live dmabuf buffer limit",
+            ));
+        }
+        let Some(params) = self.dmabuf_params.get_mut(&params_id) else {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "unknown zwp_linux_buffer_params_v1",
+            ));
+        };
+        if params.used || params.invalid_plane {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "invalid or already-used zwp_linux_buffer_params_v1",
+            ));
+        }
+        params.used = true;
+        let Some(plane0) = params.plane0.take() else {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "zwp_linux_buffer_params_v1 missing plane 0",
+            ));
+        };
+        if width <= 0
+            || height <= 0
+            || width as u32 > MAX_GUI_DIM
+            || height as u32 > MAX_GUI_DIM
+            || !DMABUF_SUPPORTED_FORMATS.contains(&format)
+            || (plane0.modifier != DRM_FORMAT_MOD_LINEAR
+                && plane0.modifier != DRM_FORMAT_MOD_INVALID)
+        {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "unsupported dmabuf dimensions, format, or modifier",
+            ));
+        }
+        let min_stride = (width as usize)
+            .checked_mul(4)
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "dmabuf stride overflow"))?;
+        if (plane0.stride as usize) < min_stride {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "dmabuf stride smaller than row width",
+            ));
+        }
+
+        let backing = DmabufBacking::import(
+            self.drm_render_fd.clone(),
+            plane0.fd,
+            plane0.offset as usize,
+            plane0.stride as usize,
+            height as usize,
+            format,
+            flags,
+        )?;
+        let wl_fmt = if matches!(format, DRM_FORMAT_XRGB8888 | DRM_FORMAT_XBGR8888) {
+            WL_SHM_FORMAT_XRGB8888
+        } else {
+            WL_SHM_FORMAT_ARGB8888
+        };
+        self.insert_obj(buf_id, ObjKind::Buffer)?;
+        self.buffers.insert(
+            buf_id,
+            BufferInfo {
+                backing: BufferBacking::Dmabuf(backing),
+                offset: plane0.offset as usize,
+                width: width as u32,
+                height: height as u32,
+                stride: plane0.stride,
+                format: wl_fmt,
+            },
+        );
         Ok(())
     }
 
@@ -3117,8 +3770,6 @@ impl WaylandClient {
             info.offset,
             info.format,
         );
-        let pool_rc = Rc::clone(&info.pool);
-        let pool = pool_rc.borrow();
         let Some(dst_stride) = (bw as usize).checked_mul(4) else {
             return;
         };
@@ -3159,6 +3810,48 @@ impl WaylandClient {
         };
 
         let copy_bytes = (dw as usize) * 4;
+        let pool_rc = match &info.backing {
+            BufferBacking::Shm(p) => Rc::clone(p),
+            BufferBacking::Dmabuf(dmabuf) => {
+                let sync_y = if dmabuf.y_invert {
+                    bh.saturating_sub(dy.saturating_add(dh))
+                } else {
+                    dy
+                };
+                dmabuf.sync_from_host(dx, sync_y, dw, dh);
+                let src = dmabuf.slice();
+                for row in 0..(dh as usize) {
+                    let y = (dy as usize) + row;
+                    let src_y = if dmabuf.y_invert {
+                        (bh as usize).saturating_sub(1 + y)
+                    } else {
+                        y
+                    };
+                    let src_off = offset + src_y * stride + (dx as usize) * 4;
+                    let dst_off = y * dst_stride + (dx as usize) * 4;
+                    if src_off + copy_bytes <= src.len()
+                        && dst_off + copy_bytes <= frame.pixels.len()
+                    {
+                        let dst_row = &mut frame.pixels[dst_off..dst_off + copy_bytes];
+                        dst_row.copy_from_slice(&src[src_off..src_off + copy_bytes]);
+                        if dmabuf.swap_rb {
+                            for px in dst_row.as_chunks_mut::<4>().0 {
+                                px.swap(0, 2);
+                                if dmabuf.opaque {
+                                    px[3] = 0xFF;
+                                }
+                            }
+                        } else if dmabuf.opaque {
+                            for px in dst_row.as_chunks_mut::<4>().0 {
+                                px[3] = 0xFF;
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+        };
+        let pool = pool_rc.borrow();
         // Fast-path contiguous full-width updates in a single read_at (avoids 720-1080 pread
         // syscalls per frame when the client SHM fd is not F_SEAL_SHRINK-sealed).
         if dx == 0 && copy_bytes == stride && stride == dst_stride {
@@ -5091,9 +5784,16 @@ mod tests {
         let mut reg = WlMsgWriter::new(1, 1);
         reg.u32(2);
         send_with_opt_fd(cfd, &reg.finish(), None).unwrap();
-        for _ in 0..8 {
-            let _ = wl_recv_one(cfd);
+        let mut sy = WlMsgWriter::new(1, 0);
+        sy.u32(3);
+        send_with_opt_fd(cfd, &sy.finish(), None).unwrap();
+        loop {
+            let (oid, op, _, _) = wl_recv_one(cfd);
+            if oid == 3 && op == 0 {
+                break;
+            }
         }
+        let _ = wl_recv_one(cfd); // delete_id(3)
         for (g, iface, ver, id) in [
             (GLOBAL_COMPOSITOR, "wl_compositor", 4, 10),
             (GLOBAL_SHM, "wl_shm", 1, 11),
@@ -5303,9 +6003,16 @@ mod tests {
         let mut reg = WlMsgWriter::new(1, 1);
         reg.u32(2);
         send_with_opt_fd(cfd, &reg.finish(), None).unwrap();
-        for _ in 0..8 {
-            let _ = wl_recv_one(cfd);
+        let mut sy = WlMsgWriter::new(1, 0);
+        sy.u32(3);
+        send_with_opt_fd(cfd, &sy.finish(), None).unwrap();
+        loop {
+            let (oid, op, _, _) = wl_recv_one(cfd);
+            if oid == 3 && op == 0 {
+                break;
+            }
         }
+        let _ = wl_recv_one(cfd); // delete_id(3)
         for (g, iface, ver, id) in [
             (GLOBAL_COMPOSITOR, "wl_compositor", 4, 10),
             (GLOBAL_SHM, "wl_shm", 1, 11),
@@ -6998,5 +7705,182 @@ mod tests {
         assert_eq!(resolve_app_icon_png_in_root(&root, "evil"), None);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_wayland_linux_dmabuf_v4_feedback_and_commit() {
+        let dir = std::env::temp_dir().join(format!("rsl-wl-dmabuf-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let host_sock = dir.join("host.sock");
+        let host_listener = UnixListener::bind(&host_sock).unwrap();
+
+        let host_thread = thread::spawn(move || {
+            let (mut s, _) = host_listener.accept().unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+            let hello = read_gui_guest_msg(&mut s).unwrap();
+            assert!(matches!(hello, GuiGuestMsg::Hello { .. }));
+            write_gui_host_msg(
+                &mut s,
+                &GuiHostMsg::HelloAck {
+                    version: GUI_PROTOCOL_VERSION,
+                    ok: true,
+                    screen_width: 1280,
+                    screen_height: 720,
+                },
+            )
+            .unwrap();
+            loop {
+                match read_gui_guest_msg(&mut s).unwrap() {
+                    GuiGuestMsg::WindowFrame {
+                        buf_width,
+                        buf_height,
+                        pixels,
+                        ..
+                    } => {
+                        return (buf_width, buf_height, pixels);
+                    }
+                    _ => continue,
+                }
+            }
+        });
+
+        let wl_sock = dir.join("wayland-0");
+        let _server = WaylandBridge::start(wl_sock.clone(), GuiHostEndpoint::Unix(host_sock)).unwrap();
+        let client = UnixStream::connect(&wl_sock).unwrap();
+        let _ = client.set_read_timeout(Some(Duration::from_secs(3)));
+        let cfd = client.as_raw_fd();
+
+        // 1. get_registry(2) + sync(3), verify zwp_linux_dmabuf_v1 v4 is advertised
+        let mut gr = WlMsgWriter::new(1, 1);
+        gr.u32(2);
+        send_with_opt_fd(cfd, &gr.finish(), None).unwrap();
+        let mut sy = WlMsgWriter::new(1, 0);
+        sy.u32(3);
+        send_with_opt_fd(cfd, &sy.finish(), None).unwrap();
+
+        let mut saw_dmabuf = false;
+        loop {
+            let (oid, op, payload, _) = wl_recv_one(cfd);
+            if oid == 2 && op == 0 {
+                let mut r = WlArgReader::new(&payload);
+                let name = r.u32().unwrap();
+                let iface = r.string().unwrap();
+                let ver = r.u32().unwrap();
+                if name == GLOBAL_LINUX_DMABUF {
+                    assert_eq!(iface, "zwp_linux_dmabuf_v1");
+                    assert_eq!(ver, 4);
+                    saw_dmabuf = true;
+                }
+            }
+            if oid == 3 && op == 0 {
+                break;
+            }
+        }
+        assert!(saw_dmabuf);
+
+        // 2. Bind compositor(10), xdg_wm_base(12), zwp_linux_dmabuf_v1(15, v4)
+        for (name, iface, ver, id) in [
+            (GLOBAL_COMPOSITOR, "wl_compositor", 4u32, 10u32),
+            (GLOBAL_XDG_WM_BASE, "xdg_wm_base", 2, 12),
+            (GLOBAL_LINUX_DMABUF, "zwp_linux_dmabuf_v1", 4, 15),
+        ] {
+            let mut b = WlMsgWriter::new(2, 0);
+            b.u32(name).string(iface).u32(ver).u32(id);
+            send_with_opt_fd(cfd, &b.finish(), None).unwrap();
+        }
+
+        // 3. Request default feedback (id 16) and verify format_table fd + main_device + done
+        let mut fb = WlMsgWriter::new(15, 2);
+        fb.u32(16);
+        send_with_opt_fd(cfd, &fb.finish(), None).unwrap();
+
+        let mut saw_table_fd = false;
+        let mut saw_main_dev = false;
+        loop {
+            let (oid, op, payload, fd) = wl_recv_one(cfd);
+            if oid == 16 && op == 1 {
+                assert!(!fd.is_empty());
+                let mut r = WlArgReader::new(&payload);
+                let sz = r.u32().unwrap();
+                assert!(sz >= 32 && sz.is_multiple_of(16));
+                saw_table_fd = true;
+            } else if oid == 16 && op == 2 {
+                assert!(payload.len() >= 12); // array len (4) + 8-byte dev_t
+                saw_main_dev = true;
+            } else if oid == 16 && op == 0 {
+                break;
+            }
+        }
+        assert!(saw_table_fd && saw_main_dev);
+
+        // 4. Create surface(20) + xdg_surface(21) + xdg_toplevel(22), ack configure
+        let mut cs = WlMsgWriter::new(10, 0);
+        cs.u32(20);
+        send_with_opt_fd(cfd, &cs.finish(), None).unwrap();
+        let mut gx = WlMsgWriter::new(12, 2);
+        gx.u32(21).u32(20);
+        send_with_opt_fd(cfd, &gx.finish(), None).unwrap();
+        let mut gt = WlMsgWriter::new(21, 1);
+        gt.u32(22);
+        send_with_opt_fd(cfd, &gt.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(20, 6).finish(), None).unwrap();
+        loop {
+            let (oid, op, _, _) = wl_recv_one(cfd);
+            if oid == 21 && op == 0 {
+                break;
+            }
+        }
+
+        // 5. Create a 2x2 XBGR8888 Y_INVERT dmabuf via create_immed(31):
+        //    row 0 (bottom) = R=0x10, G=0x20, B=0x30, A=0x00
+        //    row 1 (top)    = R=0xAA, G=0xBB, B=0xCC, A=0x00
+        //    After Y_INVERT + XBGR->BGRA swap + opaque alpha, row 0 should be [0xCC, 0xBB, 0xAA, 0xFF].
+        let memfd_raw = unsafe {
+            libc::syscall(
+                libc::SYS_memfd_create,
+                c"wl-dmabuf-test".as_ptr(),
+                libc::MFD_CLOEXEC,
+            ) as RawFd
+        };
+        assert!(memfd_raw >= 0);
+        let memfd = unsafe { OwnedFd::from_raw_fd(memfd_raw) };
+        let mut img = Vec::new();
+        img.extend_from_slice(&[0x10u8, 0x20, 0x30, 0x00].repeat(2));
+        img.extend_from_slice(&[0xAAu8, 0xBB, 0xCC, 0x00].repeat(2));
+        let written = unsafe { libc::write(memfd.as_raw_fd(), img.as_ptr().cast(), img.len()) };
+        assert_eq!(written as usize, img.len());
+
+        // create_params(30)
+        let mut cp = WlMsgWriter::new(15, 1);
+        cp.u32(30);
+        send_with_opt_fd(cfd, &cp.finish(), None).unwrap();
+        // add(fd, plane_idx=0, offset=0, stride=8, mod_hi=0, mod_lo=0)
+        let mut add = WlMsgWriter::new(30, 1);
+        add.u32(0).u32(0).u32(8).u32(0).u32(0);
+        send_with_opt_fd(cfd, &add.finish(), Some(memfd.as_raw_fd())).unwrap();
+        // create_immed(buf=31, w=2, h=2, fmt=XBGR8888, flags=Y_INVERT)
+        let mut ci = WlMsgWriter::new(30, 3);
+        ci.u32(31)
+            .i32(2)
+            .i32(2)
+            .u32(DRM_FORMAT_XBGR8888)
+            .u32(ZWP_LINUX_BUFFER_PARAMS_FLAGS_Y_INVERT);
+        send_with_opt_fd(cfd, &ci.finish(), None).unwrap();
+
+        // attach(31, 0, 0) + damage(0, 0, 2, 2) + commit
+        let mut att = WlMsgWriter::new(20, 1);
+        att.u32(31).i32(0).i32(0);
+        send_with_opt_fd(cfd, &att.finish(), None).unwrap();
+        let mut dmg = WlMsgWriter::new(20, 2);
+        dmg.i32(0).i32(0).i32(2).i32(2);
+        send_with_opt_fd(cfd, &dmg.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(20, 6).finish(), None).unwrap();
+
+        let (w, h, pixels) = host_thread.join().unwrap();
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(&pixels[0..4], &[0xCC, 0xBB, 0xAA, 0xFF]);
+        assert_eq!(&pixels[8..12], &[0x30, 0x20, 0x10, 0xFF]);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

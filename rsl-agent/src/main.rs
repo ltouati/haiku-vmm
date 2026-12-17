@@ -529,6 +529,9 @@ fn main() -> std::io::Result<()> {
     let mut xwayland_child: Option<Child> =
         if _wayland_bridge.is_some() && Path::new("/usr/bin/Xwayland").exists() {
             use std::os::unix::process::CommandExt;
+            // Remove stale X0 lock/socket left on the persistent root disk from a previous boot.
+            let _ = std::fs::remove_file("/tmp/.X0-lock");
+            let _ = std::fs::remove_file("/tmp/.X11-unix/X0");
             let mut xw_cmd = Command::new("/usr/bin/Xwayland");
             xw_cmd
                 .args([":0", "-rootless", "-noreset", "-nolisten", "tcp"])
