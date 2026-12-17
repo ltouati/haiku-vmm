@@ -524,6 +524,30 @@ fn main() -> std::io::Result<()> {
     // If built-in v4l2loopback (/dev/video0) is present, start the on-demand webcam bridge
     // streaming frames from RenkuOS Media Kit (BMediaRecorder) over AF_VSOCK port 20003.
     #[cfg(target_os = "linux")]
+    let mut _systemd_child = if init_mode {
+        maybe_start_systemd()
+    } else {
+        None
+    };
+
+    #[cfg(target_os = "linux")]
+    if init_mode {
+        // Periodic background fstrim so thin QCOW2 disks automatically reclaim freed blocks.
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(20));
+            loop {
+                let _ = Command::new("fstrim")
+                    .arg("/")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                std::thread::sleep(std::time::Duration::from_secs(900));
+            }
+        });
+    }
+
+    #[cfg(target_os = "linux")]
     let mut _ssh_agent_bridge = if init_mode {
         let owner = default_user.as_ref().map(|u| (u.uid, u.gid));
         rsl_agent::interop::SshAgentGuestBridge::start(
@@ -764,6 +788,69 @@ fn maybe_self_update_from_host() {
 
 #[cfg(not(target_os = "linux"))]
 fn maybe_self_update_from_host() {}
+
+#[cfg(target_os = "linux")]
+fn systemd_enabled() -> bool {
+    if let Ok(cmdline) = fs::read_to_string("/proc/cmdline")
+        && cmdline.split_whitespace().any(|t| t == "rsl.systemd=1")
+    {
+        return true;
+    }
+    fs::read_to_string("/etc/rsl.conf")
+        .map(|s| {
+            s.lines().any(|l| {
+                let t = l.trim();
+                t == "systemd=true" || t == "systemd = true" || t == "systemd=1"
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Optional WSL2-style systemd support: when `/etc/rsl.conf` has `systemd=true` (or
+/// `rsl.systemd=1` is on `/proc/cmdline`), launch `/lib/systemd/systemd` inside a child
+/// PID/mount namespace via `unshare --pid --fork --mount-proc` and record its PID in
+/// `/run/rsl-systemd.pid` so `rsl` sessions enter it via `nsenter`.
+#[cfg(target_os = "linux")]
+fn maybe_start_systemd() -> Option<Child> {
+    let _ = fs::remove_file("/run/rsl-systemd.pid");
+    if !systemd_enabled()
+        || !Path::new("/lib/systemd/systemd").exists()
+        || !Path::new("/usr/bin/unshare").exists()
+        || !Path::new("/usr/bin/nsenter").exists()
+    {
+        return None;
+    }
+    eprintln!("rsl-agent: starting optional systemd in child PID namespace");
+    let child = Command::new("/usr/bin/unshare")
+        .args([
+            "--pid",
+            "--fork",
+            "--mount-proc",
+            "/lib/systemd/systemd",
+            "--system",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let unshare_pid = child.id();
+    // Wait briefly for the forked systemd child of `unshare` to appear in /proc/<pid>/task/*/children.
+    std::thread::spawn(move || {
+        for _ in 0..40 {
+            if let Ok(children) = fs::read_to_string(format!(
+                "/proc/{unshare_pid}/task/{unshare_pid}/children"
+            )) && let Some(sd_pid) = children.split_whitespace().next()
+                && !sd_pid.is_empty()
+            {
+                let _ = fs::write("/run/rsl-systemd.pid", sd_pid);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    });
+    Some(child)
+}
 
 /// Minimal X11 Composite client that sends `CompositeRedirectSubwindows(root, Manual)` on
 /// `/tmp/.X11-unix/X0` and holds the connection open so `Xwayland -rootless` emits a separate

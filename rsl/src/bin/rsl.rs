@@ -154,6 +154,14 @@ struct Args {
     #[arg(long, value_name = "NAME")]
     delete_snapshot: Option<String>,
 
+    /// Compact the active VM's thin QCOW2 disk by running `fstrim -v /` inside Linux
+    #[arg(long)]
+    compact: bool,
+
+    /// One-click Linux app installer (`chrome`, `vscode`, `firefox`, or `dev-tools`)
+    #[arg(long, value_name = "APP")]
+    install_app: Option<String>,
+
     /// Create a RenkuOS Deskbar shortcut named `<NAME>` for the trailing Linux command
     #[arg(long, value_name = "NAME")]
     shortcut: Option<String>,
@@ -807,6 +815,14 @@ fn main() -> ExitCode {
         return cmd_list_snapshots(args.distro.as_deref());
     }
 
+    if args.compact {
+        return cmd_compact_disk(&sock, args.distro.as_deref());
+    }
+
+    if let Some(ref app) = args.install_app {
+        return cmd_install_app(&sock, app, &args.deskbar_dir, &args.menu);
+    }
+
     if let Some(ref snap_name) = args.snapshot {
         return cmd_create_snapshot(&sock, args.distro.as_deref(), snap_name);
     }
@@ -1205,6 +1221,148 @@ fn ensure_distro_stopped_for_snapshot(sock: &Path, distro: &str) -> anyhow::Resu
         std::thread::sleep(Duration::from_millis(150));
     }
     anyhow::bail!("timed out waiting for '{distro}' VM to stop cleanly");
+}
+
+fn cmd_compact_disk(sock: &Path, distro_arg: Option<&str>) -> ExitCode {
+    let cfg_dir = default_config_dir();
+    let disk_path = resolve_snapshot_target(&cfg_dir, distro_arg)
+        .ok()
+        .map(|(_, p)| p);
+    let before_mib = disk_path
+        .as_ref()
+        .and_then(|p| fs::metadata(p).ok())
+        .map(|m| m.len() / (1024 * 1024));
+    let req = ExecRequest {
+        argv: vec!["/bin/sh".into(), "-c".into(), "fstrim -v /".into()],
+        env: vec![("RSL_RUN_USER".into(), "root".into())],
+        cwd: "/".into(),
+        pty: None,
+    };
+    match client_exec_buffered(sock, req, &[]) {
+        Ok((0, stdout, _)) => {
+            let trimmed = String::from_utf8_lossy(&stdout);
+            if !trimmed.trim().is_empty() {
+                print!("{trimmed}");
+            }
+            let after_mib = disk_path
+                .as_ref()
+                .and_then(|p| fs::metadata(p).ok())
+                .map(|m| m.len() / (1024 * 1024));
+            if let (Some(b), Some(a)) = (before_mib, after_mib) {
+                println!("Disk image: {b} MiB -> {a} MiB");
+            }
+            ExitCode::SUCCESS
+        }
+        Ok((code, _, stderr)) => {
+            eprintln!(
+                "rsl --compact failed (exit {code}): {}",
+                String::from_utf8_lossy(&stderr).trim()
+            );
+            ExitCode::from(1)
+        }
+        Err(e) => {
+            eprintln!("rsl --compact failed: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cmd_install_app(sock: &Path, app: &str, deskbar_dir: &Path, menu: &str) -> ExitCode {
+    let (needs_gui, script): (bool, &str) = match app {
+        "chrome" => (
+            true,
+            "set -e; export DEBIAN_FRONTEND=noninteractive; apt-get update -qq; \
+             apt-get install -y -qq curl gnupg ca-certificates; \
+             curl -fsSL https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -o /tmp/chrome.deb; \
+             apt-get install -y -qq /tmp/chrome.deb; rm -f /tmp/chrome.deb",
+        ),
+        "vscode" => (
+            true,
+            "set -e; export DEBIAN_FRONTEND=noninteractive; apt-get update -qq; \
+             apt-get install -y -qq curl gpg ca-certificates; \
+             curl -fsSL 'https://code.visualstudio.com/sha/download?build=stable&os=linux-deb-x64' -o /tmp/vscode.deb; \
+             apt-get install -y -qq /tmp/vscode.deb; rm -f /tmp/vscode.deb",
+        ),
+        "firefox" => (
+            true,
+            "set -e; export DEBIAN_FRONTEND=noninteractive; apt-get update -qq; \
+             apt-get install -y -qq firefox || apt-get install -y -qq firefox-esr",
+        ),
+        "dev-tools" => (
+            false,
+            "set -e; export DEBIAN_FRONTEND=noninteractive; apt-get update -qq; \
+             apt-get install -y -qq build-essential git curl wget ripgrep fd-find jq tmux htop python3 python3-pip",
+        ),
+        other => {
+            eprintln!(
+                "rsl --install-app: unknown preset '{other}' (expected: chrome, vscode, firefox, or dev-tools)"
+            );
+            return ExitCode::from(2);
+        }
+    };
+
+    let log_path = default_config_dir().join("provision.log");
+    let log_append = |line: &str| {
+        use std::io::Write;
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+            let _ = writeln!(f, "{line}");
+        }
+    };
+    log_append(&format!("=== rsl --install-app {app} ==="));
+
+    if needs_gui
+        && let Ok(status) = client_vm_control(sock, VmControlAction::Status)
+    {
+        let mut cfg = status.config;
+        if !cfg.enable_gui || !cfg.enable_audio {
+            cfg.enable_gui = true;
+            cfg.enable_audio = true;
+            let _ = client_vm_set_config(sock, cfg, true);
+        }
+    }
+
+    println!("Installing '{app}' inside Linux VM...");
+    let req = ExecRequest {
+        argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+        env: vec![("RSL_RUN_USER".into(), "root".into())],
+        cwd: "/".into(),
+        pty: None,
+    };
+    match client_exec_buffered(sock, req, &[]) {
+        Ok((0, _, _)) => {
+            println!("Installed '{app}' successfully.");
+            log_append(&format!("Installed '{app}' successfully."));
+            if needs_gui
+                && let Ok(files) = fetch_guest_desktop_files(sock)
+            {
+                let _ = sync_desktop_entries(
+                    deskbar_dir,
+                    menu,
+                    &resolve_self_bin(),
+                    sock,
+                    Path::new(DEFAULT_DAEMON_AUTOSTART_SCRIPT),
+                    &files,
+                    false,
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Ok((code, _, stderr)) => {
+            let msg = format!(
+                "rsl --install-app {app} failed (exit {code}): {}",
+                String::from_utf8_lossy(&stderr).trim()
+            );
+            eprintln!("{msg}");
+            log_append(&msg);
+            ExitCode::from(1)
+        }
+        Err(e) => {
+            let msg = format!("rsl --install-app {app} failed: {e}");
+            eprintln!("{msg}");
+            log_append(&msg);
+            ExitCode::from(1)
+        }
+    }
 }
 
 fn cmd_list_snapshots(distro_arg: Option<&str>) -> ExitCode {

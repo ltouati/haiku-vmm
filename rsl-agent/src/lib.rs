@@ -904,8 +904,28 @@ fn build_base_command(
     let prog = argv
         .first()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty argv"))?;
-    let mut cmd = Command::new(prog);
-    cmd.args(&argv[1..]);
+    #[cfg(target_os = "linux")]
+    let mut cmd = if let Ok(sd_pid_raw) = std::fs::read_to_string("/run/rsl-systemd.pid")
+        && let Ok(sd_pid) = sd_pid_raw.trim().parse::<u32>()
+        && sd_pid > 1
+        && Path::new(&format!("/proc/{sd_pid}/ns/pid")).exists()
+        && Path::new("/usr/bin/nsenter").exists()
+    {
+        let mut c = Command::new("/usr/bin/nsenter");
+        c.args(["-t", &sd_pid.to_string(), "-p", "-m", "--", prog.as_str()]);
+        c.args(&argv[1..]);
+        c
+    } else {
+        let mut c = Command::new(prog);
+        c.args(&argv[1..]);
+        c
+    };
+    #[cfg(not(target_os = "linux"))]
+    let mut cmd = {
+        let mut c = Command::new(prog);
+        c.args(&argv[1..]);
+        c
+    };
 
     let default_home = session_user
         .map(|u| u.home.as_path())

@@ -39,10 +39,12 @@
 #include <StringView.h>
 #include <TabView.h>
 #include <TextControl.h>
+#include <TextView.h>
 #include <TranslationUtils.h>
 #include <View.h>
 #include <Window.h>
 #include <dirent.h>
+#include <sys/stat.h>
 
 #include <algorithm>
 #include <atomic>
@@ -193,6 +195,10 @@ constexpr uint32_t kMsgPopSnapCreate = 'PSCr';
 constexpr uint32_t kMsgPopSnapRestore = 'PSRs';
 constexpr uint32_t kMsgPopSnapDelete = 'PSDl';
 constexpr uint32_t kMsgPopSnapRefresh = 'PSRf';
+constexpr uint32_t kMsgPopCompactDisk = 'PCmp';
+constexpr uint32_t kMsgPopOpenTerm = 'PTrm';
+constexpr uint32_t kMsgPopLogsRefresh = 'PLRf';
+constexpr uint32_t kMsgPopInstallApp = 'PIns';
 
 struct WindowIconData {
     int32_t width = 0;
@@ -925,13 +931,16 @@ public:
             .Add(routes_hint)
             .Add(routes_scroll, 1.0f);
 
-        // Tab 3: Snapshots (create / restore / delete QCOW2 snapshots for active distro)
+        // Tab 3: Snapshots & Disk compaction
         auto* snaps_tab = new BView("Snapshots", B_WILL_DRAW);
         snaps_tab->SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
+        disk_usage_view_ = new BStringView("disk_usage", "Disk image: —");
+        disk_usage_view_->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, B_SIZE_UNSET));
+        auto* compact_btn = new BButton("compact_disk", "Compact disk", new BMessage(kMsgPopCompactDisk));
         snap_name_ctrl_ = new BTextControl("snap_name", "New snapshot:", "", nullptr);
         snap_create_btn_ = new BButton("snap_create", "Create", new BMessage(kMsgPopSnapCreate));
         snap_list_ = new BListView("snap_list", B_SINGLE_SELECTION_LIST);
-        snap_list_->SetExplicitMinSize(BSize(360.0f, 150.0f));
+        snap_list_->SetExplicitMinSize(BSize(360.0f, 130.0f));
         auto* snap_scroll = new BScrollView(
             "snap_scroll", snap_list_, 0, false, true, B_FANCY_BORDER);
         snap_restore_btn_ = new BButton("snap_restore", "Restore", new BMessage(kMsgPopSnapRestore));
@@ -939,6 +948,10 @@ public:
         auto* snap_refresh_btn = new BButton("snap_refresh", "Refresh", new BMessage(kMsgPopSnapRefresh));
         BLayoutBuilder::Group<>(snaps_tab, B_VERTICAL, pad * 0.7f)
             .SetInsets(pad)
+            .AddGroup(B_HORIZONTAL, pad * 0.5f)
+                .Add(disk_usage_view_, 1.0f)
+                .Add(compact_btn)
+            .End()
             .AddGroup(B_HORIZONTAL, pad * 0.5f)
                 .Add(snap_name_ctrl_, 1.0f)
                 .Add(snap_create_btn_)
@@ -951,10 +964,39 @@ public:
                 .Add(snap_refresh_btn)
             .End();
 
+        // Tab 4: Logs (live boot & feature auto-provisioning log)
+        auto* logs_tab = new BView("Logs", B_WILL_DRAW);
+        logs_tab->SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
+        logs_view_ = new BTextView("logs_view");
+        logs_view_->MakeEditable(false);
+        logs_view_->SetStylable(false);
+        logs_view_->SetExplicitMinSize(BSize(360.0f, 170.0f));
+        auto* logs_scroll = new BScrollView(
+            "logs_scroll", logs_view_, 0, false, true, B_FANCY_BORDER);
+        auto* logs_refresh_btn = new BButton("logs_refresh", "Refresh", new BMessage(kMsgPopLogsRefresh));
+        BLayoutBuilder::Group<>(logs_tab, B_VERTICAL, pad * 0.7f)
+            .SetInsets(pad)
+            .Add(logs_scroll, 1.0f)
+            .AddGroup(B_HORIZONTAL, pad * 0.5f)
+                .AddGlue()
+                .Add(logs_refresh_btn)
+            .End();
+
         auto* tab_view = new BTabView("rsl_tabs", B_WIDTH_FROM_LABEL);
         tab_view->AddTab(config_tab);
         tab_view->AddTab(routes_tab);
         tab_view->AddTab(snaps_tab);
+        tab_view->AddTab(logs_tab);
+
+        auto* open_term_btn = new BButton("open_term", "Open Terminal", new BMessage(kMsgPopOpenTerm));
+        auto* apps_menu = new BPopUpMenu("Install App", false, false);
+        for (const char* app : {"chrome", "vscode", "firefox", "dev-tools"}) {
+            auto* m = new BMessage(kMsgPopInstallApp);
+            m->AddString("app", app);
+            apps_menu->AddItem(new BMenuItem(app, m));
+        }
+        apps_menu->SetTargetForItems(this);
+        auto* apps_field = new BMenuField("install_app", nullptr, apps_menu);
 
         BLayoutBuilder::Group<>(this, B_VERTICAL, pad)
             .SetInsets(B_USE_WINDOW_INSETS)
@@ -968,6 +1010,8 @@ public:
             .End()
             .Add(tab_view, 1.0f)
             .AddGroup(B_HORIZONTAL, pad * 0.7f)
+                .Add(open_term_btn)
+                .Add(apps_field)
                 .AddGlue()
                 .Add(close_btn_)
             .End();
@@ -995,6 +1039,8 @@ public:
         RebuildDistroMenu(st.active_distro, st.available_distros, busy);
         RebuildRoutesList(st.routes_spec);
         RefreshSnapshotsList(st.active_distro);
+        RefreshDiskUsage(st.disk_path);
+        RefreshLogsView();
         start_btn_->SetEnabled(!busy && st.state == kVmStateStopped);
         pause_btn_->SetLabel(st.state == kVmStatePaused ? "Resume" : "Pause");
         pause_btn_->SetEnabled(!busy && st.state != kVmStateStopped);
@@ -1142,6 +1188,36 @@ public:
             case kMsgPopSnapRefresh: {
                 last_snap_distro_.clear();
                 RefreshSnapshotsList(current_.active_distro);
+                RefreshDiskUsage(current_.disk_path);
+                return;
+            }
+            case kMsgPopCompactDisk: {
+                if (cb_.on_rsl_cli_action != nullptr) {
+                    notice_view_->SetText("Compacting VM disk (fstrim)...");
+                    cb_.on_rsl_cli_action(cb_.user_data, "compact", "root");
+                }
+                return;
+            }
+            case kMsgPopOpenTerm: {
+                if (cb_.on_rsl_cli_action != nullptr) {
+                    cb_.on_rsl_cli_action(cb_.user_data, "open_terminal", "rsl");
+                }
+                return;
+            }
+            case kMsgPopLogsRefresh: {
+                last_logs_text_.clear();
+                RefreshLogsView();
+                return;
+            }
+            case kMsgPopInstallApp: {
+                const char* app = nullptr;
+                if (msg->FindString("app", &app) == B_OK && app != nullptr && app[0] != '\0'
+                    && cb_.on_rsl_cli_action != nullptr) {
+                    BString note;
+                    note.SetToFormat("Installing %s in background (see Logs tab)...", app);
+                    notice_view_->SetText(note.String());
+                    cb_.on_rsl_cli_action(cb_.user_data, "install_app", app);
+                }
                 return;
             }
             case kMsgPopRouteClicked: {
@@ -1447,6 +1523,36 @@ private:
         }
     }
 
+    void RefreshDiskUsage(const std::string& disk_path) {
+        if (disk_usage_view_ == nullptr || disk_path.empty()) return;
+        struct stat st {};
+        if (stat(disk_path.c_str(), &st) == 0 && st.st_size >= 0) {
+            uint64_t mib = static_cast<uint64_t>(st.st_size) / (1024ULL * 1024ULL);
+            BString txt;
+            txt.SetToFormat("Disk image: %" B_PRIu64 " MiB (thin QCOW2)", mib);
+            disk_usage_view_->SetText(txt.String());
+        }
+    }
+
+    void RefreshLogsView() {
+        if (logs_view_ == nullptr) return;
+        std::string text;
+        if (FILE* f = fopen("/boot/home/config/settings/rsl/provision.log", "rb")) {
+            char buf[8192];
+            size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+            buf[n] = '\0';
+            text.assign(buf, n);
+            fclose(f);
+        }
+        if (text.empty()) {
+            text = "No provisioning logs yet — start the VM or toggle a feature to see live output.";
+        }
+        if (text != last_logs_text_) {
+            last_logs_text_ = text;
+            logs_view_->SetText(text.c_str());
+        }
+    }
+
     void RebuildRoutesList(const std::string& routes_spec) {
         if (routes_list_ == nullptr) return;
         if (routes_spec == last_routes_spec_ && routes_list_->CountItems() > 0) return;
@@ -1499,6 +1605,9 @@ private:
     BListView* snap_list_ = nullptr;
     std::vector<std::string> snap_names_;
     std::string last_snap_distro_;
+    BStringView* disk_usage_view_ = nullptr;
+    BTextView* logs_view_ = nullptr;
+    std::string last_logs_text_;
     BButton* start_btn_ = nullptr;
     BButton* pause_btn_ = nullptr;
     BButton* restart_btn_ = nullptr;

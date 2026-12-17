@@ -157,26 +157,50 @@ fn missing_packages(features: GuestFeatures, pm: PkgManager) -> Vec<&'static str
     pkgs
 }
 
+const HOST_PROVISION_LOG: &str = "/mnt/boot/home/config/settings/rsl/provision.log";
+
+fn append_provision_log(msg: &str) {
+    use std::io::Write;
+    let p = Path::new(HOST_PROVISION_LOG);
+    if let Some(parent) = p.parent()
+        && parent.is_dir()
+        && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p)
+    {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
 /// Spawn a non-blocking background thread that installs any missing guest packages required
 /// by the enabled `features` (no-op in <1ms when already installed).
 pub fn spawn_feature_provisioner(features: GuestFeatures) {
+    let _ = std::fs::write(
+        HOST_PROVISION_LOG,
+        format!(
+            "RSL guest boot — features: gui={} audio={} webcam={} 3d={} docker={}\n",
+            features.gui, features.audio, features.webcam, features.gpu_3d, features.docker
+        ),
+    );
     let Some(pm) = detect_pkg_manager() else {
         return;
     };
     let pkgs = missing_packages(features, pm);
     if pkgs.is_empty() {
+        append_provision_log("All packages for enabled features are already installed.");
         return;
     }
 
     let _ = thread::Builder::new()
         .name("rsl-feature-prov".into())
         .spawn(move || {
-            eprintln!(
+            let line = format!(
                 "rsl-agent: installing missing packages for enabled features: {}",
                 pkgs.join(" ")
             );
+            eprintln!("{line}");
+            append_provision_log(&line);
             let ok = match pm {
                 PkgManager::Apt => {
+                    append_provision_log("Running apt-get update...");
                     let _ = Command::new("/usr/bin/apt-get")
                         .args(["update", "-qq"])
                         .env("DEBIAN_FRONTEND", "noninteractive")
@@ -184,6 +208,7 @@ pub fn spawn_feature_provisioner(features: GuestFeatures) {
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
                         .status();
+                    append_provision_log(&format!("Running apt-get install {}...", pkgs.join(" ")));
                     let mut cmd = Command::new("/usr/bin/apt-get");
                     cmd.args(["install", "-y", "-qq", "--no-install-recommends"])
                         .args(&pkgs)
@@ -194,6 +219,7 @@ pub fn spawn_feature_provisioner(features: GuestFeatures) {
                     cmd.status().map(|s| s.success()).unwrap_or(false)
                 }
                 PkgManager::Apk => {
+                    append_provision_log(&format!("Running apk add {}...", pkgs.join(" ")));
                     let mut cmd = Command::new("apk");
                     cmd.args(["add", "--no-cache"])
                         .args(&pkgs)
@@ -203,6 +229,7 @@ pub fn spawn_feature_provisioner(features: GuestFeatures) {
                     cmd.status().map(|s| s.success()).unwrap_or(false)
                 }
                 PkgManager::Dnf => {
+                    append_provision_log(&format!("Running dnf install {}...", pkgs.join(" ")));
                     let mut cmd = Command::new("/usr/bin/dnf");
                     cmd.args(["install", "-y", "-q"])
                         .args(&pkgs)
@@ -214,6 +241,7 @@ pub fn spawn_feature_provisioner(features: GuestFeatures) {
             };
             if ok {
                 eprintln!("rsl-agent: feature packages installed successfully");
+                append_provision_log("Feature packages installed successfully.");
                 if features.docker {
                     let _ = Command::new("/bin/sh")
                         .args(["-c", "service docker start || dockerd >/dev/null 2>&1 &"])
@@ -223,10 +251,12 @@ pub fn spawn_feature_provisioner(features: GuestFeatures) {
                         .status();
                 }
             } else {
-                eprintln!(
+                let warn = format!(
                     "rsl-agent: warning: failed to auto-install some feature packages ({})",
                     pkgs.join(" ")
                 );
+                eprintln!("{warn}");
+                append_provision_log(&warn);
             }
         });
 }

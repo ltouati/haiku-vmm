@@ -264,6 +264,37 @@ fn run_platform(cli: CliArgs) {
         }
 
         fn on_rsl_cli_action(&self, action: String, arg: String) {
+            if action == "open_terminal" {
+                let _ = std::thread::Builder::new()
+                    .name("rsl-gui-term".into())
+                    .spawn(|| {
+                        let _ = std::process::Command::new("/boot/system/apps/Terminal")
+                            .arg("/boot/system/bin/rsl")
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .spawn();
+                    });
+                return;
+            }
+            if action == "compact" {
+                let _ = std::thread::Builder::new()
+                    .name("rsl-gui-compact".into())
+                    .spawn(|| {
+                        let rsl_bin = if std::path::Path::new("/boot/system/bin/rsl").exists() {
+                            "/boot/system/bin/rsl"
+                        } else {
+                            "rsl"
+                        };
+                        let _ = std::process::Command::new(rsl_bin)
+                            .arg("--compact")
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status();
+                    });
+                return;
+            }
             let valid_token = !arg.is_empty()
                 && arg.len() <= 64
                 && arg
@@ -275,10 +306,11 @@ fn run_platform(cli: CliArgs) {
                 return;
             }
             let flag = match action.as_str() {
-                "add_distro" => "--add-distro",
-                "snap_create" => "--snapshot-create",
-                "snap_restore" => "--snapshot-restore",
-                "snap_delete" => "--snapshot-delete",
+                "add_distro" => "--install",
+                "snap_create" => "--snapshot",
+                "snap_restore" => "--restore",
+                "snap_delete" => "--delete-snapshot",
+                "install_app" => "--install-app",
                 _ => return,
             };
             let _ = std::thread::Builder::new()
