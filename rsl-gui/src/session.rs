@@ -568,6 +568,15 @@ impl GuiEventHandler for Arc<GuiSession> {
         });
     }
 
+    fn on_file_drop(&self, wid: u32, x: f32, y: f32, uris: String) {
+        self.sender.send(&GuiHostMsg::FileDrop {
+            window_id: wid,
+            x,
+            y,
+            uris,
+        });
+    }
+
     fn on_pointer_button(&self, wid: u32, linux_btn: u32, pressed: bool) {
         self.sender.send(&GuiHostMsg::PointerButton {
             window_id: wid,

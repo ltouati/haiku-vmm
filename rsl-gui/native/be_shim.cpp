@@ -14,6 +14,7 @@
 #include <DataIO.h>
 #include <Deskbar.h>
 #include <Entry.h>
+#include <Path.h>
 #include <IconUtils.h>
 #include <InterfaceDefs.h>
 #include <LayoutBuilder.h>
@@ -113,6 +114,7 @@ struct BeCallbacks {
     void (*on_vm_set_config)(void* ud, const BeVmConfigEdit* cfg, uint8_t restart_if_running);
     void (*on_vm_switch_distro)(void* ud, const char* name);
     void (*on_open_url)(void* ud, const char* url);
+    void (*on_file_drop)(void* ud, uint32_t wid, float x, float y, const char* paths);
 };
 
 struct BeKeyMapRaw {
@@ -569,6 +571,27 @@ public:
                 msg->FindFloat("be:wheel_delta_x", &dx);
                 msg->FindFloat("be:wheel_delta_y", &dy);
                 cb_.on_pointer(cb_.user_data, wid_, kPtrWheel, dx * 15.0f, dy * 15.0f);
+                return;
+            }
+            case B_SIMPLE_DATA: {
+                if (cb_.on_file_drop != nullptr) {
+                    BPoint drop_pt(0.0f, 0.0f);
+                    if (msg->WasDropped()) {
+                        drop_pt = ConvertFromScreen(msg->DropPoint());
+                    }
+                    std::string paths;
+                    entry_ref ref;
+                    for (int32 i = 0; i < 64 && msg->FindRef("refs", i, &ref) == B_OK; ++i) {
+                        BPath p(&ref);
+                        if (p.InitCheck() == B_OK && p.Path() != nullptr) {
+                            if (!paths.empty()) paths.push_back('\n');
+                            paths.append(p.Path());
+                        }
+                    }
+                    if (!paths.empty()) {
+                        cb_.on_file_drop(cb_.user_data, wid_, drop_pt.x, drop_pt.y, paths.c_str());
+                    }
+                }
                 return;
             }
             case B_KEY_DOWN:

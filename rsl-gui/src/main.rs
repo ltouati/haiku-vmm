@@ -263,6 +263,30 @@ fn run_platform(cli: CliArgs) {
             }
         }
 
+        fn on_file_drop(&self, wid: u32, x: f32, y: f32, paths: String) {
+            let mut uris = String::new();
+            for line in paths.lines() {
+                if let Some(linux_path) =
+                    rsl_proto::renku_to_linux_path(line, rsl_proto::DEFAULT_HOST_MOUNT)
+                {
+                    uris.push_str("file://");
+                    for b in linux_path.as_bytes() {
+                        if b.is_ascii_alphanumeric()
+                            || matches!(*b, b'/' | b'-' | b'_' | b'.' | b'~')
+                        {
+                            uris.push(*b as char);
+                        } else {
+                            uris.push_str(&format!("%{b:02X}"));
+                        }
+                    }
+                    uris.push_str("\r\n");
+                }
+            }
+            if !uris.is_empty() {
+                self.session.on_file_drop(wid, x, y, uris);
+            }
+        }
+
         fn on_open_url(&self, url: String) {
             if !(url.starts_with("http://") || url.starts_with("https://")) {
                 return;

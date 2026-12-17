@@ -42,6 +42,7 @@ pub const TAG_GUI_KEY_EVENT: u8 = 0x89;
 pub const TAG_GUI_CLIPBOARD_UPDATE: u8 = 0x8A;
 pub const TAG_GUI_KEYMAP: u8 = 0x8B;
 pub const TAG_GUI_FRAME_ACK: u8 = 0x8C;
+pub const TAG_GUI_FILE_DROP: u8 = 0x8D;
 
 /// Linux input-event-codes button constants used in `PointerButton`.
 pub const BTN_LEFT: u32 = 0x110;
@@ -165,6 +166,13 @@ pub enum GuiHostMsg {
     FrameAck {
         window_id: u32,
         seq: u32,
+    },
+    /// RenkuOS Tracker file drag-and-drop (`text/uri-list`, `\r\n`-delimited `file:///mnt/boot/...`).
+    FileDrop {
+        window_id: u32,
+        x: f32,
+        y: f32,
+        uris: String,
     },
 }
 
@@ -677,6 +685,18 @@ pub fn encode_host_msg(msg: &GuiHostMsg) -> io::Result<Vec<u8>> {
             push_u32(&mut out, *window_id);
             push_u32(&mut out, *seq);
         }
+        GuiHostMsg::FileDrop {
+            window_id,
+            x,
+            y,
+            uris,
+        } => {
+            out.push(TAG_GUI_FILE_DROP);
+            push_u32(&mut out, *window_id);
+            push_f32(&mut out, *x);
+            push_f32(&mut out, *y);
+            push_str(&mut out, uris, MAX_GUI_CLIPBOARD_LEN)?;
+        }
     }
     if out.len() > MAX_GUI_FRAME_LEN {
         return Err(invalid_data(
@@ -749,6 +769,12 @@ pub fn decode_host_msg(payload: &[u8]) -> io::Result<GuiHostMsg> {
         TAG_GUI_FRAME_ACK => GuiHostMsg::FrameAck {
             window_id: r.read_u32()?,
             seq: r.read_u32()?,
+        },
+        TAG_GUI_FILE_DROP => GuiHostMsg::FileDrop {
+            window_id: r.read_u32()?,
+            x: r.read_f32()?,
+            y: r.read_f32()?,
+            uris: r.read_str(MAX_GUI_CLIPBOARD_LEN)?,
         },
         _ => return Err(invalid_data(format!("unknown gui host tag {tag:#x}"))),
     };

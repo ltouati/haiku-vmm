@@ -75,6 +75,7 @@ pub trait GuiEventHandler: Send + Sync + 'static {
     fn on_vm_set_config(&self, _edit: VmConfigEdit, _restart_if_running: bool) {}
     fn on_vm_switch_distro(&self, _name: String) {}
     fn on_open_url(&self, _url: String) {}
+    fn on_file_drop(&self, _wid: u32, _x: f32, _y: f32, _paths: String) {}
 }
 
 #[cfg(target_os = "haiku")]
@@ -146,6 +147,7 @@ pub mod renku {
         on_vm_set_config: extern "C" fn(*mut c_void, *const BeVmConfigEdit, u8),
         on_vm_switch_distro: extern "C" fn(*mut c_void, *const c_char),
         on_open_url: extern "C" fn(*mut c_void, *const c_char),
+        on_file_drop: extern "C" fn(*mut c_void, u32, f32, f32, *const c_char),
     }
 
     #[repr(C)]
@@ -410,6 +412,24 @@ pub mod renku {
         }
     }
 
+    extern "C" fn cb_file_drop(
+        ud: *mut c_void,
+        wid: u32,
+        x: f32,
+        y: f32,
+        paths_ptr: *const c_char,
+    ) {
+        if ud.is_null() || paths_ptr.is_null() {
+            return;
+        }
+        let ctx = unsafe { &*(ud.cast::<CallbackContext>()) };
+        if let Ok(paths) = unsafe { std::ffi::CStr::from_ptr(paths_ptr) }.to_str()
+            && !paths.is_empty()
+        {
+            ctx.handler.on_file_drop(wid, x, y, paths.to_owned());
+        }
+    }
+
     extern "C" fn cb_read_clipboard(ud: *mut c_void, data: *const u8, len: usize) {
         let out = unsafe { &mut *(ud.cast::<Option<String>>()) };
         if data.is_null() || len > MAX_GUI_CLIPBOARD_LEN {
@@ -590,6 +610,7 @@ pub mod renku {
                 on_vm_set_config: cb_vm_set_config,
                 on_vm_switch_distro: cb_vm_switch_distro,
                 on_open_url: cb_open_url,
+                on_file_drop: cb_file_drop,
             };
             let handle = unsafe { be_app_create(cbs) };
             if let Ok(mut guard) = self.app.write() {

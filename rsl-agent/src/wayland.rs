@@ -96,6 +96,7 @@ const GLOBAL_SUBCOMPOSITOR: u32 = 6;
 const GLOBAL_DATA_DEVICE_MGR: u32 = 7;
 const GLOBAL_XDG_DECORATION_MGR: u32 = 8;
 const GLOBAL_LINUX_DMABUF: u32 = 9;
+const GLOBAL_FRACTIONAL_SCALE_MGR: u32 = 10;
 
 // DRM FourCC formats & modifiers for zwp_linux_dmabuf_v1
 const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241; // 'AR24'
@@ -975,7 +976,8 @@ impl SharedHostBridge {
                         | GuiHostMsg::PointerButton { window_id, .. }
                         | GuiHostMsg::PointerWheel { window_id, .. }
                         | GuiHostMsg::KeyEvent { window_id, .. }
-                        | GuiHostMsg::FrameAck { window_id, .. } => Some(*window_id),
+                        | GuiHostMsg::FrameAck { window_id, .. }
+                        | GuiHostMsg::FileDrop { window_id, .. } => Some(*window_id),
                         GuiHostMsg::HelloAck { .. }
                         | GuiHostMsg::ClipboardUpdate { .. }
                         | GuiHostMsg::Keymap { .. } => None,
@@ -1736,6 +1738,8 @@ enum ObjKind {
     LinuxDmabuf,
     LinuxBufferParams,
     LinuxDmabufFeedback,
+    FractionalScaleMgr,
+    FractionalScale,
 }
 
 /// Wayland wire-format message encoder/decoder helpers.
@@ -2632,6 +2636,7 @@ impl WaylandClient {
                     (GLOBAL_SUBCOMPOSITOR, "wl_subcompositor", 1),
                     (GLOBAL_DATA_DEVICE_MGR, "wl_data_device_manager", 3),
                     (GLOBAL_XDG_DECORATION_MGR, "zxdg_decoration_manager_v1", 1),
+                    (GLOBAL_FRACTIONAL_SCALE_MGR, "wp_fractional_scale_manager_v1", 1),
                 ];
                 for (name, iface, ver) in globals {
                     let mut g = WlMsgWriter::new(reg_id, 0);
@@ -2702,6 +2707,9 @@ impl WaylandClient {
                     GLOBAL_DATA_DEVICE_MGR => self.insert_obj(new_id, ObjKind::DataDeviceMgr)?,
                     GLOBAL_XDG_DECORATION_MGR => {
                         self.insert_obj(new_id, ObjKind::XdgDecorationMgr)?;
+                    }
+                    GLOBAL_FRACTIONAL_SCALE_MGR => {
+                        self.insert_obj(new_id, ObjKind::FractionalScaleMgr)?;
                     }
                     GLOBAL_LINUX_DMABUF if self.drm_render_dev_t.is_some() => {
                         self.insert_obj(new_id, ObjKind::LinuxDmabuf)?;
@@ -3639,6 +3647,29 @@ impl WaylandClient {
                 let format = r.u32()?;
                 let flags = r.u32()?;
                 self.create_dmabuf_buffer(obj_id, buf_id, width, height, format, flags)?;
+            }
+            // wp_fractional_scale_manager_v1
+            (ObjKind::FractionalScaleMgr, 0) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+            (ObjKind::FractionalScaleMgr, 1) => {
+                // get_fractional_scale(id: new_id, surface: object)
+                let fs_id = r.u32()?;
+                let _surf_id = r.u32()?;
+                self.insert_obj(fs_id, ObjKind::FractionalScale)?;
+                let scale_120: u32 = std::env::var("RSL_SCALE")
+                    .ok()
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .map(|f| (f.clamp(1.0, 3.0) * 120.0).round() as u32)
+                    .unwrap_or(120);
+                let mut ev = WlMsgWriter::new(fs_id, 0); // preferred_scale(scale)
+                ev.u32(scale_120);
+                self.send_wl(ev.finish())?;
+            }
+            (ObjKind::FractionalScale, 0) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
             }
             _ => {}
         }
@@ -5061,6 +5092,63 @@ impl WaylandClient {
                 let (clip_gen, _) = self.bridge.current_clipboard();
                 self.last_offered_clipboard_gen = clip_gen;
                 self.announce_clipboard_selection(&text)?;
+            }
+            GuiHostMsg::FileDrop {
+                window_id,
+                x,
+                y,
+                uris,
+            } => {
+                let Some((surf_id, sx, sy, _)) = self.hit_test_pointer(window_id, x, y) else {
+                    return Ok(());
+                };
+                if uris.is_empty() || self.data_devices.is_empty() {
+                    return Ok(());
+                }
+                for &dd_id in &self.data_devices.clone() {
+                    let offer_id = self.alloc_server_obj_id();
+                    if self.data_offer_order.len() >= MAX_LIVE_DATA_OFFERS
+                        && let Some(evicted) = self.data_offer_order.pop_front()
+                    {
+                        self.data_offers.remove(&evicted);
+                        self.objects.remove(&evicted);
+                    }
+                    self.objects.insert(offer_id, ObjKind::DataOffer);
+                    self.data_offers.insert(offer_id, uris.clone());
+                    self.data_offer_order.push_back(offer_id);
+
+                    // wl_data_device.data_offer(offer_id)
+                    let mut dof = WlMsgWriter::new(dd_id, 0);
+                    dof.u32(offer_id);
+                    self.send_wl(dof.finish())?;
+
+                    // wl_data_offer.offer("text/uri-list") + source_actions(COPY=1) + action(COPY=1)
+                    for mime in ["text/uri-list", "text/plain;charset=utf-8"] {
+                        let mut om = WlMsgWriter::new(offer_id, 0);
+                        om.string(mime);
+                        self.send_wl(om.finish())?;
+                    }
+                    let mut sa = WlMsgWriter::new(offer_id, 1); // source_actions
+                    sa.u32(1); // WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY
+                    self.send_wl(sa.finish())?;
+                    let mut act = WlMsgWriter::new(offer_id, 2); // action
+                    act.u32(1);
+                    self.send_wl(act.finish())?;
+
+                    // wl_data_device.enter(serial, surface, x, y, offer_id)
+                    let serial = self.next_serial();
+                    let mut ent = WlMsgWriter::new(dd_id, 1);
+                    ent.u32(serial)
+                        .u32(surf_id)
+                        .fixed(sx)
+                        .fixed(sy)
+                        .u32(offer_id);
+                    self.send_wl(ent.finish())?;
+
+                    // wl_data_device.drop() (opcode 4) + leave() (opcode 2)
+                    self.send_wl(WlMsgWriter::new(dd_id, 4).finish())?;
+                    self.send_wl(WlMsgWriter::new(dd_id, 2).finish())?;
+                }
             }
             GuiHostMsg::HelloAck { .. } => {}
         }
