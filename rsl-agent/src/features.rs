@@ -170,8 +170,43 @@ fn append_provision_log(msg: &str) {
     }
 }
 
+fn start_docker_daemon_async() {
+    let _ = thread::Builder::new()
+        .name("rsl-docker-start".into())
+        .spawn(|| {
+            start_docker_daemon_now();
+        });
+}
+
+fn start_docker_daemon_now() {
+    if !any_exists(&["/usr/bin/dockerd", "/usr/sbin/dockerd"]) {
+        return;
+    }
+    let already_running = Command::new("/bin/sh")
+        .args(["-c", "pidof dockerd >/dev/null 2>&1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if already_running {
+        return;
+    }
+    append_provision_log("Starting Docker daemon (dockerd)...");
+    let _ = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "rm -f /var/run/docker.pid /run/docker-ssd.pid; \
+             nohup dockerd >>/var/log/docker.log 2>&1 </dev/null &",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 /// Spawn a non-blocking background thread that installs any missing guest packages required
-/// by the enabled `features` (no-op in <1ms when already installed).
+/// by the enabled `features` (no-op in <1ms when already installed) and starts Docker when enabled.
 pub fn spawn_feature_provisioner(features: GuestFeatures) {
     let _ = std::fs::write(
         HOST_PROVISION_LOG,
@@ -181,11 +216,17 @@ pub fn spawn_feature_provisioner(features: GuestFeatures) {
         ),
     );
     let Some(pm) = detect_pkg_manager() else {
+        if features.docker {
+            start_docker_daemon_async();
+        }
         return;
     };
     let pkgs = missing_packages(features, pm);
     if pkgs.is_empty() {
         append_provision_log("All packages for enabled features are already installed.");
+        if features.docker {
+            start_docker_daemon_async();
+        }
         return;
     }
 
@@ -243,12 +284,7 @@ pub fn spawn_feature_provisioner(features: GuestFeatures) {
                 eprintln!("rsl-agent: feature packages installed successfully");
                 append_provision_log("Feature packages installed successfully.");
                 if features.docker {
-                    let _ = Command::new("/bin/sh")
-                        .args(["-c", "service docker start || dockerd >/dev/null 2>&1 &"])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
+                    start_docker_daemon_now();
                 }
             } else {
                 let warn = format!(
