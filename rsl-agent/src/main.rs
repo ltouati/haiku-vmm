@@ -249,11 +249,23 @@ fn bootstrap_guest_init() -> Option<GuestUser> {
 
 #[cfg(target_os = "linux")]
 fn bind_mount_dir(src: &str, dst: &str) -> bool {
-    if !Path::new(src).is_dir() {
+    let Ok(src_meta) = fs::symlink_metadata(src) else {
+        return false;
+    };
+    if !src_meta.is_dir() {
         return false;
     }
-    if fs::create_dir_all(dst).is_err() {
-        return false;
+    match fs::symlink_metadata(dst) {
+        Ok(dst_meta) => {
+            if !dst_meta.is_dir() {
+                return false;
+            }
+        }
+        Err(_) => {
+            if fs::create_dir_all(dst).is_err() {
+                return false;
+            }
+        }
     }
     let (Ok(c_src), Ok(c_dst)) = (
         std::ffi::CString::new(src),

@@ -361,21 +361,22 @@ fn lchown_path(path: &Path, uid: u32, gid: u32) {
 /// - Empty directories in `home_dir` (e.g. default empty `~/Downloads`) are replaced with symlinks.
 /// - Non-empty directories or regular files in `home_dir` are NEVER overwritten or removed.
 pub fn ensure_host_home_symlinks(home_dir: &Path, host_home_dir: &Path, uid: u32, gid: u32) {
-    if !home_dir.is_dir() || !host_home_dir.is_dir() {
+    let is_real_dir = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+    if !is_real_dir(home_dir) || !is_real_dir(host_home_dir) {
         return;
     }
     for &name in ALWAYS_LINKED_HOST_DIRS {
         let target = host_home_dir.join(name);
-        if !target.exists() {
+        if fs::symlink_metadata(&target).is_err() {
             let _ = fs::create_dir_all(&target);
         }
-        if target.is_dir() {
+        if is_real_dir(&target) {
             link_dir_if_safe(&home_dir.join(name), &target, uid, gid);
         }
     }
     for &name in OPTIONAL_LINKED_HOST_DIRS {
         let target = host_home_dir.join(name);
-        if target.is_dir() {
+        if is_real_dir(&target) {
             link_dir_if_safe(&home_dir.join(name), &target, uid, gid);
         }
     }

@@ -1094,12 +1094,17 @@ pub fn renku_to_linux_path(renku_path: &str, mount_root: &str) -> Option<String>
     translate_prefix(renku_path, "/boot", mount_root)
 }
 
-/// Map a Linux path under `mount_root` (or the `/boot/home` bind mount) back to the
-/// corresponding RenkuOS `/boot` path.
+/// Map a Linux path under `mount_root` (or the `/boot/home` bind mount when using
+/// `DEFAULT_HOST_MOUNT`) back to the corresponding RenkuOS `/boot` path.
 #[must_use]
 pub fn linux_to_renku_path(linux_path: &str, mount_root: &str) -> Option<String> {
-    translate_prefix(linux_path, mount_root, "/boot")
-        .or_else(|| translate_prefix(linux_path, "/boot/home", "/boot/home"))
+    translate_prefix(linux_path, mount_root, "/boot").or_else(|| {
+        if mount_root == DEFAULT_HOST_MOUNT {
+            translate_prefix(linux_path, "/boot/home", "/boot/home")
+        } else {
+            None
+        }
+    })
 }
 
 /// Bind a Unix domain listener privately (`0600`) without a `bind() -> chmod()` permission race

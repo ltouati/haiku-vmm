@@ -3100,6 +3100,7 @@ impl WaylandClient {
                     self.focused_kb_surface = None;
                 }
                 self.cursor_surfaces.remove(&obj_id);
+                self.viewports.retain(|_, &mut sid| sid != obj_id);
                 if let Some(surf) = self.surfaces.remove(&obj_id)
                     && let Some(xs_id) = surf.xdg_surface_id
                     && xs_id >= WL_SERVER_ID_START
