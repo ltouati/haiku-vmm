@@ -1094,10 +1094,12 @@ pub fn renku_to_linux_path(renku_path: &str, mount_root: &str) -> Option<String>
     translate_prefix(renku_path, "/boot", mount_root)
 }
 
-/// Map a Linux path under `mount_root` back to the corresponding RenkuOS `/boot` path.
+/// Map a Linux path under `mount_root` (or the `/boot/home` bind mount) back to the
+/// corresponding RenkuOS `/boot` path.
 #[must_use]
 pub fn linux_to_renku_path(linux_path: &str, mount_root: &str) -> Option<String> {
     translate_prefix(linux_path, mount_root, "/boot")
+        .or_else(|| translate_prefix(linux_path, "/boot/home", "/boot/home"))
 }
 
 /// Bind a Unix domain listener privately (`0600`) without a `bind() -> chmod()` permission race
@@ -1489,6 +1491,18 @@ mod tests {
         );
         assert_eq!(
             linux_to_renku_path("/mnt/boot2/home", DEFAULT_HOST_MOUNT),
+            None
+        );
+        assert_eq!(
+            linux_to_renku_path("/boot/home/Desktop/doc.pdf", DEFAULT_HOST_MOUNT).as_deref(),
+            Some("/boot/home/Desktop/doc.pdf")
+        );
+        assert_eq!(
+            linux_to_renku_path("/boot/home/../../etc/passwd", DEFAULT_HOST_MOUNT),
+            None
+        );
+        assert_eq!(
+            linux_to_renku_path("/boot/vmlinuz", DEFAULT_HOST_MOUNT),
             None
         );
         assert_eq!(linux_to_renku_path("/etc/hosts", DEFAULT_HOST_MOUNT), None);

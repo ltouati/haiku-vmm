@@ -89,10 +89,10 @@ pub fn maybe_dispatch_multicall(args: &[String]) -> Option<i32> {
 
 fn cmd_open(args: &[String]) -> i32 {
     let Some(raw) = args.first() else {
-        eprintln!("Usage: renku-open <url | /mnt/boot/...>");
+        eprintln!("Usage: renku-open <url | /boot/home/... | /mnt/boot/...>");
         return 2;
     };
-    // Resolve relative paths under `/mnt/boot` to absolute paths before sending.
+    // Resolve relative paths under `/boot/home` or `/mnt/boot` to absolute paths before sending.
     let target = if !raw.contains("://") && !raw.starts_with("mailto:") && !raw.starts_with('/') {
         env::current_dir()
             .map(|d| d.join(raw).to_string_lossy().into_owned())

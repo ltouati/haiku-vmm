@@ -338,6 +338,71 @@ pub fn resolve_session_user(
     }
 }
 
+/// Core XDG user data folders always ensured in `/boot/home` and symlinked into Linux `$HOME`.
+const ALWAYS_LINKED_HOST_DIRS: &[&str] = &["Desktop", "Documents", "Downloads", "Pictures"];
+
+/// Additional host folders symlinked into Linux `$HOME` if they already exist in `/boot/home`.
+const OPTIONAL_LINKED_HOST_DIRS: &[&str] = &["Music", "Videos", "Projects"];
+
+fn lchown_path(path: &Path, uid: u32, gid: u32) {
+    if let Ok(c) = CString::new(path.as_os_str().as_bytes()) {
+        unsafe {
+            let _ = libc::lchown(c.as_ptr(), uid as libc::uid_t, gid as libc::gid_t);
+        }
+    }
+}
+
+/// Idempotently symlink standard user data folders (`Desktop`, `Documents`, `Downloads`,
+/// `Pictures`, and existing `Music`/`Videos`/`Projects`) from Linux `home_dir` (ext4) to
+/// `host_home_dir` (`/boot/home` on RenkuOS BFS).
+///
+/// Safety guarantees:
+/// - Existing symlinks are left untouched.
+/// - Empty directories in `home_dir` (e.g. default empty `~/Downloads`) are replaced with symlinks.
+/// - Non-empty directories or regular files in `home_dir` are NEVER overwritten or removed.
+pub fn ensure_host_home_symlinks(home_dir: &Path, host_home_dir: &Path, uid: u32, gid: u32) {
+    if !home_dir.is_dir() || !host_home_dir.is_dir() {
+        return;
+    }
+    for &name in ALWAYS_LINKED_HOST_DIRS {
+        let target = host_home_dir.join(name);
+        if !target.exists() {
+            let _ = fs::create_dir_all(&target);
+        }
+        if target.is_dir() {
+            link_dir_if_safe(&home_dir.join(name), &target, uid, gid);
+        }
+    }
+    for &name in OPTIONAL_LINKED_HOST_DIRS {
+        let target = host_home_dir.join(name);
+        if target.is_dir() {
+            link_dir_if_safe(&home_dir.join(name), &target, uid, gid);
+        }
+    }
+}
+
+fn link_dir_if_safe(link_path: &Path, target: &Path, uid: u32, gid: u32) {
+    if let Ok(meta) = fs::symlink_metadata(link_path) {
+        if meta.file_type().is_symlink() {
+            return;
+        }
+        if meta.is_dir() {
+            let is_empty = fs::read_dir(link_path)
+                .map(|mut rd| rd.next().is_none())
+                .unwrap_or(false);
+            if !is_empty || fs::remove_dir(link_path).is_err() {
+                return;
+            }
+        } else {
+            return;
+        }
+    }
+    #[cfg(unix)]
+    if std::os::unix::fs::symlink(target, link_path).is_ok() {
+        lchown_path(link_path, uid, gid);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -442,5 +507,50 @@ mod tests {
             .is_err()
         );
         let _ = fs::remove_dir_all(&root_buf);
+    }
+
+    #[test]
+    fn test_ensure_host_home_symlinks_creates_and_preserves_nonempty() {
+        let base = std::env::temp_dir().join(format!("rsl-home-links-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let linux_home = base.join("linux_home");
+        let host_home = base.join("boot_home");
+        fs::create_dir_all(&linux_home).unwrap();
+        fs::create_dir_all(&host_home).unwrap();
+        fs::create_dir_all(host_home.join("Projects")).unwrap();
+
+        // Empty ~/Downloads should be replaced with a symlink; non-empty ~/Pictures must be kept.
+        fs::create_dir_all(linux_home.join("Downloads")).unwrap();
+        fs::create_dir_all(linux_home.join("Pictures")).unwrap();
+        fs::write(linux_home.join("Pictures/local.png"), b"keep").unwrap();
+
+        ensure_host_home_symlinks(&linux_home, &host_home, 1000, 1000);
+
+        for name in ["Desktop", "Documents", "Downloads", "Projects"] {
+            let p = linux_home.join(name);
+            assert!(
+                fs::symlink_metadata(&p).unwrap().file_type().is_symlink(),
+                "{name} should be symlinked"
+            );
+            assert_eq!(fs::read_link(&p).unwrap(), host_home.join(name));
+        }
+        // Non-empty ~/Pictures must not be clobbered.
+        assert!(
+            !fs::symlink_metadata(linux_home.join("Pictures"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read(linux_home.join("Pictures/local.png")).unwrap(),
+            b"keep"
+        );
+        // Optional dir that does not exist on host should not be created.
+        assert!(!linux_home.join("Music").exists());
+        assert!(!host_home.join("Music").exists());
+
+        // Idempotent second call succeeds cleanly.
+        ensure_host_home_symlinks(&linux_home, &host_home, 1000, 1000);
+        let _ = fs::remove_dir_all(&base);
     }
 }

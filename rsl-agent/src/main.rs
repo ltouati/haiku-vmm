@@ -207,12 +207,29 @@ fn bootstrap_guest_init() -> Option<GuestUser> {
         );
     }
 
+    // Bind-mount RenkuOS `/boot/home` at `/boot/home` inside Linux so paths like
+    // `/boot/home/Desktop` work identically in both RenkuOS and Linux.
+    let host_home_src = format!("{DEFAULT_HOST_MOUNT}/home");
+    let host_home_target = if bind_mount_dir(&host_home_src, "/boot/home") {
+        Path::new("/boot/home")
+    } else {
+        Path::new(&host_home_src)
+    };
+
     maybe_self_update_from_host();
 
     let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
     if let Some(spec) = user::parse_cmdline_user(&cmdline) {
         match user::ensure_user_in_root(Path::new("/"), &spec) {
             Ok(resolved) => {
+                if host_home_target.is_dir() {
+                    user::ensure_host_home_symlinks(
+                        &resolved.home,
+                        host_home_target,
+                        resolved.uid,
+                        resolved.gid,
+                    );
+                }
                 eprintln!(
                     "rsl-agent: default user '{}' (uid={}, gid={}, home={})",
                     resolved.name,
@@ -228,6 +245,46 @@ fn bootstrap_guest_init() -> Option<GuestUser> {
         }
     }
     None
+}
+
+#[cfg(target_os = "linux")]
+fn bind_mount_dir(src: &str, dst: &str) -> bool {
+    if !Path::new(src).is_dir() {
+        return false;
+    }
+    if fs::create_dir_all(dst).is_err() {
+        return false;
+    }
+    let (Ok(c_src), Ok(c_dst)) = (
+        std::ffi::CString::new(src),
+        std::ffi::CString::new(dst),
+    ) else {
+        return false;
+    };
+    let rc = unsafe {
+        libc::mount(
+            c_src.as_ptr(),
+            c_dst.as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND,
+            std::ptr::null(),
+        )
+    };
+    if rc == 0 {
+        return true;
+    }
+    Command::new("mount")
+        .args(["--bind", src, dst])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn bind_mount_dir(_src: &str, _dst: &str) -> bool {
+    false
 }
 
 #[cfg(target_os = "linux")]
