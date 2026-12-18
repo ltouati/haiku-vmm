@@ -101,6 +101,7 @@ const GLOBAL_DATA_DEVICE_MGR: u32 = 7;
 const GLOBAL_XDG_DECORATION_MGR: u32 = 8;
 const GLOBAL_LINUX_DMABUF: u32 = 9;
 const GLOBAL_FRACTIONAL_SCALE_MGR: u32 = 10;
+const GLOBAL_VIEWPORTER: u32 = 11;
 
 // DRM FourCC formats & modifiers for zwp_linux_dmabuf_v1
 const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241; // 'AR24'
@@ -1487,7 +1488,10 @@ type RegionRects = Vec<(i32, i32, i32, i32)>;
 struct SurfaceState {
     pending_buffer: Option<Option<u32>>,
     last_frame: Option<SurfaceFrame>,
-    pending_damage: Vec<(i32, i32, i32, i32)>,
+    /// Pending damage rects `(x, y, w, h, is_buffer_coords)`.
+    /// `wl_surface.damage` sets `is_buffer_coords = false` (scaled by `buffer_scale` on commit);
+    /// `wl_surface.damage_buffer` sets `is_buffer_coords = true`.
+    pending_damage: Vec<(i32, i32, i32, i32, bool)>,
     pending_frame_cbs: Vec<u32>,
     xdg_surface_id: Option<u32>,
     /// Double-buffered `wl_surface.set_input_region` (`None` = no change, `Some(None)` = full surface,
@@ -1495,6 +1499,12 @@ struct SurfaceState {
     pending_input_region: Option<Option<RegionRects>>,
     /// Committed input region (`None` = full surface accepts input, `Some(rects)` = explicit rects).
     input_region: Option<RegionRects>,
+    /// Double-buffered `wl_surface.set_buffer_scale` (default committed scale is 1).
+    pending_buffer_scale: Option<i32>,
+    buffer_scale: i32,
+    /// Double-buffered `wp_viewport.set_destination(width, height)` (`Some(None)` clears it).
+    pending_viewport_dst: Option<Option<(i32, i32)>>,
+    viewport_dst: Option<(i32, i32)>,
 }
 
 struct SubsurfaceState {
@@ -1755,6 +1765,8 @@ enum ObjKind {
     LinuxDmabufFeedback,
     FractionalScaleMgr,
     FractionalScale,
+    Viewporter,
+    Viewport,
 }
 
 /// Wayland wire-format message encoder/decoder helpers.
@@ -2343,6 +2355,7 @@ struct WaylandClient {
     dmabuf_params: HashMap<u32, DmabufParamsState>,
     is_xwayland_client: bool,
     cursor_surfaces: HashSet<u32>,
+    viewports: HashMap<u32, u32>,
     deferred_frame_cbs: Vec<(Instant, u32)>,
 }
 
@@ -2353,6 +2366,27 @@ fn is_pid_xwayland(pid: Option<i32>) -> bool {
     fs::read_to_string(format!("/proc/{p}/comm"))
         .map(|s| s.trim() == "Xwayland")
         .unwrap_or(false)
+}
+
+/// Compute `(wl_output.scale, wp_fractional_scale_v1.preferred_scale)` from the host screen
+/// resolution and optional `RSL_SCALE` override (e.g. `1`, `1.5`, `2`).
+/// Automatically enables 2x HiDPI on Retina / 4K-class displays (`>= 2560x1440`).
+fn compute_output_scale(screen_w: u32, screen_h: u32, env_override: Option<&str>) -> (i32, u32) {
+    if let Some(raw) = env_override
+        && let Ok(v) = raw.trim().parse::<f32>()
+        && v.is_finite()
+        && v >= 1.0
+    {
+        let clamped = v.clamp(1.0, 3.0);
+        let int_scale = (clamped.round() as i32).clamp(1, 3);
+        let frac_120 = (clamped * 120.0).round() as u32;
+        return (int_scale, frac_120);
+    }
+    if screen_w >= 2560 && screen_h >= 1440 {
+        (2, 240)
+    } else {
+        (1, 120)
+    }
 }
 
 impl WaylandClient {
@@ -2415,6 +2449,7 @@ impl WaylandClient {
             dmabuf_params: HashMap::new(),
             is_xwayland_client,
             cursor_surfaces: HashSet::new(),
+            viewports: HashMap::new(),
             deferred_frame_cbs: Vec::new(),
         })
     }
@@ -2482,6 +2517,37 @@ impl WaylandClient {
             self.announce_clipboard_selection(&text)?;
         }
         Ok(())
+    }
+
+    fn surface_scale(&self, surf_id: u32) -> f32 {
+        let Some(surf) = self.surfaces.get(&surf_id) else {
+            return 1.0;
+        };
+        if let Some((dw, dh)) = surf.viewport_dst
+            && dw > 0
+            && dh > 0
+            && let Some(ref f) = surf.last_frame
+            && f.width > 1
+            && f.height > 1
+        {
+            let sx = f.width as f32 / dw as f32;
+            if sx.is_finite() && (0.5..=4.0).contains(&sx) {
+                return sx;
+            }
+        }
+        surf.buffer_scale.max(1) as f32
+    }
+
+    fn output_scale(&self) -> i32 {
+        let (sw, sh) = self.bridge.screen_size();
+        let env = std::env::var("RSL_SCALE").ok();
+        compute_output_scale(sw, sh, env.as_deref()).0
+    }
+
+    fn preferred_scale_120(&self) -> u32 {
+        let (sw, sh) = self.bridge.screen_size();
+        let env = std::env::var("RSL_SCALE").ok();
+        compute_output_scale(sw, sh, env.as_deref()).1
     }
 
     fn next_serial(&mut self) -> u32 {
@@ -2738,6 +2804,7 @@ impl WaylandClient {
                     (GLOBAL_DATA_DEVICE_MGR, "wl_data_device_manager", 3),
                     (GLOBAL_XDG_DECORATION_MGR, "zxdg_decoration_manager_v1", 1),
                     (GLOBAL_FRACTIONAL_SCALE_MGR, "wp_fractional_scale_manager_v1", 1),
+                    (GLOBAL_VIEWPORTER, "wp_viewporter", 1),
                 ];
                 for (name, iface, ver) in globals {
                     let mut g = WlMsgWriter::new(reg_id, 0);
@@ -2799,7 +2866,7 @@ impl WaylandClient {
                         mode.u32(3).i32(sw as i32).i32(sh as i32).i32(60_000);
                         self.send_wl(mode.finish())?;
                         let mut scale = WlMsgWriter::new(new_id, 3);
-                        scale.i32(1);
+                        scale.i32(self.output_scale());
                         self.send_wl(scale.finish())?;
                         let done = WlMsgWriter::new(new_id, 2);
                         self.send_wl(done.finish())?;
@@ -2811,6 +2878,9 @@ impl WaylandClient {
                     }
                     GLOBAL_FRACTIONAL_SCALE_MGR => {
                         self.insert_obj(new_id, ObjKind::FractionalScaleMgr)?;
+                    }
+                    GLOBAL_VIEWPORTER => {
+                        self.insert_obj(new_id, ObjKind::Viewporter)?;
                     }
                     GLOBAL_LINUX_DMABUF if self.drm_render_dev_t.is_some() => {
                         self.insert_obj(new_id, ObjKind::LinuxDmabuf)?;
@@ -3054,7 +3124,8 @@ impl WaylandClient {
                 }
             }
             (ObjKind::Surface, 2) | (ObjKind::Surface, 9) => {
-                // damage(x,y,w,h) or damage_buffer(x,y,w,h)
+                // damage(x,y,w,h) [surface-local] or damage_buffer(x,y,w,h) [buffer pixels]
+                let is_buffer_coords = opcode == 9;
                 let x = r.i32()?;
                 let y = r.i32()?;
                 let w = r.i32()?;
@@ -3062,9 +3133,9 @@ impl WaylandClient {
                 if let Some(surf) = self.surfaces.get_mut(&obj_id) {
                     if surf.pending_damage.len() >= MAX_PENDING_DAMAGE {
                         surf.pending_damage.clear();
-                        surf.pending_damage.push((0, 0, i32::MAX, i32::MAX));
+                        surf.pending_damage.push((0, 0, i32::MAX, i32::MAX, true));
                     } else {
-                        surf.pending_damage.push((x, y, w, h));
+                        surf.pending_damage.push((x, y, w, h, is_buffer_coords));
                     }
                 }
             }
@@ -3092,6 +3163,15 @@ impl WaylandClient {
             (ObjKind::Surface, 6) => {
                 // commit
                 self.handle_surface_commit(obj_id)?;
+            }
+            (ObjKind::Surface, 8) => {
+                // set_buffer_scale(scale: int)
+                let scale = r.i32()?;
+                if scale > 0
+                    && let Some(surf) = self.surfaces.get_mut(&obj_id)
+                {
+                    surf.pending_buffer_scale = Some(scale.clamp(1, 4));
+                }
             }
 
             // xdg_wm_base
@@ -3249,9 +3329,14 @@ impl WaylandClient {
                     && tl.last_sent_size.0 > 0
                     && tl.last_sent_size.1 > 0
                 {
-                    let (par_x, par_y) = self.xdg_surface_window_origin(parent_xs);
-                    let max_x = (tl.last_sent_size.0 as i32).saturating_sub(pw).max(0);
-                    let max_y = (tl.last_sent_size.1 as i32).saturating_sub(ph).max(0);
+                    let root_scale = self.surface_scale(tl.surface_id);
+                    let (par_px, par_py) = self.xdg_surface_window_origin(parent_xs);
+                    let par_x = (par_px as f32 / root_scale).round() as i32;
+                    let par_y = (par_py as f32 / root_scale).round() as i32;
+                    let win_log_w = (tl.last_sent_size.0 as f32 / root_scale).round() as i32;
+                    let win_log_h = (tl.last_sent_size.1 as f32 / root_scale).round() as i32;
+                    let max_x = win_log_w.saturating_sub(pw).max(0);
+                    let max_y = win_log_h.saturating_sub(ph).max(0);
                     let abs_x = par_x.saturating_add(px).clamp(0, max_x);
                     let abs_y = par_y.saturating_add(py).clamp(0, max_y);
                     px = abs_x.saturating_sub(par_x);
@@ -3759,18 +3844,50 @@ impl WaylandClient {
                 let fs_id = r.u32()?;
                 let _surf_id = r.u32()?;
                 self.insert_obj(fs_id, ObjKind::FractionalScale)?;
-                let scale_120: u32 = std::env::var("RSL_SCALE")
-                    .ok()
-                    .and_then(|s| s.parse::<f32>().ok())
-                    .map(|f| (f.clamp(1.0, 3.0) * 120.0).round() as u32)
-                    .unwrap_or(120);
+                let _ = self.bridge.ensure_connected();
                 let mut ev = WlMsgWriter::new(fs_id, 0); // preferred_scale(scale)
-                ev.u32(scale_120);
+                ev.u32(self.preferred_scale_120());
                 self.send_wl(ev.finish())?;
             }
             (ObjKind::FractionalScale, 0) => {
                 self.objects.remove(&obj_id);
                 self.send_delete_id(obj_id)?;
+            }
+            // wp_viewporter
+            (ObjKind::Viewporter, 0) => {
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+            (ObjKind::Viewporter, 1) => {
+                // get_viewport(id: new_id, surface: object)
+                let vp_id = r.u32()?;
+                let surf_id = r.u32()?;
+                self.insert_obj(vp_id, ObjKind::Viewport)?;
+                self.viewports.insert(vp_id, surf_id);
+            }
+            (ObjKind::Viewport, 0) => {
+                // destroy: also clears viewport destination per wp_viewporter spec
+                if let Some(surf_id) = self.viewports.remove(&obj_id)
+                    && let Some(surf) = self.surfaces.get_mut(&surf_id)
+                {
+                    surf.pending_viewport_dst = Some(None);
+                }
+                self.objects.remove(&obj_id);
+                self.send_delete_id(obj_id)?;
+            }
+            (ObjKind::Viewport, 2) => {
+                // set_destination(width: int, height: int) — (-1, -1) unsets destination
+                let w = r.i32()?;
+                let h = r.i32()?;
+                if let Some(&surf_id) = self.viewports.get(&obj_id)
+                    && let Some(surf) = self.surfaces.get_mut(&surf_id)
+                {
+                    if w > 0 && h > 0 {
+                        surf.pending_viewport_dst = Some(Some((w, h)));
+                    } else {
+                        surf.pending_viewport_dst = Some(None);
+                    }
+                }
             }
             _ => {}
         }
@@ -4119,17 +4236,18 @@ impl WaylandClient {
         let Some(children) = self.surface_children.get(&parent_surf_id) else {
             return;
         };
+        let parent_scale = self.surface_scale(parent_surf_id);
         for &sub_id in children {
             if let Some(sub) = self.subsurfaces.get(&sub_id) {
-                let nx = ox.saturating_add(sub.x);
-                let ny = oy.saturating_add(sub.y);
+                let nx = ox.saturating_add((sub.x as f32 * parent_scale).round() as i32);
+                let ny = oy.saturating_add((sub.y as f32 * parent_scale).round() as i32);
                 out.push((sub.surface_id, nx, ny));
                 self.collect_subsurface_layers(sub.surface_id, nx, ny, depth + 1, out);
             }
         }
     }
 
-    /// Origin of an `xdg_surface`'s window geometry in its owning toplevel's window coords.
+    /// Origin of an `xdg_surface`'s window geometry in its owning toplevel's physical pixel coords.
     fn xdg_surface_window_origin(&self, mut xs_id: u32) -> (i32, i32) {
         let mut x = 0i32;
         let mut y = 0i32;
@@ -4146,25 +4264,34 @@ impl WaylandClient {
             let Some(pop) = self.popups.get(&pop_id) else {
                 break;
             };
-            x = x.saturating_add(pop.x);
-            y = y.saturating_add(pop.y);
+            let parent_scale = self
+                .xdg_surfaces
+                .get(&pop.parent_xdg_surface_id)
+                .map(|pxs| self.surface_scale(pxs.surface_id))
+                .unwrap_or(1.0);
+            x = x.saturating_add((pop.x as f32 * parent_scale).round() as i32);
+            y = y.saturating_add((pop.y as f32 * parent_scale).round() as i32);
             xs_id = pop.parent_xdg_surface_id;
         }
         (x, y)
     }
 
-    /// Top-left of a popup's `wl_surface` buffer in its owning toplevel's window coords
+    /// Top-left of a popup's `wl_surface` buffer in its owning toplevel's physical pixel coords
     /// (subtracting the popup's own CSD `window_geometry` inset if set).
     fn popup_surface_window_origin(&self, popup_id: u32) -> (i32, i32) {
         let Some(pop) = self.popups.get(&popup_id) else {
             return (0, 0);
         };
+        let pop_scale = self.surface_scale(pop.surface_id);
         let (gx, gy) = match self
             .xdg_surfaces
             .get(&pop.xdg_surface_id)
             .and_then(|xs| xs.window_geometry)
         {
-            Some((x, y, _, _)) if x >= 0 && y >= 0 => (x, y),
+            Some((x, y, _, _)) if x >= 0 && y >= 0 => (
+                (x as f32 * pop_scale).round() as i32,
+                (y as f32 * pop_scale).round() as i32,
+            ),
             _ => (0, 0),
         };
         let (win_x, win_y) = self.xdg_surface_window_origin(pop.xdg_surface_id);
@@ -4308,18 +4435,23 @@ impl WaylandClient {
                 .is_some_and(|s| s.last_frame.is_some())
         });
 
-        // Apply xdg_surface.set_window_geometry(gx, gy, gw, gh) to strip CSD drop-shadow insets
-        // so the app sits flush inside the native RenkuOS BWindow with zero black border.
+        // Apply xdg_surface.set_window_geometry(gx, gy, gw, gh) (logical coords -> physical pixels)
+        // to strip CSD drop-shadow insets so the app sits flush inside the native RenkuOS BWindow.
+        let root_scale = self.surface_scale(root_surf_id);
         let (crop_x, crop_y, out_w, out_h) = match self
             .xdg_surfaces
             .get(&root_xs_id)
             .and_then(|xs| xs.window_geometry)
         {
             Some((gx, gy, gw, gh)) if gx >= 0 && gy >= 0 && gw >= 2 && gh >= 2 => {
-                let avail_w = base_w.saturating_sub(gx as u32);
-                let avail_h = base_h.saturating_sub(gy as u32);
+                let pgx = (gx as f32 * root_scale).round() as i32;
+                let pgy = (gy as f32 * root_scale).round() as i32;
+                let pgw = (gw as f32 * root_scale).round().max(2.0) as u32;
+                let pgh = (gh as f32 * root_scale).round().max(2.0) as u32;
+                let avail_w = base_w.saturating_sub(pgx as u32);
+                let avail_h = base_h.saturating_sub(pgy as u32);
                 if avail_w >= 2 && avail_h >= 2 {
-                    (gx, gy, gw.min(avail_w), gh.min(avail_h))
+                    (pgx, pgy, pgw.min(avail_w), pgh.min(avail_h))
                 } else {
                     (0, 0, base_w, base_h)
                 }
@@ -4437,17 +4569,19 @@ impl WaylandClient {
         let Some(&tl_id) = self.window_to_toplevel.get(&window_id) else {
             return (0.0, 0.0);
         };
-        let Some(xs_id) = self.toplevels.get(&tl_id).map(|t| t.xdg_surface_id) else {
+        let Some(tl) = self.toplevels.get(&tl_id) else {
             return (0.0, 0.0);
         };
+        let root_scale = self.surface_scale(tl.surface_id);
         match self
             .xdg_surfaces
-            .get(&xs_id)
+            .get(&tl.xdg_surface_id)
             .and_then(|xs| xs.window_geometry)
         {
-            Some((gx, gy, gw, gh)) if gx >= 0 && gy >= 0 && gw >= 2 && gh >= 2 => {
-                (gx as f32, gy as f32)
-            }
+            Some((gx, gy, gw, gh)) if gx >= 0 && gy >= 0 && gw >= 2 && gh >= 2 => (
+                (gx as f32 * root_scale).round(),
+                (gy as f32 * root_scale).round(),
+            ),
             _ => (0.0, 0.0),
         }
     }
@@ -4513,12 +4647,16 @@ impl WaylandClient {
         damage_rects: &[(i32, i32, i32, i32)],
     ) -> Option<Vec<(i32, i32, i32, i32)>> {
         let tl = self.toplevels.get(&tl_id)?;
+        let root_scale = self.surface_scale(tl.surface_id);
         let (crop_x, crop_y) = match self
             .xdg_surfaces
             .get(&tl.xdg_surface_id)
             .and_then(|xs| xs.window_geometry)
         {
-            Some((gx, gy, gw, gh)) if gx >= 0 && gy >= 0 && gw >= 2 && gh >= 2 => (gx, gy),
+            Some((gx, gy, gw, gh)) if gx >= 0 && gy >= 0 && gw >= 2 && gh >= 2 => (
+                (gx as f32 * root_scale).round() as i32,
+                (gy as f32 * root_scale).round() as i32,
+            ),
             _ => (0, 0),
         };
 
@@ -4538,8 +4676,9 @@ impl WaylandClient {
                 let Some(sub) = self.subsurfaces.get(&sub_id) else {
                     break;
                 };
-                ox = ox.saturating_add(sub.x);
-                oy = oy.saturating_add(sub.y);
+                let parent_scale = self.surface_scale(sub.parent_id);
+                ox = ox.saturating_add((sub.x as f32 * parent_scale).round() as i32);
+                oy = oy.saturating_add((sub.y as f32 * parent_scale).round() as i32);
                 cur = sub.parent_id;
                 if cur == tl.surface_id {
                     break;
@@ -4593,12 +4732,56 @@ impl WaylandClient {
     }
 
     fn handle_surface_commit(&mut self, surf_id: u32) -> io::Result<()> {
+        let pending_buf_dims = self
+            .surfaces
+            .get(&surf_id)
+            .and_then(|s| s.pending_buffer.flatten())
+            .and_then(|bid| self.buffers.get(&bid))
+            .map(|b| (b.width, b.height));
         let (pending_buf, damage_rects, frame_cbs, xdg_surface_id) = {
             let Some(surf) = self.surfaces.get_mut(&surf_id) else {
                 return Ok(());
             };
+            if let Some(scale) = surf.pending_buffer_scale.take() {
+                surf.buffer_scale = scale.clamp(1, 4);
+            }
+            if let Some(vp_dst) = surf.pending_viewport_dst.take() {
+                surf.viewport_dst = vp_dst;
+            }
+            let buf_dims = pending_buf_dims
+                .or_else(|| surf.last_frame.as_ref().map(|f| (f.width, f.height)));
+            let scale = if let Some((dw, dh)) = surf.viewport_dst
+                && dw > 0
+                && dh > 0
+                && let Some((bw, bh)) = buf_dims
+                && bw > 1
+                && bh > 1
+            {
+                let sx = bw as f32 / dw as f32;
+                if sx.is_finite() && (0.5..=4.0).contains(&sx) {
+                    sx
+                } else {
+                    surf.buffer_scale.max(1) as f32
+                }
+            } else {
+                surf.buffer_scale.max(1) as f32
+            };
             let pb = surf.pending_buffer.take();
-            let dmg = std::mem::take(&mut surf.pending_damage);
+            let dmg: Vec<(i32, i32, i32, i32)> = std::mem::take(&mut surf.pending_damage)
+                .into_iter()
+                .map(|(x, y, w, h, is_buf)| {
+                    if is_buf || (scale - 1.0).abs() < f32::EPSILON {
+                        (x, y, w, h)
+                    } else {
+                        (
+                            (x as f32 * scale).floor() as i32,
+                            (y as f32 * scale).floor() as i32,
+                            (w as f32 * scale).ceil() as i32,
+                            (h as f32 * scale).ceil() as i32,
+                        )
+                    }
+                })
+                .collect();
             let cbs = std::mem::take(&mut surf.pending_frame_cbs);
             if let Some(reg) = surf.pending_input_region.take() {
                 surf.input_region = reg;
@@ -4839,15 +5022,19 @@ impl WaylandClient {
                     .get(&sub_surf_id)
                     .and_then(|s| s.last_frame.as_ref())
                 {
-                    let lx = wx - sub_ox as f32;
-                    let ly = wy - sub_oy as f32;
-                    if lx >= 0.0
-                        && lx < sf.width as f32
-                        && ly >= 0.0
-                        && ly < sf.height as f32
-                        && self.surface_accepts_input(sub_surf_id, lx, ly)
+                    let phys_lx = wx - sub_ox as f32;
+                    let phys_ly = wy - sub_oy as f32;
+                    if phys_lx >= 0.0
+                        && phys_lx < sf.width as f32
+                        && phys_ly >= 0.0
+                        && phys_ly < sf.height as f32
                     {
-                        return Some((sub_surf_id, lx, ly, Some(pop_id)));
+                        let s = self.surface_scale(sub_surf_id);
+                        let lx = phys_lx / s;
+                        let ly = phys_ly / s;
+                        if self.surface_accepts_input(sub_surf_id, lx, ly) {
+                            return Some((sub_surf_id, lx, ly, Some(pop_id)));
+                        }
                     }
                 }
             }
@@ -4867,12 +5054,16 @@ impl WaylandClient {
                 continue;
             }
             let (win_x, win_y) = self.xdg_surface_window_origin(pop.xdg_surface_id);
+            let pop_scale = self.surface_scale(pop.surface_id);
             let (vis_w, vis_h) = match self
                 .xdg_surfaces
                 .get(&pop.xdg_surface_id)
                 .and_then(|xs| xs.window_geometry)
             {
-                Some((_, _, gw, gh)) if gw > 0 && gh > 0 => (gw as i32, gh as i32),
+                Some((_, _, gw, gh)) if gw > 0 && gh > 0 => (
+                    (gw as f32 * pop_scale).round() as i32,
+                    (gh as f32 * pop_scale).round() as i32,
+                ),
                 _ => match root_frame {
                     Some(frame) => (frame.width as i32, frame.height as i32),
                     None => continue,
@@ -4883,8 +5074,8 @@ impl WaylandClient {
                 && wy >= win_y as f32
                 && wy < (win_y + vis_h) as f32
             {
-                let lx = wx - surf_ox as f32;
-                let ly = wy - surf_oy as f32;
+                let lx = (wx - surf_ox as f32) / pop_scale;
+                let ly = (wy - surf_oy as f32) / pop_scale;
                 if self.surface_accepts_input(pop.surface_id, lx, ly) {
                     return Some((pop.surface_id, lx, ly, Some(pop_id)));
                 }
@@ -4905,19 +5096,29 @@ impl WaylandClient {
             else {
                 continue;
             };
-            let lx = wx - sub_wx as f32;
-            let ly = wy - sub_wy as f32;
-            if lx >= 0.0
-                && lx < sf.width as f32
-                && ly >= 0.0
-                && ly < sf.height as f32
-                && self.surface_accepts_input(sub_surf_id, lx, ly)
+            let phys_lx = wx - sub_wx as f32;
+            let phys_ly = wy - sub_wy as f32;
+            if phys_lx >= 0.0
+                && phys_lx < sf.width as f32
+                && phys_ly >= 0.0
+                && phys_ly < sf.height as f32
             {
-                return Some((sub_surf_id, lx, ly, None));
+                let s = self.surface_scale(sub_surf_id);
+                let lx = phys_lx / s;
+                let ly = phys_ly / s;
+                if self.surface_accepts_input(sub_surf_id, lx, ly) {
+                    return Some((sub_surf_id, lx, ly, None));
+                }
             }
         }
 
-        Some((tl.surface_id, wx + ox, wy + oy, None))
+        let root_scale = self.surface_scale(tl.surface_id);
+        Some((
+            tl.surface_id,
+            (wx + ox) / root_scale,
+            (wy + oy) / root_scale,
+            None,
+        ))
     }
 
     fn set_pointer_focus(&mut self, surf_id: u32, sx: f32, sy: f32) -> io::Result<()> {
@@ -4974,9 +5175,20 @@ impl WaylandClient {
                         states.extend_from_slice(&XDG_TOPLEVEL_STATE_TILED_TOP.to_le_bytes());
                         states.extend_from_slice(&XDG_TOPLEVEL_STATE_TILED_BOTTOM.to_le_bytes());
                     }
+                    let scale = self.surface_scale(surf_id);
+                    let log_w = if width > 0 {
+                        (width as f32 / scale).round().max(1.0) as u32
+                    } else {
+                        0
+                    };
+                    let log_h = if height > 0 {
+                        (height as f32 / scale).round().max(1.0) as u32
+                    } else {
+                        0
+                    };
                     let serial = self.next_serial();
                     let mut tc = WlMsgWriter::new(tl_id, 0);
-                    tc.i32(width as i32).i32(height as i32).array(&states);
+                    tc.i32(log_w as i32).i32(log_h as i32).array(&states);
                     self.send_wl(tc.finish())?;
                     let mut xc = WlMsgWriter::new(xs_id, 0);
                     xc.u32(serial);
@@ -8220,6 +8432,246 @@ mod tests {
         assert_eq!((w, h), (2, 2));
         assert_eq!(&pixels[0..4], &[0xCC, 0xBB, 0xAA, 0xFF]);
         assert_eq!(&pixels[8..12], &[0x30, 0x20, 0x10, 0xFF]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wayland_hidpi_scaling_roundtrip() {
+        assert_eq!(compute_output_scale(1920, 1080, None), (1, 120));
+        assert_eq!(compute_output_scale(2880, 1800, None), (2, 240));
+        assert_eq!(compute_output_scale(2880, 1800, Some("1")), (1, 120));
+        assert_eq!(compute_output_scale(1920, 1080, Some("1.5")), (2, 180));
+
+        let dir = std::env::temp_dir().join(format!("rsl-wl-hidpi-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let host_sock = dir.join("host.sock");
+        let wl_sock = dir.join("wayland-0");
+
+        let host_listener = UnixListener::bind(&host_sock).unwrap();
+        let host_thread = thread::spawn(move || {
+            let (mut hs, _) = host_listener.accept().unwrap();
+            let _ = read_gui_guest_msg(&mut hs).unwrap();
+            write_gui_host_msg(
+                &mut hs,
+                &GuiHostMsg::HelloAck {
+                    version: GUI_PROTOCOL_VERSION,
+                    ok: true,
+                    screen_width: 2880,
+                    screen_height: 1800,
+                },
+            )
+            .unwrap();
+            let mut created_dims = None;
+            let mut wid = 0u32;
+            for _ in 0..8 {
+                match read_gui_guest_msg(&mut hs).unwrap() {
+                    GuiGuestMsg::WindowCreate {
+                        window_id,
+                        width,
+                        height,
+                        ..
+                    } => {
+                        wid = window_id;
+                        created_dims = Some((width, height));
+                    }
+                    GuiGuestMsg::WindowFrame {
+                        buf_width,
+                        buf_height,
+                        ..
+                    } => {
+                        assert_eq!(created_dims, Some((200, 100)));
+                        assert_eq!((buf_width, buf_height), (200, 100));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            // Send physical resize (400x300) and pointer enter (40, 20) in cropped physical coords.
+            write_gui_host_msg(
+                &mut hs,
+                &GuiHostMsg::WindowConfigure {
+                    window_id: wid,
+                    width: 400,
+                    height: 300,
+                    active: true,
+                },
+            )
+            .unwrap();
+            write_gui_host_msg(
+                &mut hs,
+                &GuiHostMsg::PointerEnter {
+                    window_id: wid,
+                    x: 40.0,
+                    y: 20.0,
+                },
+            )
+            .unwrap();
+            // Wait for WindowDestroy when the client disconnects.
+            let _ = hs.set_read_timeout(Some(Duration::from_secs(3)));
+            let _ = read_gui_guest_msg(&mut hs);
+        });
+
+        let server =
+            WaylandBridge::start(wl_sock.clone(), GuiHostEndpoint::Unix(host_sock.clone())).unwrap();
+
+        let client = UnixStream::connect(&wl_sock).unwrap();
+        let _ = client.set_read_timeout(Some(Duration::from_secs(3)));
+        let cfd = client.as_raw_fd();
+
+        // Bind compositor(10), shm(11), xdg_wm_base(12), seat(13), output(14), fractional_scale(15)
+        let mut gr = WlMsgWriter::new(1, 1);
+        gr.u32(2);
+        send_with_opt_fd(cfd, &gr.finish(), None).unwrap();
+        for (name, iface, ver, id) in [
+            (GLOBAL_COMPOSITOR, "wl_compositor", 4u32, 10u32),
+            (GLOBAL_SHM, "wl_shm", 1, 11),
+            (GLOBAL_XDG_WM_BASE, "xdg_wm_base", 2, 12),
+            (GLOBAL_SEAT, "wl_seat", 5, 13),
+            (GLOBAL_OUTPUT, "wl_output", 2, 14),
+            (
+                GLOBAL_FRACTIONAL_SCALE_MGR,
+                "wp_fractional_scale_manager_v1",
+                1,
+                15,
+            ),
+        ] {
+            let mut b = WlMsgWriter::new(2, 0);
+            b.u32(name).string(iface).u32(ver).u32(id);
+            send_with_opt_fd(cfd, &b.finish(), None).unwrap();
+        }
+
+        // Verify wl_output.scale(2)
+        let mut output_scale = 0i32;
+        loop {
+            let (oid, op, payload, _) = wl_recv_one(cfd);
+            if oid == 14 && op == 3 {
+                output_scale = WlArgReader::new(&payload).i32().unwrap();
+            } else if oid == 14 && op == 2 {
+                break;
+            }
+        }
+        assert_eq!(output_scale, 2);
+
+        // Bind pointer(16), create surface(20), get_fractional_scale(17)
+        let mut gp = WlMsgWriter::new(13, 0);
+        gp.u32(16);
+        send_with_opt_fd(cfd, &gp.finish(), None).unwrap();
+        let mut cs = WlMsgWriter::new(10, 0);
+        cs.u32(20);
+        send_with_opt_fd(cfd, &cs.finish(), None).unwrap();
+        let mut gfs = WlMsgWriter::new(15, 1);
+        gfs.u32(17).u32(20);
+        send_with_opt_fd(cfd, &gfs.finish(), None).unwrap();
+
+        let pref_scale = loop {
+            let (oid, op, payload, _) = wl_recv_one(cfd);
+            if oid == 17 && op == 0 {
+                break WlArgReader::new(&payload).u32().unwrap();
+            }
+        };
+        assert_eq!(pref_scale, 240);
+
+        // Create xdg_surface(21) + xdg_toplevel(22), initial commit, wait for configure
+        let mut gx = WlMsgWriter::new(12, 2);
+        gx.u32(21).u32(20);
+        send_with_opt_fd(cfd, &gx.finish(), None).unwrap();
+        let mut gt = WlMsgWriter::new(21, 1);
+        gt.u32(22);
+        send_with_opt_fd(cfd, &gt.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(20, 6).finish(), None).unwrap();
+        loop {
+            let (oid, op, _, _) = wl_recv_one(cfd);
+            if oid == 21 && op == 0 {
+                break;
+            }
+        }
+
+        // Create 220x120 physical SHM buffer (scale=2, logical 110x60) + window_geometry(5, 5, 100, 50)
+        // -> cropped physical size should be 200x100 with physical offset (10, 10).
+        let buf_bytes = 220 * 120 * 4;
+        let memfd_raw = unsafe {
+            libc::syscall(
+                libc::SYS_memfd_create,
+                c"wl-hidpi-test".as_ptr(),
+                libc::MFD_CLOEXEC,
+            ) as RawFd
+        };
+        assert!(memfd_raw >= 0);
+        let memfd = unsafe { OwnedFd::from_raw_fd(memfd_raw) };
+        assert_eq!(unsafe { libc::ftruncate(memfd.as_raw_fd(), buf_bytes as i64) }, 0);
+
+        let mut cp = WlMsgWriter::new(11, 0);
+        cp.u32(30).i32(buf_bytes);
+        send_with_opt_fd(cfd, &cp.finish(), Some(memfd.as_raw_fd())).unwrap();
+        let mut cb = WlMsgWriter::new(30, 0);
+        cb.u32(31)
+            .i32(0)
+            .i32(220)
+            .i32(120)
+            .i32(220 * 4)
+            .u32(WL_SHM_FORMAT_ARGB8888);
+        send_with_opt_fd(cfd, &cb.finish(), None).unwrap();
+
+        let mut wg = WlMsgWriter::new(21, 3); // set_window_geometry(5, 5, 100, 50)
+        wg.i32(5).i32(5).i32(100).i32(50);
+        send_with_opt_fd(cfd, &wg.finish(), None).unwrap();
+        let mut sc = WlMsgWriter::new(20, 8); // set_buffer_scale(2)
+        sc.i32(2);
+        send_with_opt_fd(cfd, &sc.finish(), None).unwrap();
+        let mut att = WlMsgWriter::new(20, 1);
+        att.u32(31).i32(0).i32(0);
+        send_with_opt_fd(cfd, &att.finish(), None).unwrap();
+        let mut dmg = WlMsgWriter::new(20, 2); // logical damage(0, 0, 110, 60)
+        dmg.i32(0).i32(0).i32(110).i32(60);
+        send_with_opt_fd(cfd, &dmg.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(20, 6).finish(), None).unwrap();
+
+        // Expect xdg_toplevel.configure(200, 150) and wl_pointer.enter at logical (25.0, 15.0)
+        let mut got_cfg = None;
+        let mut got_ptr = None;
+        while got_cfg.is_none() || got_ptr.is_none() {
+            let (oid, op, payload, _) = wl_recv_one(cfd);
+            if oid == 22 && op == 0 {
+                let mut r = WlArgReader::new(&payload);
+                let w = r.i32().unwrap();
+                let h = r.i32().unwrap();
+                got_cfg = Some((w, h));
+            } else if oid == 16 && op == 0 {
+                let mut r = WlArgReader::new(&payload);
+                let _serial = r.u32().unwrap();
+                let surf = r.u32().unwrap();
+                let sx = r.i32().unwrap() as f32 / 256.0;
+                let sy = r.i32().unwrap() as f32 / 256.0;
+                assert_eq!(surf, 20);
+                got_ptr = Some((sx, sy));
+            }
+        }
+        assert_eq!(got_cfg, Some((200, 150)));
+        assert_eq!(got_ptr, Some((25.0, 15.0)));
+
+        // Verify wp_viewporter.set_destination(110, 60) with buffer_scale=1 (Chromium/Electron path)
+        // preserves 2x scaling without error.
+        let mut bvp = WlMsgWriter::new(2, 0);
+        bvp.u32(GLOBAL_VIEWPORTER)
+            .string("wp_viewporter")
+            .u32(1)
+            .u32(18);
+        send_with_opt_fd(cfd, &bvp.finish(), None).unwrap();
+        let mut gvp = WlMsgWriter::new(18, 1); // get_viewport(19, surface=20)
+        gvp.u32(19).u32(20);
+        send_with_opt_fd(cfd, &gvp.finish(), None).unwrap();
+        let mut sc1 = WlMsgWriter::new(20, 8); // reset buffer_scale to 1
+        sc1.i32(1);
+        send_with_opt_fd(cfd, &sc1.finish(), None).unwrap();
+        let mut dst = WlMsgWriter::new(19, 2); // set_destination(110, 60) for 220x120 buffer
+        dst.i32(110).i32(60);
+        send_with_opt_fd(cfd, &dst.finish(), None).unwrap();
+        send_with_opt_fd(cfd, &WlMsgWriter::new(20, 6).finish(), None).unwrap();
+
+        drop(client);
+        drop(server);
+        host_thread.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }
