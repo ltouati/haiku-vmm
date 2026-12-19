@@ -706,6 +706,8 @@ fn cmd_export_distro(sock: &Path, name: &str, out_path: &Path) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    // `rsl` starts `rsld` on demand, which inherits this environment.
+    rsl::hostenv::ensure_search_path();
     let args = Args::parse();
 
     if let Some(paths) = args.convert_disk {

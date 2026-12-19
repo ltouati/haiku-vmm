@@ -4,6 +4,7 @@
 pub mod client;
 pub mod daemon;
 pub mod distro;
+pub mod hostenv;
 pub mod interop;
 pub mod launcher;
 pub mod provision;

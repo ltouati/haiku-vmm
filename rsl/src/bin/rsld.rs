@@ -224,6 +224,8 @@ struct Args {
 }
 
 fn main() -> anyhow::Result<()> {
+    // A launch_daemon job starts us without PATH; curl, openssl and renku-run need one.
+    rsl::hostenv::ensure_search_path();
     let args = Args::parse();
 
     let vmm_cli_abs = discover_binary(args.vmm_cli.as_deref(), "vmm-cli");
