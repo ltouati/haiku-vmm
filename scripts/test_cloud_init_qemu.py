@@ -10,7 +10,7 @@ inside the real Linux guest:
   3. `mount -t iso9660 -o ro /dev/vdb /mnt` succeeds and exposes Rock Ridge
      filenames `user-data` and `meta-data`
   4. `user-data` matches the host YAML byte-for-byte, and `meta-data` contains
-     the deterministic `instance-id: haiku-vmm-...` and `local-hostname: haiku-linux`
+     the deterministic `instance-id: renku-vmm-...` and `local-hostname: renku-linux`
   5. Clean ACPI S5 poweroff (`RC=0`)
 """
 
@@ -143,8 +143,8 @@ mount -t iso9660 -o ro /dev/vdb /mnt/cidata
 ls -la /mnt/cidata
 grep -q "hostname: haiku-wsl-demo" /mnt/cidata/user-data
 grep -q "hello-from-cloud-init-cidata" /mnt/cidata/user-data
-grep -q "^instance-id: haiku-vmm-" /mnt/cidata/meta-data
-grep -q "^local-hostname: haiku-linux$" /mnt/cidata/meta-data
+grep -q "^instance-id: renku-vmm-" /mnt/cidata/meta-data
+grep -q "^local-hostname: renku-linux$" /mnt/cidata/meta-data
 echo "TEST_CIDATA_CONTENT_OK"
 umount /mnt/cidata
 echo "TEST_CLOUD_INIT_ALL_PASSED"

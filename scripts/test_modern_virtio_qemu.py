@@ -125,8 +125,8 @@ echo "$DRV_CHECK"
 echo "$DRV_CHECK" | grep -q "BALLOON_BOUND" && echo "TEST_MODERN_BALLOON_BOUND_OK"
 echo "$DRV_CHECK" | grep -q "VSOCK_BOUND" && echo "TEST_MODERN_VSOCK_BOUND_OK"
 
-# 3. Verify VirtIO-Blk DISCARD advertised & fstrim / succeeds
-DISCARD_OUT=$(./rsl /bin/sh -c '
+# 3. Verify VirtIO-Blk DISCARD advertised & fstrim / succeeds (FITRIM requires CAP_SYS_ADMIN)
+DISCARD_OUT=$(./rsl -u root /bin/sh -c '
     DMAX=$(cat /sys/block/vda/queue/discard_max_bytes)
     echo "DISCARD_MAX=$DMAX"
     [ "$DMAX" -gt 0 ] && echo "DISCARD_ADV_OK"
