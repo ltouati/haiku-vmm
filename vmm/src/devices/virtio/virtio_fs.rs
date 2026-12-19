@@ -20,7 +20,7 @@ use zerocopy::AsBytes;
 use crate::devices::pic::Pic;
 use crate::devices::virtio::fs_confinement::{
     ConfinedRoot, HOST_UTIME_NOW, HOST_UTIME_OMIT, SAFE_DIR_MODE_MASK, SAFE_FILE_MODE_MASK,
-    StatMeta, fstat_fd,
+    StatMeta, fstat_fd, remap_root_ids,
 };
 use crate::devices::virtio::fuse_proto::{
     FATTR_ATIME, FATTR_ATIME_NOW, FATTR_MODE, FATTR_MTIME, FATTR_MTIME_NOW, FATTR_SIZE,
@@ -89,6 +89,9 @@ struct FsServerState {
     open_file_count: usize,
     total_dir_cache_entries: usize,
     next_fh: u64,
+    /// Guest `(uid, gid)` that host `uid=0` / `gid=0` is reported as (see
+    /// `VirtioFsDevice::set_remap_root_id`).
+    remap_root_id: Option<(u32, u32)>,
 }
 
 impl FsServerState {
@@ -114,6 +117,7 @@ impl FsServerState {
             open_file_count: 0,
             total_dir_cache_entries: 0,
             next_fh: 1,
+            remap_root_id: None,
         })
     }
 
@@ -258,7 +262,8 @@ impl FsServerState {
         }
     }
 
-    fn stat_to_attr(meta: &StatMeta) -> FuseAttr {
+    fn stat_to_attr(&self, meta: &StatMeta) -> FuseAttr {
+        let (uid, gid) = remap_root_ids(self.remap_root_id, meta.uid, meta.gid);
         FuseAttr {
             ino: meta.ino,
             size: meta.size,
@@ -271,8 +276,8 @@ impl FsServerState {
             ctimensec: meta.ctime_nsec as u32,
             mode: meta.mode,
             nlink: meta.nlink as u32,
-            uid: meta.uid,
-            gid: meta.gid,
+            uid,
+            gid,
             rdev: meta.rdev as u32,
             blksize: (meta.blksize as u32).max(4096),
             flags: 0,
@@ -297,7 +302,7 @@ impl FsServerState {
             attr_valid: 1,
             entry_valid_nsec: 0,
             attr_valid_nsec: 0,
-            attr: Self::stat_to_attr(meta),
+            attr: self.stat_to_attr(meta),
         })
     }
 
@@ -447,7 +452,7 @@ impl FsServerState {
                     attr_valid: 1,
                     attr_valid_nsec: 0,
                     dummy: 0,
-                    attr: Self::stat_to_attr(&m),
+                    attr: self.stat_to_attr(&m),
                 };
                 build_ok_reply(unique, out.as_bytes())
             }
@@ -545,7 +550,7 @@ impl FsServerState {
                     attr_valid: 1,
                     attr_valid_nsec: 0,
                     dummy: 0,
-                    attr: Self::stat_to_attr(&m),
+                    attr: self.stat_to_attr(&m),
                 };
                 build_ok_reply(unique, out.as_bytes())
             }
@@ -987,7 +992,7 @@ impl FsServerState {
                         attr_valid: 1,
                         entry_valid_nsec: 0,
                         attr_valid_nsec: 0,
-                        attr: Self::stat_to_attr(&meta),
+                        attr: self.stat_to_attr(&meta),
                     }
                 } else {
                     let child_path = dir_path.join(&name);
@@ -1148,6 +1153,15 @@ impl<B: HypervisorBackend> VirtioFsDevice<B> {
             injector: None,
             telemetry: None,
         })
+    }
+
+    /// Report host `uid=0` / `gid=0` (the RenkuOS single-user account) as `(uid, gid)` to
+    /// the Linux guest, so its non-root user owns, and can write to, the shared tree.
+    /// Same contract as `Virtio9pDevice::set_remap_root_id`.
+    pub fn set_remap_root_id(&mut self, uid: u32, gid: u32) {
+        if let Ok(mut fs) = self.fs.lock() {
+            fs.remap_root_id = Some((uid, gid));
+        }
     }
 
     pub fn set_telemetry(&mut self, telemetry: Arc<VmmTelemetry>) {
@@ -1383,6 +1397,55 @@ mod tests {
         out.extend_from_slice(hdr.as_bytes());
         out.extend_from_slice(body);
         out
+    }
+
+    fn meta_owned_by(uid: u32, gid: u32) -> StatMeta {
+        StatMeta {
+            ino: 42,
+            mode: 0o040755,
+            nlink: 1,
+            uid,
+            gid,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: 0,
+            atime_nsec: 0,
+            mtime: 0,
+            mtime_nsec: 0,
+            ctime: 0,
+            ctime_nsec: 0,
+        }
+    }
+
+    /// RenkuOS runs as `uid=0`, so without a remap every shared file looks root-owned
+    /// with mode 0755 and the non-root Linux user cannot write to the share.
+    #[test]
+    fn test_virtio_fs_remap_root_id_reports_host_root_as_guest_user() {
+        let root = tempfile::tempdir().unwrap();
+        let mut state = FsServerState::new(root.path().to_path_buf()).unwrap();
+
+        let attr = state.stat_to_attr(&meta_owned_by(0, 0));
+        assert_eq!((attr.uid, attr.gid), (0, 0));
+
+        state.remap_root_id = Some((1000, 1000));
+        let attr = state.stat_to_attr(&meta_owned_by(0, 0));
+        assert_eq!((attr.uid, attr.gid), (1000, 1000));
+        // Only host root is remapped; any other owner is reported as it is.
+        let attr = state.stat_to_attr(&meta_owned_by(500, 0));
+        assert_eq!((attr.uid, attr.gid), (500, 1000));
+        let attr = state.stat_to_attr(&meta_owned_by(500, 501));
+        assert_eq!((attr.uid, attr.gid), (500, 501));
+    }
+
+    #[test]
+    fn test_virtio_fs_set_remap_root_id_applies_to_served_attributes() {
+        let root = tempfile::tempdir().unwrap();
+        let mut dev =
+            VirtioFsDevice::<MockBackend>::new("hostfs", root.path().to_path_buf()).unwrap();
+        dev.set_remap_root_id(1000, 1000);
+        assert_eq!(dev.fs.lock().unwrap().remap_root_id, Some((1000, 1000)));
     }
 
     #[test]

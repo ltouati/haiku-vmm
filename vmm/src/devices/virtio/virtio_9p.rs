@@ -31,7 +31,7 @@ use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
 use crate::devices::pic::Pic;
 use crate::devices::virtio::fs_confinement::{
     ConfinedRoot, HOST_UTIME_NOW, HOST_UTIME_OMIT, SAFE_DIR_MODE_MASK, SAFE_FILE_MODE_MASK,
-    StatMeta, fstat_fd,
+    StatMeta, fstat_fd, remap_root_ids,
 };
 use crate::devices::virtio::p9_proto::{
     LINUX_EBADF, LINUX_EEXIST, LINUX_EINVAL, LINUX_EIO, LINUX_EISDIR, LINUX_ELOOP, LINUX_EMFILE,
@@ -1425,14 +1425,7 @@ impl P9Server {
     }
 
     fn map_host_ids(&self, host_uid: u32, host_gid: u32) -> (u32, u32) {
-        if let Some((gu, gg)) = self.remap_root_id {
-            (
-                if host_uid == 0 { gu } else { host_uid },
-                if host_gid == 0 { gg } else { host_gid },
-            )
-        } else {
-            (host_uid, host_gid)
-        }
+        remap_root_ids(self.remap_root_id, host_uid, host_gid)
     }
 
     #[cfg(test)]

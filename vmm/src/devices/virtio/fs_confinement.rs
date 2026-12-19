@@ -32,6 +32,22 @@ pub const HOST_UTIME_NOW: libc::c_long = libc::UTIME_NOW;
 #[cfg(not(target_os = "haiku"))]
 pub const HOST_UTIME_OMIT: libc::c_long = libc::UTIME_OMIT;
 
+/// Owner `(uid, gid)` a shared host file is reported with inside the guest.
+///
+/// RenkuOS runs as a single `uid=0` / `gid=0` account. With `remap = Some((uid, gid))`
+/// that host root identity is presented as the guest's non-root user, so the guest
+/// user owns the shared tree and can write to it. Any other host id passes through.
+#[must_use]
+pub fn remap_root_ids(remap: Option<(u32, u32)>, host_uid: u32, host_gid: u32) -> (u32, u32) {
+    match remap {
+        Some((guest_uid, guest_gid)) => (
+            if host_uid == 0 { guest_uid } else { host_uid },
+            if host_gid == 0 { guest_gid } else { host_gid },
+        ),
+        None => (host_uid, host_gid),
+    }
+}
+
 /// Portable POSIX `stat` metadata snapshot extracted from `fstat` / `fstatat`.
 #[derive(Clone, Copy, Debug)]
 pub struct StatMeta {

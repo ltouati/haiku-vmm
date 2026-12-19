@@ -1201,6 +1201,9 @@ impl Linux64Guest {
                     host_dir.display()
                 );
                 let mut fs_dev = VirtioFsDevice::<B>::new(tag, host_dir.clone())?;
+                if let Some((uid, gid)) = self.shared_dir_idmap {
+                    fs_dev.set_remap_root_id(uid, gid);
+                }
                 fs_dev.set_memory(guest_mem.clone());
                 fs_dev.set_injector(bsp_injector.clone(), pic.clone(), VIRTIO_FS_IRQ);
                 fs_dev.set_level_trigger(true);

@@ -37,7 +37,7 @@ struct Args {
     #[arg(long)]
     share: Option<String>,
 
-    /// Remap host uid=0/gid=0 on the VirtIO-9P share to `UID:GID` inside the Linux guest
+    /// Remap host uid=0/gid=0 on the VirtIO-9P and VirtIO-FS shares to `UID:GID` inside the Linux guest
     #[arg(long)]
     share_uid_gid: Option<String>,
 
