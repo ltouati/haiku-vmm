@@ -120,7 +120,7 @@ jobs:
         run: |
           set -euo pipefail
           apt-get update
-          apt-get install -y --no-install-recommends musl-tools
+          apt-get install -y --no-install-recommends musl-tools busybox-static e2fsprogs cpio
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
             | sh -s -- -y --default-toolchain nightly --profile minimal
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
@@ -190,6 +190,11 @@ jobs:
           install -m 755 /tmp/rsl-assets/libepoxy.so.0.0.0 scripts/vm_build/renku-prefix/lib/libepoxy.so.0.0.0
           install -m 755 /tmp/rsl-assets/libvirglrenderer.so.1.8.9 scripts/vm_build/renku-prefix/lib/libvirglrenderer.so.1.8.9
           rm -rf /tmp/rsl-assets
+
+      - name: Build guest bootstrap initramfs (rsl-bootstrap.cpio.gz)
+        run: |
+          set -euo pipefail
+          python3 scripts/build_bootstrap_initrd.py -o target/rsl-bootstrap.cpio.gz
 
       - name: Package RenkuOS .hpkg & SHA-256 checksum
         env:

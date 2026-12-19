@@ -106,7 +106,12 @@ def main() -> None:
     ap.add_argument(
         "--no-kernel",
         action="store_true",
-        help="Omit kernels/vmlinux-6.6.14 (smaller package if kernel is provided separately)",
+        help="Omit kernels/vmlinux-7.3.9 / vmlinux-6.6.14 (smaller package if kernel is provided separately)",
+    )
+    ap.add_argument(
+        "--no-bootstrap",
+        action="store_true",
+        help="Omit target/rsl-bootstrap.cpio.gz (breaks first-run auto-provisioning if omitted)",
     )
     args = ap.parse_args()
 
@@ -150,9 +155,15 @@ def main() -> None:
         launch_dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(launch_src, launch_dst)
 
-        # Optional guest bootstrap initramfs & slim Linux 6.6.14 kernel
-        bootstrap = VMM_ROOT / "target/rsl-bootstrap.cpio.gz"
-        if bootstrap.is_file():
+        # Guest bootstrap initramfs (required for first-run QCOW2 auto-provisioning)
+        if not args.no_bootstrap:
+            bootstrap = VMM_ROOT / "target/rsl-bootstrap.cpio.gz"
+            if not bootstrap.is_file():
+                sys.exit(
+                    f"ERROR: missing required guest bootstrap initramfs '{bootstrap}' "
+                    "(run `python3 scripts/build_bootstrap_initrd.py -o target/rsl-bootstrap.cpio.gz` first, "
+                    "or pass --no-bootstrap)"
+                )
             shutil.copy2(bootstrap, stage / "data/rsl/rsl-bootstrap.cpio.gz")
 
         if not args.no_kernel:
