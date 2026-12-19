@@ -9,8 +9,8 @@ HOMEPAGE="https://renkuos.org"
 COPYRIGHT="2026 RenkuOS Contributors"
 LICENSE="MIT"
 REVISION="1"
-SOURCE_URI="https://github.com/ltouati/haiku-vmm/archive/refs/heads/main.tar.gz"
-SOURCE_DIR="haiku-vmm-main"
+SOURCE_URI="https://github.com/ltouati/renku-subsystem-for-linux/archive/refs/heads/main.tar.gz"
+SOURCE_DIR="renku-subsystem-for-linux-main"
 
 ARCHITECTURES="!all x86_64"
 
